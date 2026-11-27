@@ -45,6 +45,9 @@ impl SpringConfig {
     /// size before it settles. Softer than `POP`, which rings hard.
     pub const TILE: Self = Self::new(0.28, 0.6);
 
+    /// A tile landing on the shelf: a small bubble, about a tenth past full
+    /// size before it settles. Softer than `POP`, which rings hard.
+
     fn w0(self) -> f32 {
         std::f32::consts::TAU / self.response.max(f32::MIN_POSITIVE)
     }
@@ -57,6 +60,14 @@ pub struct Spring {
     target: f32,
     velocity: f32,
     config: SpringConfig,
+}
+
+impl Default for Spring {
+    /// At rest at zero on the generic curve, so a struct that derives
+    /// `Default` starts every spring settled.
+    fn default() -> Self {
+        Self::new(0.0, SpringConfig::GENERIC)
+    }
 }
 
 impl Spring {

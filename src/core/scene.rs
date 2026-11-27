@@ -106,12 +106,21 @@ pub enum Node {
         fill: Rgba,
     },
     /// Rounded band filled with a hue-cycling linear gradient. Used for the
-    /// listening pill's edge aura; `thickness` is the band width and `angle`
-    /// rotates the gradient axis each frame.
+    /// listening pill's edge aura; `thickness` is the rim width and the
+    /// renderer adds a soft inward halo, while `angle` rotates the gradient
+    /// axis each frame.
     EdgeGradient {
         rect: Rect,
         radii: CornerRadii,
         thickness: f32,
+        angle: f32,
+        colors: Vec<Rgba>,
+    },
+    /// Filled squircle tinted by a linear gradient along `angle`. Used for the
+    /// listen pill's interior shade: the ring's own hue pooled inside the body.
+    GradientFill {
+        rect: Rect,
+        radii: CornerRadii,
         angle: f32,
         colors: Vec<Rgba>,
     },
@@ -187,6 +196,9 @@ pub enum Node {
     },
     /// Children painted in order inside `rect` (the caller does layout).
     Group { rect: Rect, children: Vec<Node> },
+    /// Children painted clipped to `rect`. The countdown reels ride this so a
+    /// glyph rolling out of its column cannot bleed into its neighbour.
+    Clip { rect: Rect, children: Vec<Node> },
 }
 
 impl Node {
@@ -194,14 +206,17 @@ impl Node {
         match self {
             Node::RoundRect { rect, .. }
             | Node::EdgeGradient { rect, .. }
+            | Node::GradientFill { rect, .. }
             | Node::Text { rect, .. }
             | Node::Image { rect, .. }
             | Node::Sprite { rect, .. }
             | Node::Bar { rect, .. }
             | Node::Arc { rect, .. }
             | Node::Glyph { rect, .. }
+            | Node::GradientFill { rect, .. }
             | Node::Frame { rect, .. }
-            | Node::Group { rect, .. } => *rect,
+            | Node::Group { rect, .. }
+            | Node::Clip { rect, .. } => *rect,
         }
     }
 
@@ -211,7 +226,11 @@ impl Node {
             let r = n.rect();
             n.translate_self(dx, dy);
             let _ = r;
-            if let Node::Group { children, .. } = n {
+            let children = match n {
+                Node::Group { children, .. } | Node::Clip { children, .. } => Some(children),
+                _ => None,
+            };
+            if let Some(children) = children {
                 for c in children {
                     walk(c, dx, dy);
                 }
@@ -230,8 +249,10 @@ impl Node {
             | Node::Bar { rect, .. }
             | Node::Arc { rect, .. }
             | Node::Glyph { rect, .. }
+            | Node::GradientFill { rect, .. }
             | Node::Frame { rect, .. }
-            | Node::Group { rect, .. } => (rect.x, rect.y),
+            | Node::Group { rect, .. }
+            | Node::Clip { rect, .. } => (rect.x, rect.y),
         };
         let new = Rect::new(x + dx, y + dy, self.rect().w, self.rect().h);
         match self {
@@ -243,15 +264,19 @@ impl Node {
             | Node::Bar { rect, .. }
             | Node::Arc { rect, .. }
             | Node::Glyph { rect, .. }
+            | Node::GradientFill { rect, .. }
             | Node::Frame { rect, .. }
-            | Node::Group { rect, .. } => *rect = new,
+            | Node::Group { rect, .. }
+            | Node::Clip { rect, .. } => *rect = new,
         }
     }
 
     /// Depth-first count, used by the perf probe and tests.
     pub fn count(&self) -> usize {
         1 + match self {
-            Node::Group { children, .. } => children.iter().map(Node::count).sum::<usize>(),
+            Node::Group { children, .. } | Node::Clip { children, .. } => {
+                children.iter().map(Node::count).sum::<usize>()
+            }
             _ => 0,
         }
     }
@@ -259,7 +284,11 @@ impl Node {
     /// Walk every node depth-first (pre-order).
     pub fn walk(&self, f: &mut impl FnMut(&Node)) {
         f(self);
-        if let Node::Group { children, .. } = self {
+        let children = match self {
+            Node::Group { children, .. } | Node::Clip { children, .. } => Some(children),
+            _ => None,
+        };
+        if let Some(children) = children {
             for c in children {
                 c.walk(f);
             }

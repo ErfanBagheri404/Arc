@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::DataExchange::AddClipboardFormatListener;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -65,6 +65,63 @@ pub static DBG_RAWINPUT: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 /// TEMP hover-diag: WM_NCHITTEST hits.
 #[allow(dead_code)]
 pub static DBG_HITTEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// TEMP hover-diag: WM_MOUSEMOVE hits on this thread's window.
+/// TEMP hover-diag: WM_MOUSELEAVE hits.
+/// TEMP hover-diag: WM_INPUT (raw mouse) hits.
+/// TEMP hover-diag: WM_NCHITTEST hits.
+#[allow(dead_code)]
+/// Acrylic tint behind the shell, ABGR. Light enough to lift the body off a dark
+/// wallpaper without turning it into a grey slab.
+const ACRYLIC_TINT: u32 = 0x8C1E1C1C;
+
+/// Frosted backdrop: DWM's acrylic blur behind the island's client area, tinted
+/// toward the shell colour so a translucent body reads as glass and not as a
+/// wash. `SetWindowCompositionAttribute` is undocumented, so a missing export is
+/// a silent no-op — the island then just stays flat.
+fn apply_acrylic(hwnd: HWND) {
+    #[repr(C)]
+    struct AccentPolicy {
+        state: i32,
+        flags: i32,
+        gradient_color: u32,
+        animation_id: i32,
+    }
+    #[repr(C)]
+    struct AttrData {
+        attribute: i32,
+        data: *mut core::ffi::c_void,
+        size: usize,
+    }
+    const WCA_ACCENT_POLICY: i32 = 19;
+    const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
+    type SetWca = unsafe extern "system" fn(HWND, *mut AttrData) -> i32;
+    // SAFETY: user32 is mapped into every process; the export exists on Win10
+    // 1803+, and the policy struct outlives the call.
+    unsafe {
+        let Some(user32) = GetModuleHandleW(windows::core::w!("user32.dll")).ok() else {
+            return;
+        };
+        let Some(proc) = GetProcAddress(user32, windows::core::s!("SetWindowCompositionAttribute"))
+        else {
+            log::debug!("arc: no SetWindowCompositionAttribute — flat shell");
+            return;
+        };
+        let set: SetWca = std::mem::transmute(proc);
+        let mut policy = AccentPolicy {
+            state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            flags: 0,
+            gradient_color: ACRYLIC_TINT,
+            animation_id: 0,
+        };
+        let mut data = AttrData {
+            attribute: WCA_ACCENT_POLICY,
+            data: &mut policy as *mut _ as *mut core::ffi::c_void,
+            size: core::mem::size_of::<AccentPolicy>(),
+        };
+        set(hwnd, &mut data);
+    }
+}
+
 
 /// TEMP hover-diag: cursor x/y packed (low16=x, high16=y).
 pub static DBG_HOVER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1452,6 +1509,10 @@ impl Drop for Overlay {
         HOOK_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
         // Before the HWND dies: the shell needs a live window to accept NIM_DELETE.
         tray::remove();
+        // Off the shell's drop list while the window still exists.
+        drop::uninstall(self.hwnd);
+        drop(&mut self.drop_target);
+        
         // Off the shell's drop list while the window still exists.
         drop::uninstall(self.hwnd);
         let _ = self.drop_target.take();

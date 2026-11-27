@@ -164,6 +164,10 @@ fn glow(phase: f32) -> Rgba {
 /// inward from the band, and the run's clock plays the intro, the burst and
 /// the drift, so the light travels instead of sitting still. The drift's pace
 /// follows the run's state: calm, then a working beat, then calm again.
+/// Aurora ring hugging the pill's rounded edge. A Gaussian halo falls off
+/// inward from the band, and the run's clock plays the intro, the burst and
+/// the drift, so the light travels instead of sitting still. The drift's pace
+/// follows the run's state: calm, then a working beat, then calm again.
 pub fn aura(rect: Rect, top_r: f32, bottom_r: f32, listen: &Listen, alpha: f32) -> Node {
     const STOPS: usize = 7;
     let t = listen.t;

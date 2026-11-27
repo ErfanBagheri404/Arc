@@ -43,6 +43,9 @@ const CF_BITMAP: u32 = 2;
 /// Leading-cell kind for an image entry. Persisted, so `is_image` needs no
 /// extra field and old files (kind `e`) still load.
 pub const IMAGE_KIND: char = 'I';
+/// `CF_DIB` / `CF_BITMAP`: the two shapes a screenshot lands in.
+/// Leading-cell kind for an image entry. Persisted, so `is_image` needs no
+/// extra field and old files (kind `e`) still load.
 
 /// One captured clipboard entry.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -81,6 +84,8 @@ fn image_label_for(w: u32, h: u32) -> String {
     }
 }
 
+/// The name an image copy wears in the history row and in the copied HUD.
+
 pub fn image_label() -> Option<String> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{
@@ -117,6 +122,12 @@ pub fn image_label() -> Option<String> {
         label
     }
 }
+
+/// Label for a non-text clipboard: `Image 1920 × 1080`, or `Image copied`
+/// when only `CF_BITMAP` is on offer (it carries no header). `None` when the
+/// clipboard holds text, or nothing recognisable.
+/// The name an image copy wears in the history row and in the copied HUD.
+
 
 /// A one-line preview: control characters and newlines collapsed, then
 /// truncated so the panel never has to wrap. Free fn so one-off reads (the
@@ -510,6 +521,7 @@ fn to_table(store: &Store) -> toml::Table {
             let mut row = toml::Table::new();
             row.insert("text".into(), toml::Value::String(e.text.clone()));
             row.insert("at".into(), toml::Value::Integer(e.at as i64));
+            row.insert("kind".into(), toml::Value::String(e.kind.to_string()));
             row.insert("kind".into(), toml::Value::String(e.kind.to_string()));
             toml::Value::Table(row)
         })

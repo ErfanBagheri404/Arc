@@ -216,6 +216,22 @@ const TAB_LABEL: TextStyle = TextStyle {
     align: Align::Center,
 };
 
+/// How long one digit of the countdown reel takes to turn, in seconds.
+pub const TIMER_ROLL_SECS: f32 = 0.32;
+/// Delay between neighbouring digits turning, so a change ripples leftwards.
+pub const TIMER_ROLL_STAGGER: f32 = 0.045;
+
+/// A live odometer turn on the countdown digits: the label they are leaving
+/// behind and how far the turn has got. `None` at rest, so a settled timer
+/// draws one plain text run.
+#[derive(Debug, Clone, Default)]
+pub struct TimerRoll {
+    /// The label drawn before this change, column for column.
+    pub from: String,
+    /// Seconds since the turn started.
+    pub t: f32,
+}
+
 /// Tab strip and content state. Grows per phase.
 #[derive(Debug, Clone, Default)]
 pub struct ViewState {
@@ -296,10 +312,20 @@ pub struct ViewState {
     /// Owned by the app thread, drawn by `build` — the mic bars and the
     /// transcript line live in `listen`.
     pub listen: Option<listen::Listen>,
+    /// Seconds the Claude Code turn has been working. Drives the aurora ring's
+    /// drift, so the collapsed island glows while a turn is in flight.
+    pub work_t: f32,
+    /// Presence of the working glow, 0..1. Eased toward the live state so the
+    /// ring fades in and out instead of snapping against the static pill.
+    pub work_glow: f32,
     /// Top processes by CPU, from the process sampler.
     pub procs: crate::services::processes::Snapshot,
     /// The countdown timer, owned by the app thread.
     pub timer: crate::app::timer::Timer,
+    /// Last countdown label drawn. A change starts a `timer_roll`.
+    pub timer_label: String,
+    /// The odometer turn in flight on those digits, if any.
+    pub timer_roll: Option<TimerRoll>,
     /// Clipboard entries and consent, owned by the clipboard service.
     pub clip_entries: Vec<crate::services::clipboard::Entry>,
     /// Clipboard consent: the service still owns it, the view mirrors it.
@@ -336,6 +362,9 @@ pub struct ViewState {
     pub usage: crate::services::usage::Snapshot,
     /// Water intake: reminder timer, daily glass count, run state.
     pub water: crate::services::water::Snapshot,
+    /// Eased 0..1 ring progress for the Water tab; the frame loop chases the
+    /// snapshot's actual ratio so a drink sweeps the dots instead of jumping.
+    pub water_ring: f32,
     /// Content swap motion for the iOS-style tab transition: fades out
     /// then the new tab rises in. Settled (rise = 1) when idle.
     pub tab_swap: TabSwap,
@@ -448,6 +477,24 @@ impl TabSwap {
 }
 
 impl ViewState {
+    /// Advance the working glow by `dt`; `working` is whether Claude Code is
+    /// mid-turn. Returns whether the frame must repaint — true for the whole
+    /// fade, including the frame that lands on zero, so no faint ring sticks.
+    pub fn step_work_glow(&mut self, dt: f32, working: bool) -> bool {
+        let was = self.work_glow;
+        if working {
+            self.work_t += dt;
+        }
+        let target = if working { 1.0 } else { 0.0 };
+        // ~125 ms to settle: fast enough to feel attached to the turn, slow
+        // enough that the ring arrives as light instead of a border switch.
+        self.work_glow += (target - self.work_glow) * (1.0 - (-dt * 8.0).exp());
+        if !working && self.work_glow < 0.01 {
+            self.work_glow = 0.0;
+        }
+        was > 0.0 || working
+    }
+
     /// Click at panel-space `(x, y)` selects the tab under it.
     ///
     /// Panel space, not screen space: the island is a top-anchored window, so the
@@ -724,6 +771,13 @@ impl ViewState {
 /// sampler keeps running, the strip just no longer offers it.
 const HIDDEN_TABS: [usize; 1] = [STATS_TAB];
 
+/// Tabs parked for now: drawn and hit-tested as if they never existed (a zero
+/// width box skips both) while every index keyed by [`TABS`] — constants,
+/// persisted state, tests — keeps its place. Un-park by emptying this.
+///
+/// The Stats tab (CPU / Memory / Network / Disk) is the one parked: the
+/// sampler keeps running, the strip just no longer offers it.
+
 fn tab_boxes(fw: f32, active: usize, prev: usize, reveal: f32) -> Vec<(f32, f32)> {
     let reveal = reveal.clamp(0.0, 1.0);
     let shown: Vec<usize> = (0..TABS.len())
@@ -795,15 +849,16 @@ pub fn build(state: &ViewState) -> Frame {
     //    (negative radius), drops down the side, rounds along the bottom with
     //    the iOS continuous corner, and mirrors on the right. The wings and the
     //    body are one figure, so the ears stay in sync at every morph state.
+    let body_radii = CornerRadii {
+        top_left: top_r,
+        top_right: top_r,
+        bottom_left: bottom_r,
+        bottom_right: bottom_r,
+    }
+    .clamped(fw, fh);
     scene.push(Node::RoundRect {
         rect: frame,
-        radii: CornerRadii {
-            top_left: top_r,
-            top_right: top_r,
-            bottom_left: bottom_r,
-            bottom_right: bottom_r,
-        }
-        .clamped(fw, fh),
+        radii: body_radii,
         fill: Rgba {
             a: state.notch_bg.a * BODY_ALPHA,
             ..state.notch_bg
@@ -828,12 +883,29 @@ pub fn build(state: &ViewState) -> Frame {
         .as_ref()
         .map(|l| {
             if l.out {
-                (1.0 - l.t / listen::OUT_SECS).clamp(0.0, 1.0)
+                // Squared: a linear alpha ramp lingers around half and reads as
+                // a glow ring left on the pill after the body has settled.
+                let p = (1.0 - l.t / listen::OUT_SECS).clamp(0.0, 1.0);
+                p * p
             } else {
                 1.0
             }
         })
         .unwrap_or(1.0);
+    // 1c0. Working glow: while Claude Code is mid-turn (thinking, running a
+    //      tool, responding) the same aurora ring rides the resting
+    //      silhouette, so the island proves the agent is alive without opening
+    //      the panel. A listen run owns the ring whenever it is up.
+    if state.listen.is_none() && state.work_glow > 0.0 {
+        let run = listen::Listen {
+            t: state.work_t,
+            heard: Some(0.0),
+            ..Default::default()
+        };
+        let a = state.work_glow * 0.85;
+        scene.push(listen::aura(frame, top_r, bottom_r, &run, a));
+    }
+
     if let Some(run) = &state.listen {
         scene.push(listen::aura(frame, top_r, bottom_r, run, listen_alpha));
     }
@@ -1060,6 +1132,15 @@ pub fn build(state: &ViewState) -> Frame {
         (open - layout::CONTENT_FADE_IN_START) / (1.0 - layout::CONTENT_FADE_IN_START),
     );
     if content_opacity > 0.0 {
+        // Media backdrop: the cover, blurred, fills the silhouette *behind* the
+        // chrome. Its own layer, clipped by the body radii (ears included), so
+        // the dock and header stay on top of it and it never spills past the notch.
+        if state.active_tab == MEDIA_TAB {
+            for mut n in media::backdrop(fw, fh, body_radii, &state.media) {
+                fade_node(&mut n, content_opacity);
+                scene.push(n);
+            }
+        }
         // Chrome (header title, corner icons, dock) is drawn UNCHANGED by a tab
         // swap — only its alpha tracks the open spring. Folding it into the
         // staggered group below made `Arc` and the dock slide with the body,
@@ -1184,7 +1265,7 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
         // one padding wider than its column and the right one is shifted by the
         // column pitch — its padding then lands on the column's own edge.
         let cw = time_frame(fw);
-        let mut out = timer::content(cw, fh, tab_bottom, &state.timer);
+        let mut out = timer::content(cw, fh, tab_bottom, &state.timer, state.timer_roll.as_ref());
         let mut cal = calendar::content(cw, fh, tab_bottom, state.today);
         for n in &mut cal {
             n.translate(time_col_x(fw), 0.0);
@@ -2186,6 +2267,7 @@ fn scale_about_top(node: &mut Node, factor: f32) {
     match node {
         Node::RoundRect { rect, .. }
         | Node::EdgeGradient { rect, .. }
+        | Node::GradientFill { rect, .. }
         | Node::Text { rect, .. }
         | Node::Image { rect, .. }
         | Node::Sprite { rect, .. }
@@ -2193,9 +2275,10 @@ fn scale_about_top(node: &mut Node, factor: f32) {
         | Node::Arc { rect, .. }
         | Node::Glyph { rect, .. }
         | Node::Frame { rect, .. }
-        | Node::Group { rect, .. } => rect.h = h * factor,
+        | Node::Group { rect, .. }
+        | Node::Clip { rect, .. } => rect.h = h * factor,
     }
-    if let Node::Group { children, .. } = node {
+    if let Node::Group { children, .. } | Node::Clip { children, .. } = node {
         for c in children.iter_mut() {
             scale_about_top(c, factor);
         }
@@ -2206,7 +2289,7 @@ fn scale_about_top(node: &mut Node, factor: f32) {
 fn fade_node(node: &mut Node, opacity: f32) {
     match node {
         Node::RoundRect { fill, .. } => *fill = layout::fade(*fill, opacity),
-        Node::EdgeGradient { colors, .. } => {
+        Node::EdgeGradient { colors, .. } | Node::GradientFill { colors, .. } => {
             for c in colors.iter_mut() {
                 *c = layout::fade(*c, opacity);
             }
@@ -2228,7 +2311,9 @@ fn fade_node(node: &mut Node, opacity: f32) {
         // is a multiply. Without this, a pet would sit at full strength while
         // the glyph around it dissolved, and pop out at the end.
         Node::Sprite { opacity: alpha, .. } => *alpha *= opacity.clamp(0.0, 1.0),
-        Node::Group { children, .. } => children.iter_mut().for_each(|c| fade_node(c, opacity)),
+        Node::Group { children, .. } | Node::Clip { children, .. } => {
+            children.iter_mut().for_each(|c| fade_node(c, opacity))
+        }
         Node::Frame { opacity: alpha, .. } => *alpha *= opacity.clamp(0.0, 1.0),
     }
 }
@@ -2251,6 +2336,34 @@ mod tests {
             Node::Frame { opacity, .. } => assert!((opacity - 0.25).abs() < 1e-6),
             _ => unreachable!(),
         }
+    }
+
+    /// The working glow lights the aurora ring on the resting island, then
+    /// gives the scene back exactly when the turn ends.
+    #[test]
+    fn work_glow_lights_the_ring_only_while_working() {
+        let count_edges = |v: &ViewState| {
+            build(v)
+                .scene
+                .nodes
+                .iter()
+                .filter(|n| matches!(n, Node::EdgeGradient { .. }))
+                .count()
+        };
+        let mut view = view_sized(220.0, 32.0);
+        let base = count_edges(&view);
+        assert!(view.step_work_glow(1.0 / 60.0, true));
+        for _ in 0..30 {
+            view.step_work_glow(1.0 / 60.0, true);
+        }
+        assert!(view.work_glow > 0.9);
+        assert!(count_edges(&view) > base);
+
+        for _ in 0..120 {
+            view.step_work_glow(1.0 / 60.0, false);
+        }
+        assert_eq!(view.work_glow, 0.0);
+        assert_eq!(count_edges(&view), base);
     }
 
     /// Test helper: a view at an explicit size. Production sizes the persistent

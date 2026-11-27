@@ -107,6 +107,9 @@ fn variant_u8(v: u8) -> VARIANT {
     }
 }
 
+/// A zeroed `VT_UI1` VARIANT carrying `v`. The WDM backlight method declares
+/// `Brightness` as `uint8` (CIM_UINT8) and rejects a widened `VT_I4`.
+
 /// One property of `obj`, or `None` when it is missing or the wrong type.
 fn prop(obj: &IWbemClassObject, name: &str) -> Option<VARIANT> {
     let w = wide(name);
@@ -139,6 +142,9 @@ pub fn read() -> Option<u8> {
 /// CIM_UINT8: `WmiMonitorBrightnessMethods` declares `Brightness` as `uint8`,
 /// and the WDM provider type-checks the VARIANT against that on `Put`.
 const CIM_UINT8: i32 = 17;
+
+/// CIM_UINT8: `WmiMonitorBrightnessMethods` declares `Brightness` as `uint8`,
+/// and the WDM provider type-checks the VARIANT against that on `Put`.
 
 /// Set the panel's brightness, 0..=100, through `WmiSetBrightness(0, n)` on
 /// the first instance the provider lists. `true` only when the method call
@@ -258,6 +264,14 @@ static CACHED: AtomicU8 = AtomicU8::new(0xFF);
 /// the UI has to show the value it just wrote, not the one from before it.
 static DESIRED: AtomicU8 = AtomicU8::new(0xFF);
 
+/// The value Arc last asked for, `0xFF` = none. It owns the value until the
+/// panel confirms it: the read-back below is a 1.5 s poll of the hardware, so
+/// the UI has to show the value it just wrote, not the one from before it.
+
+/// The value Arc last asked for, `0xFF` = none. It owns the value until the
+/// panel confirms it: the read-back below is a 1.5 s poll of the hardware, so
+/// the UI has to show the value it just wrote, not the one from before it.
+
 /// Poll `status::brightness()` (a DDC/CI or WMI round-trip that can block for
 /// hundreds of ms — or, on a busy bus mid-drag, indefinitely) on a background
 /// thread so the window thread never touches hardware. Call once at boot.
@@ -369,3 +383,4 @@ mod tests {
         let _ = set(before);
     }
 }
+

@@ -36,7 +36,7 @@ pub fn read() -> Option<Power> {
 }
 
 /// Dev-only override for the visual state gallery: `ARC_BATTERY=normal|
-/// charging|plugged|low|saver`. Unset in production; the capture harness sets
+/// charging|full|plugged|low|saver`. Unset in production; the capture harness sets
 /// it to drive the pill through every state on a desk-bound machine.
 /// ponytail: probed once per read (once a second) — delete after the gallery
 /// is approved.
@@ -47,6 +47,12 @@ fn forced() -> Option<Power> {
             percent: Some(64),
             plugged: true,
             charging: true,
+            saver: false,
+        },
+        "full" => Power {
+            percent: Some(100),
+            plugged: true,
+            charging: false,
             saver: false,
         },
         "plugged" => Power {

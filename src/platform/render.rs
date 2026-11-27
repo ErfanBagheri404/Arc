@@ -25,7 +25,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1DeviceContext,
-    ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1Layer, ID2D1PathGeometry,
+    ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1Layer,
+    ID2D1LinearGradientBrush, ID2D1PathGeometry,
     ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES,
@@ -814,13 +815,14 @@ impl Renderer {
             .unwrap_or(0);
         let class = match node {
             Node::RoundRect { .. } | Node::Bar { .. } | Node::EdgeGradient { .. } => 1,
+            Node::GradientFill { .. } => 1,
             Node::Text { .. } => 2,
             Node::Image { .. } => 4,
             Node::Frame { .. } => 4,
             Node::Sprite { .. } => 8,
             Node::Arc { .. } => 32,
             Node::Glyph { .. } => 64,
-            Node::Group { .. } => 128,
+            Node::Group { .. } | Node::Clip { .. } => 128,
         };
         if skip & class != 0 {
             return;
@@ -836,6 +838,12 @@ impl Renderer {
                 angle,
                 colors,
             } => self.fill_edge_gradient(target, *rect, *radii, *thickness, *angle, colors),
+            Node::GradientFill {
+                rect,
+                radii,
+                angle,
+                colors,
+            } => self.fill_gradient(target, *rect, *radii, *angle, colors),
             Node::Text { rect, text, style } => self.draw_text(target, *rect, text, style),
             Node::Image {
                 rect,
@@ -886,6 +894,17 @@ impl Renderer {
                 for child in children {
                     self.draw_node(target, child);
                 }
+            }
+            Node::Clip { rect, children } => {
+                // Clip to the reel's column: glyphs slide through it, and the
+                // outgoing one must not spill into its neighbour.
+                unsafe {
+                    target.PushAxisAlignedClip(&to_rect(*rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+                };
+                for child in children {
+                    self.draw_node(target, child);
+                }
+                unsafe { target.PopAxisAlignedClip() };
             }
         }
     }
@@ -986,6 +1005,46 @@ impl Renderer {
         self.geom_cache.insert(key, path.clone());
     }
 
+    /// A cached rounded-rect path. `tag` separates outline uses from filled
+    /// shapes so a dashed stroke never inherits the fill geometry's style.
+    fn squircle_geometry(
+        &mut self,
+        rect: Rect,
+        radii: CornerRadii,
+        tag: u32,
+    ) -> Option<ID2D1PathGeometry> {
+        let key = geometry_key(&rect, &radii, tag);
+        if let Some(path) = self.cached_geometry(&key) {
+            return Some(path);
+        }
+        let path = self.new_geometry()?;
+        let Ok(sink) = (unsafe { path.Open() }) else {
+            return None;
+        };
+        unsafe {
+            sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+            for step in outline_steps(&rect, radii) {
+                match step {
+                    OutlineStep::Begin(p) => {
+                        sink.BeginFigure(point(p), D2D1_FIGURE_BEGIN_FILLED)
+                    }
+                    OutlineStep::Line(p) => sink.AddLine(point(p)),
+                    OutlineStep::Bezier(c1, c2, to) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: point(c1),
+                        point2: point(c2),
+                        point3: point(to),
+                    }),
+                    OutlineStep::End => sink.EndFigure(D2D1_FIGURE_END_CLOSED),
+                }
+            }
+            if sink.Close().is_err() {
+                return None;
+            }
+        }
+        self.cache_geometry(key, &path);
+        Some(path)
+    }
+
     fn fill_squircle(
         &mut self,
         target: &ID2D1RenderTarget,
@@ -1035,6 +1094,62 @@ impl Renderer {
         unsafe { target.FillGeometry(&path, &brush, None) };
     }
 
+    /// Linear gradient brush along `angle` across `rect`'s bounds, stops spread
+    /// evenly. Shared by the edge aura and the interior shade.
+    fn gradient_brush(
+        &self,
+        target: &ID2D1RenderTarget,
+        rect: Rect,
+        angle: f32,
+        colors: &[Rgba],
+    ) -> Option<ID2D1LinearGradientBrush> {
+        let stops: Vec<D2D1_GRADIENT_STOP> = colors
+            .iter()
+            .enumerate()
+            .map(|(i, color)| D2D1_GRADIENT_STOP {
+                position: i as f32 / (colors.len() - 1) as f32,
+                color: premultiply(*color),
+            })
+            .collect();
+        let collection = unsafe {
+            target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+        }
+        .ok()?;
+        let (cx, cy) = rect.center();
+        let (dx, dy) = (angle.cos(), angle.sin());
+        // Span the gradient edge to edge along its own axis. A diagonal reach
+        // would compress every stop into the middle of a wide pill, washing the
+        // ramp out (and starving the interior shade of its bottom stop).
+        let reach = (rect.w * dx.abs() + rect.h * dy.abs()) * 0.5;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: point((cx - dx * reach, cy - dy * reach)),
+            endPoint: point((cx + dx * reach, cy + dy * reach)),
+        };
+        unsafe { target.CreateLinearGradientBrush(&props, None, &collection) }.ok()
+    }
+
+    /// Squircle filled with a linear gradient; the interior counterpart to the
+    /// edge aura, so the body can sit inside the light instead of beside it.
+    fn fill_gradient(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        rect: Rect,
+        radii: CornerRadii,
+        angle: f32,
+        colors: &[Rgba],
+    ) {
+        if colors.len() < 2 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let Some(brush) = self.gradient_brush(target, rect, angle, colors) else {
+            return;
+        };
+        let Some(path) = self.squircle_geometry(rect, radii, 0) else {
+            return;
+        };
+        unsafe { target.FillGeometry(&path, &brush, None) };
+    }
+
     /// Hue-cycling edge band. Stops come from the UI each frame; the ring path
     /// is cached by rect/radii/tag (tag 1 = ring, 0 = filled squircle).
     fn fill_edge_gradient(
@@ -1049,29 +1164,7 @@ impl Renderer {
         if colors.len() < 2 || thickness <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
-        let stops: Vec<D2D1_GRADIENT_STOP> = colors
-            .iter()
-            .enumerate()
-            .map(|(i, color)| D2D1_GRADIENT_STOP {
-                position: i as f32 / (colors.len() - 1) as f32,
-                color: premultiply(*color),
-            })
-            .collect();
-        let collection = unsafe {
-            target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-        };
-        let Ok(collection) = collection else {
-            return;
-        };
-        let (cx, cy) = rect.center();
-        let (dx, dy) = (angle.cos(), angle.sin());
-        let reach = (rect.w * rect.w + rect.h * rect.h).sqrt() * 0.5;
-        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: point((cx - dx * reach, cy - dy * reach)),
-            endPoint: point((cx + dx * reach, cy + dy * reach)),
-        };
-        let Ok(brush) = (unsafe { target.CreateLinearGradientBrush(&props, None, &collection) })
-        else {
+        let Some(brush) = self.gradient_brush(target, rect, angle, colors) else {
             return;
         };
         let key = geometry_key(&rect, &radii, 1);
@@ -1106,18 +1199,43 @@ impl Renderer {
             self.cache_geometry(key, &path);
             path
         };
-        // Stepped strokes fake a bloom: wide+faint outside, solid on the edge.
-        // Cheap vs a bitmap blur pass, and the edge stays crisp.
+        // Stepped strokes fake a bloom, but only inward: the light stays inside
+        // the body instead of spilling a halo into the transparent margin. The
+        // silhouette masks every step, so wide faint bands pool along the inner
+        // rim and the solid band keeps the edge crisp.
+        let mask = self.squircle_geometry(rect, radii.clamped(rect.w, rect.h), 0);
+        let layer = unsafe { target.CreateLayer(None).ok() };
+        let clipped = match (&mask, &layer) {
+            (Some(mask), Some(layer)) => {
+                let parameters = D2D1_LAYER_PARAMETERS {
+                    contentBounds: to_rect(rect),
+                    geometricMask: std::mem::ManuallyDrop::new(
+                        unsafe { mask.cast::<ID2D1Geometry>() }.ok(),
+                    ),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 1.0,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                };
+                unsafe { target.PushLayer(&parameters, layer) };
+                true
+            }
+            _ => false,
+        };
         for (width, alpha) in [
-            (thickness * 4.0, 0.06),
-            (thickness * 2.5, 0.12),
-            (thickness * 1.5, 0.22),
+            (thickness * 4.0, 0.10),
+            (thickness * 2.5, 0.18),
+            (thickness * 1.5, 0.30),
             (thickness, 1.0),
         ] {
             unsafe {
                 brush.SetOpacity(alpha);
                 target.DrawGeometry(&path, &brush, width, self.stroke_style.as_ref());
             }
+        }
+        if clipped {
+            unsafe { target.PopLayer() };
         }
     }
 
@@ -1666,6 +1784,26 @@ impl Renderer {
         // app-side via `fit_one_line`).
         // DrawText takes a slice, so it gets the length the text actually has --
         // the NUL that wide() appends for PCWSTR is not part of it.
+        if style.size > 30.0 {
+            let size = unsafe { target.GetSize() };
+            let mut tx = 0.0f32;
+            let mut ty = 0.0f32;
+            unsafe { target.GetDpi(&mut tx, &mut ty) };
+            eprintln!(
+                "DBGTEXT rect=({:.1},{:.1},{:.1},{:.1}) align={:?} size_px=({:.1},{:.1}) dpi=({:.1},{:.1})",
+                rect.x, rect.y, rect.w, rect.h, style.align, size.width, size.height, tx, ty
+            );
+        }
+        if style.size > 30.0 {
+            let size = unsafe { target.GetSize() };
+            let mut tx = 0.0f32;
+            let mut ty = 0.0f32;
+            unsafe { target.GetDpi(&mut tx, &mut ty) };
+            eprintln!(
+                "DBGTEXT rect=({:.1},{:.1},{:.1},{:.1}) align={:?} size_px=({:.1},{:.1}) dpi=({:.1},{:.1})",
+                rect.x, rect.y, rect.w, rect.h, style.align, size.width, size.height, tx, ty
+            );
+        }
         self.scratch_utf16.clear();
         self.scratch_utf16.extend(text.encode_utf16());
         let dbg_t = std::time::Instant::now();

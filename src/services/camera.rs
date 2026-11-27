@@ -610,7 +610,6 @@ mod tests {
         assert_eq!(frame_body(&packet), bgra);
         assert_eq!(frame_body(&packet).len(), w * h * 4);
     }
-
     #[test]
     fn the_store_key_round_trips_three_states() {
         let original = crate::platform::registry::camera_access();

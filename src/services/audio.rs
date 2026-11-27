@@ -183,6 +183,10 @@ fn take_cmd(cmd: &CmdSlot, timeout: Duration) -> Option<Cmd> {
     slot.take()
 }
 
+/// Take the pending command, waiting up to `timeout` for one to land. The
+/// slot and the condvar share a lock, so a command queued while the worker
+/// was busy is found at once instead of waiting out the full timeout.
+
 fn run(shared: Arc<Mutex<AudioState>>, cmd: Arc<CmdSlot>) {
     crate::app::dbg_spawn_log("audio.rs");
     let mut out_meter: Option<IAudioMeterInformation> = None;
@@ -546,7 +550,6 @@ mod tests {
             start.elapsed()
         );
     }
-
     /// A 1 kHz tone lights band 2 (500-2000 Hz) and nothing else; flat noise is
     /// spread. Catches a broken bit-reversal, twiddle sign, or edge table.
     #[test]

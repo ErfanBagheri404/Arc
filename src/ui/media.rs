@@ -244,6 +244,32 @@ pub fn content(
     out
 }
 
+/// Full-notch backdrop: the cover, blurred, under a scrim. Drawn as its own
+/// scene layer *behind* the chrome, so the dock and header stay legible, and
+/// shaped by the body's live silhouette — ear arcs included — so it can never
+/// spill past the notch. Empty without artwork: the placeholder is a flat
+/// tile, and blurring it only smears grey over the body.
+pub fn backdrop(fw: f32, fh: f32, radii: CornerRadii, state: &MediaState) -> Vec<Node> {
+    if state.art.is_none() {
+        return Vec::new();
+    }
+    let bd = Rect::new(0.0, 0.0, fw, fh);
+    let mut out = Vec::new();
+    out.push(Node::Image {
+        opacity: BACKDROP_ART_ALPHA,
+        blur: BACKDROP_BLUR,
+        rect: bd,
+        handle: crate::core::scene::ImageHandle(state.art.unwrap_or_default()),
+        radii,
+    });
+    out.push(Node::RoundRect {
+        rect: bd,
+        fill: Rgba::rgba(0.0, 0.0, 0.0, BACKDROP_SCRIM),
+        radii,
+    });
+    out
+}
+
 /// Visible lyric lines in the scrolling list. The column between the title
 /// and the progress row only fits a handful at 12 px; the list pans so the
 /// active line stays centred instead of squeezing the type.

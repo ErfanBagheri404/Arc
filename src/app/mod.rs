@@ -8,6 +8,7 @@ pub mod hud;
 mod state;
 pub mod timer;
 
+#[allow(unused_imports)] // LISTEN_W is the tests' yardstick
 pub use state::{IslandState, LISTEN_H, LISTEN_MAX_W, LISTEN_W};
 
 use std::time::{Duration, Instant};
@@ -424,9 +425,9 @@ static DBG_SVC_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 static DBG_SLEEP_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DBG_WANT_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DBG_AT_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DBG_SPAWN_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// TEMP DEBUG: where the loop is right now, sampled by a watchdog thread.
 pub(crate) static STAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static DBG_SPAWN_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DBG_PARK_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DBG_EV_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DBG_POLLS_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -796,6 +797,7 @@ pub fn run() -> std::process::ExitCode {
     let downloads = downloads::Downloads::new();
     let mut shelf = Shelf::load();
     let mut water = crate::services::water::Water::default();
+    water.load();
     let mut water_clock = Instant::now();
     let mut water_acc = 0.0f32;
     let mut last_audio_state: Option<(u8, bool)> = None;
@@ -2420,6 +2422,54 @@ pub fn run() -> std::process::ExitCode {
                 redraw = true;
             }
         }
+        // Brightness: the value Arc last wrote (the panel's read-back is a
+        // 1.5 s poll of the hardware, so it only owns the value once the panel
+        // has caught up). Armed on every change, not on a poll's worth of
+        // change: the gauge eases, so a slider drag tracks the pointer instead
+        // of stepping at the poll's cadence.
+        let bright = crate::services::brightness::cached();
+        if bright != view.bright_pct {
+            view.bright_pct = bright;
+            redraw = true;
+        }
+        if let Some(b) = bright {
+            let changed = match last_brightness.replace(b) {
+                Some(prev) => prev != b,
+                None => false,
+            };
+            if changed {
+                hud.arm(hud::Hud::Brightness(b), now);
+                view.hud = hud.current();
+                view.hud_alpha = hud.fade;
+                view.hud_pct = hud.display_pct();
+                dbg_reason(26);
+                redraw = true;
+            }
+        }
+        // Brightness: the value Arc last wrote (the panel's read-back is a
+        // 1.5 s poll of the hardware, so it only owns the value once the panel
+        // has caught up). Armed on every change, not on a poll's worth of
+        // change: the gauge eases, so a slider drag tracks the pointer instead
+        // of stepping at the poll's cadence.
+        let bright = crate::services::brightness::cached();
+        if bright != view.bright_pct {
+            view.bright_pct = bright;
+            redraw = true;
+        }
+        if let Some(b) = bright {
+            let changed = match last_brightness.replace(b) {
+                Some(prev) => prev != b,
+                None => false,
+            };
+            if changed {
+                hud.arm(hud::Hud::Brightness(b), now);
+                view.hud = hud.current();
+                view.hud_alpha = hud.fade;
+                view.hud_pct = hud.display_pct();
+                dbg_reason(26);
+                redraw = true;
+            }
+        }
         match a.muted {
             Some(m) if m != view.muted => {
                 view.muted = m;
@@ -2473,6 +2523,23 @@ pub fn run() -> std::process::ExitCode {
             view.hud_pct = hud.display_pct();
             dbg_reason(30);
             redraw = true;
+        }
+        // Countdown digits turn like an odometer: any label change (a tick, a
+        // preset, a typed edit) starts a roll from the old face.
+        let timer_label = view.timer.label();
+        if timer_label != view.timer_label {
+            let from = std::mem::take(&mut view.timer_label);
+            view.timer_roll = Some(ui::TimerRoll { from, t: 0.0 });
+            view.timer_label = timer_label;
+            redraw = true;
+        }
+        if let Some(r) = &mut view.timer_roll {
+            r.t += dt.as_secs_f32();
+            if r.t < ui::TIMER_ROLL_SECS + ui::TIMER_ROLL_STAGGER * 8.0 {
+                redraw = true;
+            } else {
+                view.timer_roll = None;
+            }
         }
         // The water reminder runs on its own clock; hitting zero fires the
         // tray balloon and the day's count is persisted, so the drink the
@@ -2581,6 +2648,12 @@ pub fn run() -> std::process::ExitCode {
         for s in &mut view.shelf_pop {
             pop_busy |= s.step(dt.as_secs_f32());
         }
+        // A tile that just landed bubbles in: its spring rides the frame
+        // until it settles, and the island keeps repainting until then.
+        let mut pop_busy = false;
+        for s in &mut view.shelf_pop {
+            pop_busy |= s.step(dt.as_secs_f32());
+        }
         let art_busy = view.art_prev.is_some() && art_fade.step(dt.as_secs_f32());
         if view.art_prev.is_some() && !art_busy {
             view.art_prev = None;
@@ -2600,6 +2673,21 @@ pub fn run() -> std::process::ExitCode {
                 *cur = target;
             }
         }
+        // The water ring chases the real ratio on the same exponential ease, so
+        // a drink or undo sweeps the dots instead of blinking a new arc.
+        let water_pct = if view.water.goal_ml == 0 {
+            0.0
+        } else {
+            (view.water.ml as f32 / view.water.goal_ml as f32).clamp(0.0, 1.0)
+        };
+        let ring_tau = (-dt.as_secs_f32() / 0.18).exp();
+        let ring_d = water_pct - view.water_ring;
+        let ring_busy = ring_d.abs() > 0.001;
+        if ring_busy {
+            view.water_ring += ring_d * (1.0 - ring_tau);
+        } else {
+            view.water_ring = water_pct;
+        }
         STAGE.store(17, std::sync::atomic::Ordering::Relaxed);
         let morph_dt = if hover_changed { 0.0 } else { dt.as_secs_f32() };
         let animating = state.step_dt(morph_dt)
@@ -2609,6 +2697,7 @@ pub fn run() -> std::process::ExitCode {
             || hud.in_flight()
             || art_busy
             || scroll_busy
+            || ring_busy
             || (knob_busy && settings_win.as_ref().is_some_and(|w| w.visible()));
 
         if std::env::var("ARC_DBG_SKIP")
