@@ -50,6 +50,7 @@ pub fn bytes(handle: ImageHandle) -> Option<Vec<u8>> {
 
 /// Registry entry count, for tests.
 #[cfg(test)]
+#[allow(dead_code)]
 pub fn len() -> usize {
     store().lock().expect("image registry poisoned").len()
 }

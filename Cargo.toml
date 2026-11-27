@@ -8,6 +8,8 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+winreg = "0.55"
+windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_DirectComposition",
@@ -27,6 +29,7 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_Media_Audio",
+    "Win32_Media_Speech",
     "Win32_Media_Audio_Endpoints",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_WiFi",
@@ -36,10 +39,14 @@ windows = { version = "0.62", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    # kill-on-close job: the resident whisper-server must not outlive Arc.
+    "Win32_System_JobObjects",
     "Win32_System_Registry",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Wmi",
+    # RPC auth constants for the WMI proxy blanket (external auth on root\wmi).
+    "Win32_System_Rpc",
     # Raw mouse input (`RegisterRawInputDevices`, `RAWINPUTDEVICE`): the sink
     # wake that makes hover enter/leave instant on the click-through notch.
     "Win32_UI_Input",
@@ -66,9 +73,16 @@ windows = { version = "0.62", features = [
     "Foundation_Collections",
     "Graphics_Imaging",
     "Media_Control",
+    # The camera preview: Media Foundation device capture + the Media
+    # Foundation source reader (webcam frames out to BGRA).
+    "Win32_Media_MediaFoundation",
+    # Bluetooth on/off: WinRT Radio state, so the Home tile can report and
+    # toggle the radio instead of only linking to Settings.
+    "Devices_Radios",
     "Storage_Streams",
     "Win32_System_WinRT",
     "Win32_System_Ole",
+    "Win32_System_SystemServices",
 ] }
 # D2D1's geometry sink takes points as windows_numerics::Vector2, and the
 # `windows` crate does not re-export that type, so it must be a direct dep.
@@ -82,6 +96,8 @@ toml = "0.8"
 # grid types only exist behind that feature. Full vte feature set would drag in
 # crossbeam + other crates we don't need.
 vte = { version = "0.15.0", default-features = false, features = ["ansi"] }
+# opencode keeps its transcripts in SQLite, not JSONL — read-only opens only.
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [profile.release]
 opt-level = "z"

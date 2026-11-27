@@ -9,7 +9,9 @@
 //! Do Not Disturb). DynamicNotch has a Focus live activity; this is the
 //! Windows equivalent without inventing a parallel settings store.
 //!
-//! *Brightness* is the monitor's own value via DDC/CI (`GetMonitorBrightness`).
+//! *Brightness* is the monitor's own value: DDC/CI (`GetMonitorBrightness`)
+//! first, then the WMI backlight store (`services::brightness`) for panels
+//! that only answer there — every laptop display, and anything behind a mux.
 //! The `windows` binding for `GetPhysicalMonitorsFromHMONITOR` takes a slice
 //! and derives the size from it, so the classic count-then-fill dance does not
 //! exist here: a one-element slice is the overwhelmingly common case, and
@@ -23,8 +25,7 @@ use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVo
 /// we do not otherwise need, and the value is ABI-stable.
 const DRIVE_REMOVABLE: u32 = 2;
 use windows::Win32::Devices::Display::{
-    GetMonitorBrightness, GetPhysicalMonitorsFromHMONITOR, SetMonitorBrightness,
-    PHYSICAL_MONITOR,
+    GetMonitorBrightness, GetPhysicalMonitorsFromHMONITOR, SetMonitorBrightness, PHYSICAL_MONITOR,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT};
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
@@ -45,8 +46,9 @@ pub fn focus_on() -> bool {
     }
 }
 
-/// Current brightness of the primary monitor as 0..=100, `None` when no
-/// physical monitor reports DD/CI brightness.
+/// Current brightness of the primary panel as 0..=100: DDC/CI when the
+/// monitor speaks it, otherwise the WMI backlight value. `None` when neither
+/// answers — no HUD, never a fake 0 %.
 pub fn brightness() -> Option<u8> {
     // SAFETY: plain handle + caller-owned buffer; all reads follow success.
     unsafe {
@@ -56,7 +58,7 @@ pub fn brightness() -> Option<u8> {
             szPhysicalMonitorDescription: [0; 128],
         }];
         if GetPhysicalMonitorsFromHMONITOR(hmon, &mut monitors).is_err() {
-            return None;
+            return super::brightness::read();
         }
         let mut min = 0u32;
         let mut cur = 0u32;
@@ -66,17 +68,16 @@ pub fn brightness() -> Option<u8> {
             GetMonitorBrightness(monitors[0].hPhysicalMonitor, &mut min, &mut cur, &mut max) != 0;
         let _ = CloseHandle(monitors[0].hPhysicalMonitor);
         if !ok || max <= min {
-            return None;
+            return super::brightness::read();
         }
         let pct = (cur - min) as f32 / (max - min) as f32 * 100.0;
         Some(pct.round().clamp(0.0, 100.0) as u8)
     }
 }
 
-/// Write the primary monitor's brightness as 0..=100 over DDC/CI. Same
-/// shape as [`brightness`] — one physical monitor, failing cleanly on
-/// displays that do not speak DDC/CI. The caller keeps its own mirror, so a
-/// failed write simply means the next read shows the unchanged truth.
+/// Write the primary panel's brightness as 0..=100 — DDC/CI if it answers,
+/// else WMI. Same shape as [`brightness`]: one physical monitor, and a failed
+/// write means the next read shows the unchanged truth.
 pub fn set_brightness(pct: u8) -> bool {
     let target = pct.min(100);
     // SAFETY: handle + out-params, all reads follow success, handle closed.
@@ -87,7 +88,7 @@ pub fn set_brightness(pct: u8) -> bool {
             szPhysicalMonitorDescription: [0; 128],
         }];
         if GetPhysicalMonitorsFromHMONITOR(hmon, &mut monitors).is_err() {
-            return false;
+            return super::brightness::set(target);
         }
         let mut min = 0u32;
         let mut cur = 0u32;
@@ -101,7 +102,7 @@ pub fn set_brightness(pct: u8) -> bool {
             false
         };
         let _ = CloseHandle(monitors[0].hPhysicalMonitor);
-        ok
+        ok || super::brightness::set(target)
     }
 }
 

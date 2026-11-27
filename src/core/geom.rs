@@ -255,7 +255,7 @@ fn notch_segments(rect: &Rect, radii: CornerRadii) -> Vec<PathSegment> {
     // would jump the bottom corners too.
     let cap = (rect.w.min(rect.h) / 2.0).max(0.0);
     let corner_c = |corner: f32| {
-        let t = (((corner / cap) - 0.8) / 0.2).max(0.0).min(1.0);
+        let t = (((corner / cap) - 0.8) / 0.2).clamp(0.0, 1.0);
         SQUIRCLE_C + t * (0.5523 - SQUIRCLE_C)
     };
     let mut segs = Vec::with_capacity(4);
@@ -316,7 +316,7 @@ pub fn squircle_segments(rect: &Rect, radii: CornerRadii) -> Vec<PathSegment> {
     // and only the last fifth of the approach to a full cap eases to the circle
     // constant, so the transition is invisible.
     let corner_c = |corner: f32| {
-        let t = (((corner / cap) - 0.8) / 0.2).max(0.0).min(1.0);
+        let t = (((corner / cap) - 0.8) / 0.2).clamp(0.0, 1.0);
         SQUIRCLE_C + t * (0.5523 - SQUIRCLE_C)
     };
 

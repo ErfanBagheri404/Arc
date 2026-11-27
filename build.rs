@@ -30,7 +30,7 @@ fn find_rc() -> Option<PathBuf> {
             }
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|(ver, _)| std::cmp::Reverse(*ver));
     candidates.pop().map(|(_, dir)| dir.join("rc.exe"))
 }
 

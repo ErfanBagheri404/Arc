@@ -21,17 +21,15 @@ use std::sync::Mutex;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{HBRUSH, UpdateWindow};
+use windows::Win32::Graphics::Gdi::{UpdateWindow, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow,
-};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetWindowLongPtrW,
     IsWindowVisible, PeekMessageW, RegisterClassExW, SetWindowLongPtrW, ShowWindow, CS_HREDRAW,
     CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, MSG, PM_REMOVE, SW_HIDE, SW_SHOW, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_SIZE,
-    WNDCLASSEXW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_SYSMENU, WS_VISIBLE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_SIZE, WNDCLASSEXW,
+    WS_CAPTION, WS_EX_TOOLWINDOW, WS_SYSMENU, WS_VISIBLE,
 };
 
 use super::render::Renderer;
@@ -90,10 +88,7 @@ fn window_px(scale: f32) -> (i32, i32) {
     if measured.is_err() {
         return (cw, ch);
     }
-    (
-        (r.right - r.left).max(1),
-        (r.bottom - r.top).max(1),
-    )
+    ((r.right - r.left).max(1), (r.bottom - r.top).max(1))
 }
 
 /// Events the app hands to `app` after each pump.
@@ -230,8 +225,10 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         }
         WM_SIZE => {
             if let Some(state) = userdata(hwnd) {
-                state.physical =
-                    ((lparam.0 & 0xFFFF) as u32, ((lparam.0 >> 16) & 0xFFFF) as u32);
+                state.physical = (
+                    (lparam.0 & 0xFFFF) as u32,
+                    ((lparam.0 >> 16) & 0xFFFF) as u32,
+                );
             }
             LRESULT(0)
         }
@@ -323,9 +320,7 @@ impl SettingsWindow {
         });
         // SAFETY: publishes the Box's stable address for the window's lifetime;
         // cleared in `Drop` before the Box is freed.
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut WinState) as isize)
-        };
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut WinState) as isize) };
 
         let renderer = Renderer::new(NonNull::new(hwnd.0)?)?;
 
@@ -462,7 +457,10 @@ mod tests {
             let (cw, ch) = client_px(scale);
             let (ww, wh) = window_px(scale);
             assert!(ww > cw, "scale {scale}: width {ww} must exceed client {cw}");
-            assert!(wh > ch, "scale {scale}: height {wh} must exceed client {ch}");
+            assert!(
+                wh > ch,
+                "scale {scale}: height {wh} must exceed client {ch}"
+            );
             // A caption is never thinner than ~20 px at 96 dpi, and it grows
             // with the scale — a one-pixel difference means the adjust was
             // applied at the wrong DPI or skipped.

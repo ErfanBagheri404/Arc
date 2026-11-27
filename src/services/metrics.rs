@@ -85,15 +85,18 @@ impl History {
         &self.samples
     }
 
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.samples.len()
     }
 
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.samples.is_empty()
     }
 
     /// Peak over the retained window. `None` on an empty history.
+    #[allow(dead_code)]
     pub fn peak(&self) -> Option<f32> {
         self.samples
             .iter()
@@ -483,8 +486,8 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(2500);
         loop {
             let snap = s.snapshot();
-            if snap.current.memory_total.is_some() {
-                assert!(snap.current.memory_used.unwrap() <= snap.current.memory_total.unwrap());
+            if let Some(total) = snap.current.memory_total {
+                assert!(snap.current.memory_used.unwrap() <= total);
                 return;
             }
             assert!(Instant::now() < deadline, "sampler published nothing");

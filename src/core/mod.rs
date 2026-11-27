@@ -17,8 +17,6 @@ pub mod imagedb;
 #[allow(dead_code)]
 pub mod scene;
 #[allow(dead_code)]
-pub mod termscreen;
-
 // Re-export barrel: this is the crate's internal public surface, used by layers
 // below. Individual items are not all referenced yet (the island shell landed before
 // some consumers), so the unused-import lint is suppressed deliberately rather than

@@ -236,17 +236,29 @@ impl GalleryState {
             let thumb = self.thumbs.get(slug).copied().flatten().or_else(|| {
                 let dir = pets_dir()?.join(slug);
                 let manifest = std::fs::read_to_string(dir.join("pet.json")).ok()?;
-                let sp = field(&manifest, "spritesheetPath").unwrap_or_else(|| "spritesheet.webp".into());
+                let sp = field(&manifest, "spritesheetPath")
+                    .unwrap_or_else(|| "spritesheet.webp".into());
                 let bytes = std::fs::read(dir.join(sp)).ok()?;
                 let h = crate::core::imagedb::intern(&bytes);
-                if h == ImageHandle(0) { None } else { Some(h) }
+                if h == ImageHandle(0) {
+                    None
+                } else {
+                    Some(h)
+                }
             });
             if thumb.is_some() {
                 self.thumbs.insert(slug.clone(), thumb);
             }
             map.insert(
                 slug.clone(),
-                Tile { slug: slug.clone(), name, installed: true, thumb, busy: false, failed: false },
+                Tile {
+                    slug: slug.clone(),
+                    name,
+                    installed: true,
+                    thumb,
+                    busy: false,
+                    failed: false,
+                },
             );
         }
         for entry in &self.catalog {
@@ -309,8 +321,7 @@ pub struct Gallery {
     queue: std::sync::Arc<Mutex<Vec<Cmd>>>,
 }
 
-static GALLERY: Mutex<Option<std::sync::Arc<Gallery>>> =
-    Mutex::new(None);
+static GALLERY: Mutex<Option<std::sync::Arc<Gallery>>> = Mutex::new(None);
 
 pub fn gallery() -> std::sync::Arc<Gallery> {
     let mut g = GALLERY.lock();
@@ -319,7 +330,10 @@ pub fn gallery() -> std::sync::Arc<Gallery> {
     }
     let inner = std::sync::Arc::new(Mutex::new(GalleryState::default()));
     let queue = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let gal = std::sync::Arc::new(Gallery { inner: inner.clone(), queue: queue.clone() });
+    let gal = std::sync::Arc::new(Gallery {
+        inner: inner.clone(),
+        queue: queue.clone(),
+    });
     // start worker
     let (i, q) = (inner.clone(), queue.clone());
     std::thread::Builder::new()
@@ -340,19 +354,25 @@ fn worker(inner: std::sync::Arc<Mutex<GalleryState>>, queue: std::sync::Arc<Mute
         // Refresh if stale (never fetched, or >5 min).
         let want_refresh = {
             let s = inner.lock();
-            s.refresh_at.map(|t| t.elapsed().as_secs() >= 300).unwrap_or(true)
-                && s.last_attempt.map(|t| t.elapsed().as_secs() >= 60).unwrap_or(true)
+            s.refresh_at
+                .map(|t| t.elapsed().as_secs() >= 300)
+                .unwrap_or(true)
+                && s.last_attempt
+                    .map(|t| t.elapsed().as_secs() >= 60)
+                    .unwrap_or(true)
         };
         if want_refresh {
             let url = MANIFEST_URL;
             let now = Instant::now();
             inner.lock().last_attempt = Some(now);
             if let Some(bytes) = crate::services::net::get_bytes(url, 2 * 1024 * 1024) {
-                if let Some(text) = String::from_utf8(bytes).ok() {
+                if let Ok(text) = String::from_utf8(bytes) {
                     if let Ok(doc) = serde_json::from_str::<ManifestRaw>(&text) {
                         let mut catalog: Vec<CatalogEntry> = Vec::new();
                         for e in doc.pets.unwrap_or_default() {
-                            let Some(slug) = e.slug else { continue; };
+                            let Some(slug) = e.slug else {
+                                continue;
+                            };
                             let slug = slug.trim().to_string();
                             if slug.is_empty() {
                                 continue;
@@ -390,7 +410,8 @@ fn worker(inner: std::sync::Arc<Mutex<GalleryState>>, queue: std::sync::Arc<Mute
                         .map(|e| e.spritesheet_url.clone())
                         .unwrap_or_default();
                     if !url.is_empty() && is_petdex_host(&url) {
-                        if let Some(bytes) = crate::services::net::get_bytes(&url, 8 * 1024 * 1024) {
+                        if let Some(bytes) = crate::services::net::get_bytes(&url, 8 * 1024 * 1024)
+                        {
                             let h = crate::core::imagedb::intern(&bytes);
                             let thumb = if h == ImageHandle(0) { None } else { Some(h) };
                             let mut s = inner.lock();
@@ -406,7 +427,12 @@ fn worker(inner: std::sync::Arc<Mutex<GalleryState>>, queue: std::sync::Arc<Mute
                     s.version += 1;
                 }
                 Cmd::Install(slug) => {
-                    let entry = inner.lock().catalog.iter().find(|e| e.slug == slug).cloned();
+                    let entry = inner
+                        .lock()
+                        .catalog
+                        .iter()
+                        .find(|e| e.slug == slug)
+                        .cloned();
                     let Some(entry) = entry else {
                         let mut s = inner.lock();
                         s.busy = None;
@@ -419,8 +445,16 @@ fn worker(inner: std::sync::Arc<Mutex<GalleryState>>, queue: std::sync::Arc<Mute
                         s.version += 1;
                         continue;
                     }
-                    if let Some(bytes) = crate::services::net::get_bytes(&entry.spritesheet_url, 16 * 1024 * 1024) {
-                        let ext = if entry.spritesheet_url.split('?').next().unwrap_or("").ends_with(".png") {
+                    if let Some(bytes) =
+                        crate::services::net::get_bytes(&entry.spritesheet_url, 16 * 1024 * 1024)
+                    {
+                        let ext = if entry
+                            .spritesheet_url
+                            .split('?')
+                            .next()
+                            .unwrap_or("")
+                            .ends_with(".png")
+                        {
                             ".png"
                         } else {
                             ".webp"
@@ -436,14 +470,18 @@ fn worker(inner: std::sync::Arc<Mutex<GalleryState>>, queue: std::sync::Arc<Mute
                         let _ = std::fs::create_dir_all(&dir);
                         let _ = std::fs::write(dir.join(&sheet_name), &bytes);
                         // pet.json
-                        let meta = if entry.pet_json_url.is_empty() || !is_petdex_host(&entry.pet_json_url) {
+                        let meta = if entry.pet_json_url.is_empty()
+                            || !is_petdex_host(&entry.pet_json_url)
+                        {
                             serde_json::json!({
                                 "id": slug,
                                 "displayName": entry.name,
                                 "spritesheetPath": sheet_name,
                             })
                             .to_string()
-                        } else if let Some(pb) = crate::services::net::get_bytes(&entry.pet_json_url, 64 * 1024) {
+                        } else if let Some(pb) =
+                            crate::services::net::get_bytes(&entry.pet_json_url, 64 * 1024)
+                        {
                             let s = String::from_utf8_lossy(&pb).to_string();
                             if serde_json::from_str::<serde_json::Value>(&s).is_ok() {
                                 s
@@ -489,7 +527,11 @@ fn worker(inner: std::sync::Arc<Mutex<GalleryState>>, queue: std::sync::Arc<Mute
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(if was_empty && !worked { 1000 } else { 100 }));
+        std::thread::sleep(Duration::from_millis(if was_empty && !worked {
+            1000
+        } else {
+            100
+        }));
     }
 }
 
@@ -606,7 +648,7 @@ mod tests {
     use super::*;
 
     #[test]
-fn idle_loop_steps_six_frames_evenly() {
+    fn idle_loop_steps_six_frames_evenly() {
         let e = Instant::now();
         let at = |ms: u64| frame_at(e + Duration::from_millis(ms), e);
         assert_eq!(at(0), 0);

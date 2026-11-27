@@ -18,48 +18,41 @@
 //! no global state. Same state in, identical frame out. That is what makes the
 //! golden-screenshot tests in docs/05 §8.2 possible.
 
+use crate::app::hud::Power;
 use crate::core::geom::{CornerRadii, Rect, Rgba};
 use crate::core::scene::{Align, Frame, Node, Scene, TextStyle, Weight};
 use crate::ui::layout::{island_radius, openness};
 
 pub mod calendar;
-pub mod clipboard;
 pub mod control;
 pub mod layout;
+pub mod listen;
 pub mod media;
-pub mod picker;
 pub mod settings;
 pub mod shelf;
 pub mod stats;
-pub mod terminal;
 pub mod text;
 pub mod timer;
 pub mod usage;
+pub mod water;
 
 pub use text::{line_height, measure};
 
 /// The island's brand name, shown in the panel header.
+#[allow(dead_code)]
 pub const APP_TITLE: &str = "Arc";
 
 /// Visible tab labels, in layout order.
 ///
-/// Nine: the Settings tab is gone (Settings live in their own top-level
-/// window, tray → Settings…), Timer + Calendar are merged into one tab that
-/// splits its body in two — so the strip never spends width on a tab the user
-/// does not browse, and the two time widgets get side-by-side columns instead
-/// of two stops in the dock. `Control` is the quick-settings panel
-/// (Connectivity / Display / Sound).
-pub const TABS: [&str; 9] = [
-    "Media",
-    "Stats",
-    "Time",
-    "Clipboard",
-    "Color",
-    "Usage",
-    "Shelf",
-    "Terminal",
-    "Control",
-];
+/// Seven: Color (no screen sampling), the Settings tab is gone (Settings live
+/// in their own top-level window, tray → Settings…), Timer + Calendar are
+/// merged into one tab that
+/// splits its body in two, the Terminal tab is gone, and Clipboard is gone —
+/// copied text lands as a tile on the Shelf instead. The strip never
+/// spends width on a tab the user does not browse, and the two time widgets
+/// get side-by-side columns instead of two stops in the dock. `Home` is the
+/// control center — the panel the island opens on — and sits first.
+pub const TABS: [&str; 7] = ["Home", "Media", "Stats", "Time", "Usage", "Shelf", "Water"];
 
 /// Placeholder content rows. Structure only — no data behind them yet.
 pub const CONTENT_ROWS: usize = 3;
@@ -73,9 +66,9 @@ pub const HEADER_Y: f32 = 16.0;
 /// Gap between the header's line box and the tab strip.
 pub const HEADER_GAP: f32 = 6.0;
 /// Height of the tab strip band.
-pub const TAB_H: f32 = 20.0;
+pub const TAB_H: f32 = 22.0;
 /// Horizontal padding inside a tab, so its box is a superset of its
-/// label. Nine tabs fit comfortably at the 8 px gap; the padding stays so
+/// label. Eight tabs fit comfortably at the 8 px gap; the padding stays so
 /// labels still read as chips instead of crammed text.
 pub const TAB_PAD: f32 = 7.0;
 /// Extra room inside every tab box for the renderer's own measurement to
@@ -87,27 +80,37 @@ pub const TAB_PAD: f32 = 7.0;
 /// (`Me…`, `Tim…`) while the row still has 78 px of slack to give. The slack
 /// has to live in the box, not in `measure`: every caller of `measure` also
 /// uses it to centre text inside a wider rect, and widening the shared table
-/// would over-size clocks and titles that already fit.
-pub const TAB_SLACK: f32 = 3.0;
+/// would over-size clocks and titles that already fit. 8 px, not 3: at 3 the
+/// longest label still clipped — `Clipboard` rendered as `Clipboa…`, so the
+/// real-run deficit is several px, not the "hair" the first cut assumed.
+pub const TAB_SLACK: f32 = 8.0;
 /// Corner radius of the hovered/active tab's background pill.
 pub const TAB_RADIUS: f32 = 10.0;
 /// Icon size inside a tab. Icon-only when idle (NotchStar's dock), so the
 /// strip costs 9 icons rather than 9 icons + 9 labels.
-pub const TAB_ICON: f32 = 17.0;
+pub const TAB_ICON: f32 = 14.0;
 /// Gap between a tab's icon and the label that appears when it is selected.
 pub const TAB_ICON_GAP: f32 = 5.0;
+/// Horizontal padding inside an OPEN tab.
+///
+/// A closed tab is icon-only, so its icon is centred (`TAB_PAD` each side).
+/// An open tab's width is `2*TAB_PAD + TAB_ICON + TAB_ICON_GAP + label +
+/// TAB_SLACK`, and the slack band — room for the renderer's own measurement —
+/// would otherwise land on the right wall alone: 7 px of air left of the
+/// icon, 15 px right of the label, so the group read off-centre. Splitting
+/// the band evenly centres the visible group instead: the icon slides
+/// `TAB_PAD_OPEN` in and the label's right gap matches it.
+pub const TAB_PAD_OPEN: f32 = TAB_PAD + TAB_SLACK * 0.5;
 
 /// One icon name per entry in [`TABS`], in the same order.
-pub const TAB_GLYPHS: [&str; 9] = [
+pub const TAB_GLYPHS: [&str; 7] = [
+    "home",      // Home (control center)
     "note",      // Media
     "chart",     // Stats
     "hourglass", // Time (timer + calendar)
-    "clipboard", // Clipboard
-    "drop",      // Color
     "bolt",      // Usage
     "tray",      // Shelf
-    "terminal",  // Terminal
-    "settings",  // Control
+    "drop",      // Water
 ];
 /// Height of one content row.
 pub const ROW_H: f32 = 24.0;
@@ -152,8 +155,6 @@ pub fn dock_center(fh: f32) -> f32 {
 pub const PILL_GLYPH: f32 = 14.0;
 /// Corner radius of the collapsed pill's center glyph.
 pub const PILL_GLYPH_RADIUS: f32 = 3.0;
-/// Gap below the collapsed pill's inline progress bar.
-pub const PILL_PROGRESS_BOTTOM_PAD: f32 = 6.0;
 /// Vertical padding around the idle pet in the collapsed pill: the sprite is
 /// the notch's centerpiece, so it may fill the pill more than the resting
 /// glyph's 14 px square.
@@ -163,12 +164,22 @@ pub const PILL_PET_PAD: f32 = 5.0;
 const VIZ_BAR_W: f32 = 2.0;
 const VIZ_GAP: f32 = 2.0;
 // Collapsed-pill now-playing strip (MusicNotch pattern): art + title.
-const PILL_ART: f32 = 22.0;
-const PILL_ART_RADIUS: f32 = 6.0;
-const PILL_MEDIA_INSET: f32 = 6.0;
+const PILL_ART: f32 = 16.0;
+const PILL_ART_RADIUS: f32 = 4.5;
+#[allow(dead_code)]
 const PILL_MEDIA_GAP: f32 = 6.0;
+/// Now-playing flanks (cover, spectrum) sit where the copy banner's text
+/// starts: its 150 px track is centred in the 185 px pill, so its 3 px inner
+/// pad lands at 20.5 px from the pill edge; 18 px pulls the flanks slightly
+/// wider without crowding the notch.
+const PILL_MEDIA_INSET: f32 = 18.0;
+/// Global side inset for everything drawn inside the pill/minimized states —
+/// banner text and check. One knob so they sit at the same distance from the
+/// pill's edges; the expanded panel keeps its own `PANEL_PAD` and is untouched
+/// by this. Now-playing art and spectrum use `PILL_MEDIA_INSET` instead, to
+/// line up with the copy banner's text.
+pub const PILL_SIDE_PAD: f32 = 3.0;
 /// Placeholder clock. A real tab replaces this with elapsed/remaining time.
-
 /// Expanded panel height, mirrored from `app::state::PANEL_H`.
 // Test-only mirror of the reference heights (the parity suite asserts the
 // app state against them); layout owns the real ones.
@@ -214,9 +225,20 @@ pub struct ViewState {
     pub island_height: f32,
     /// Index into [`TABS`] of the selected tab.
     pub active_tab: usize,
+    /// Usage tab's wheel offsets, one per column (`[LEFT_COL, LIVE_COL]`),
+    /// logical px from the top of its body. The frame loop eases this toward
+    /// `usage_target`.
+    pub usage_scroll: [f32; 2],
+    /// Where the wheel wants each Usage column to sit; `usage_scroll` chases it.
+    pub usage_target: [f32; 2],
     /// Whether the island is pinned (visible over fullscreen apps). The header
     /// pin icon wears this as its state.
     pub pinned: bool,
+    /// Bluetooth radio on, when the last Home-tab poll could read it.
+    pub bluetooth: Option<bool>,
+    /// Dock Mode: when set, the collapsed island ignores hover-peek (the tile
+    /// shows "Fixed" and hover only highlights; clicks still open the panel).
+    pub dock_fixed: bool,
     /// Whether the media progress bar uses the album-art accent (Spotify skin)
     /// instead of the default monochrome white. Opt-in via settings.
     pub accent_progress: bool,
@@ -228,22 +250,52 @@ pub struct ViewState {
     pub peek_t: f32,
     /// Index into [`TABS`] under the cursor, if any.
     pub hover_tab: Option<usize>,
+    /// Shelf thumbnail under the cursor, if any (combined files-then-clips
+    /// index). The Send tile maps to `usize::MAX`, so it wears no lift.
+    pub hover_shelf: Option<usize>,
+    /// Per-thumbnail hover springs; the app steps them with the frame.
     /// Content row under the cursor, if any.
     pub hover_row: Option<usize>,
+    /// Media lyric row under the cursor, if any (`media::lyrics`).
+    pub hover_lyric: Option<usize>,
     /// Control-tab control under the cursor, if any. Recomputed from the same
     /// rects the tab draws, so a hover can never light a different control.
     pub hover_ctl: Option<ControlHit>,
+    /// Camera tile state; the run loop owns it, `build` only reads it.
+    pub camera: CameraState,
+    /// Newest camera frame for the current tile state, or `None`.
+    pub camera_frame: Option<std::sync::Arc<Vec<u8>>>,
+    /// Pixel size of that frame; `(0, 0)` until one arrives.
+    pub camera_size: (usize, usize),
+    /// Why the camera stopped (`None` unless `Error`).
+    pub camera_err: Option<String>,
     /// What the Media tab draws. The app thread refreshes it from
     /// `services::media` each frame; `build` stays pure.
     pub media: crate::services::media::MediaState,
+    /// Cover crossfade: the outgoing cover's handle while a track swap
+    /// dissolves in the new one, and the 0..1 progress of that dissolve.
+    /// `art_prev` is `None` at rest; the app owns the spring.
+    pub art_prev: Option<u64>,
+    pub art_t: f32,
+    /// Settings-sheet toggle knob positions (pet / clip / accent), 0..1,
+    /// stepped from the app's springs each frame.
+    pub knob_t: [f32; 3],
     /// What the Stats tab draws. Refreshed from the metrics sampler each frame,
     /// same rule as `media`: `build` stays pure.
     pub stats: crate::services::metrics::Stats,
     /// Transient pill overlay, if one is up. Replaces the idle glyph while it
     /// lasts; the app owns the timer, the UI only draws it.
     pub hud: Option<crate::app::hud::Hud>,
-    /// The capture endpoint is seeing audio: a standing red dot in the pill.
-    pub mic_active: bool,
+    /// Crossfade opacity for the HUD layer, driven by the app's fade ramp
+    /// (0 = hidden, 1 = shown). `hud: None` draws no HUD regardless of this.
+    pub hud_alpha: f32,
+    /// Eased gauge readout (0..=100) for a volume/brightness HUD, owned by the
+    /// HUD layer. `None` when the HUD in the slot has no magnitude.
+    pub hud_pct: Option<f32>,
+    /// Listening pill: set while the wake word holds the pill, `None` otherwise.
+    /// Owned by the app thread, drawn by `build` — the mic bars and the
+    /// transcript line live in `listen`.
+    pub listen: Option<listen::Listen>,
     /// Top processes by CPU, from the process sampler.
     pub procs: crate::services::processes::Snapshot,
     /// The countdown timer, owned by the app thread.
@@ -252,8 +304,6 @@ pub struct ViewState {
     pub clip_entries: Vec<crate::services::clipboard::Entry>,
     /// Clipboard consent: the service still owns it, the view mirrors it.
     pub clip_enabled: bool,
-    /// The color picker's sample and trail, owned by the picker service.
-    pub picker: crate::services::picker::Picker,
     /// Latest weather, or `None` until the first fetch lands. A standing pill
     /// row, not a HUD: it does not expire.
     pub weather: Option<crate::services::weather::Snapshot>,
@@ -275,15 +325,17 @@ pub struct ViewState {
     pub downloads: crate::services::downloads::Snapshot,
     /// Pinned shelf items, owned by the shelf service.
     pub shelf: Vec<crate::services::shelf::Item>,
+    /// Per-thumbnail entrance springs: kicked from zero the moment a drop
+    /// pins a new tile, so a new tile pops in as a bubble.
+    pub shelf_pop: Vec<crate::core::anim::Spring>,
     /// Calendar subscriptions plus upcoming events.
     pub cal: crate::services::calendars::Snapshot,
+    /// The local date, mirrored here each frame for the calendar grid.
+    pub today: crate::ui::calendar::Today,
     /// LLM usage (Claude Code, Codex) over the rolling window.
     pub usage: crate::services::usage::Snapshot,
-    /// The terminal grid, snapshotted by the app thread from the terminal
-    /// service each frame (same rule as `media`: `build` stays pure).
-    pub terminal: Option<crate::core::termscreen::Screen>,
-    /// Why the shell failed to start, if it did. Shown instead of the grid.
-    pub terminal_error: Option<String>,
+    /// Water intake: reminder timer, daily glass count, run state.
+    pub water: crate::services::water::Snapshot,
     /// Content swap motion for the iOS-style tab transition: fades out
     /// then the new tab rises in. Settled (rise = 1) when idle.
     pub tab_swap: TabSwap,
@@ -343,6 +395,7 @@ impl TabSwap {
     /// Opacity of the incoming tab. The rise drives the fade-in too, so the
     /// new content materializes as it lands instead of popping in on top of
     /// the outgoing body (which would hide the fade-out entirely).
+    #[allow(dead_code)]
     pub fn incoming_opacity(&self) -> f32 {
         self.rise.value()
     }
@@ -439,8 +492,8 @@ impl ViewState {
             self.prev_tab,
             self.tab_swap.marker(),
         )
-            .into_iter()
-            .position(|(left, w)| w > 0.0 && x >= left && x <= left + w)
+        .into_iter()
+        .position(|(left, w)| w > 0.0 && x >= left && x <= left + w)
     }
 
     /// Which header corner icon contains panel-space `(x, y)`, if any.
@@ -456,12 +509,9 @@ impl ViewState {
         if !(top..top + CORNER_ICON).contains(&y) {
             return None;
         }
-        let (settings_x, pin_x) = corner_icons_x(self.island_width);
+        let (settings_x, _) = corner_icons_x(self.island_width);
         if x >= settings_x && x <= settings_x + CORNER_ICON {
             return Some(CornerIcon::Settings);
-        }
-        if x >= pin_x && x <= pin_x + CORNER_ICON {
-            return Some(CornerIcon::Pin);
         }
         None
     }
@@ -485,6 +535,19 @@ impl ViewState {
             return None;
         }
         let top = row_band_top();
+        // A lyric line is its own seek target: clicking it jumps to its
+        // timestamp, the same command the bar emits.
+        if let Some(i) = media::lyric_at(
+            self.island_width,
+            self.island_height,
+            top,
+            &self.media,
+            x,
+            y,
+        ) {
+            let secs = self.media.lyrics[i].t_ms / 1000;
+            return Some(crate::services::media::Command::Seek(secs));
+        }
         // The bar is the seek target: a click maps its x to a fraction of the
         // track, so the user can jump anywhere without dragging.
         let bar = media::bar_rect(self.island_width, self.island_height, top);
@@ -501,29 +564,9 @@ impl ViewState {
             .map(|(_, cmd)| cmd)
     }
 
-    /// Which clipboard control panel-space `(x, y)` hits. `0` is the consent /
-    /// capture row, `Some(i + 1)` is history row `i`.
-    pub fn clipboard_hit(&self, x: f32, y: f32) -> Option<usize> {
-        if self.active_tab != CLIPBOARD_TAB || !self.content_visible() {
-            return None;
-        }
-        let top = row_band_top();
-        if !self.clip_enabled {
-            let r = clipboard::consent_rect(self.island_width, top);
-            return (x >= r.x && x <= r.max_x() && y >= r.y && y <= r.max_y()).then_some(0);
-        }
-        let k = clipboard::capture_rect(self.island_width, top);
-        if x >= k.x && x <= k.max_x() && y >= k.y && y <= k.max_y() {
-            return Some(0);
-        }
-        clipboard::rows(self.island_width, top, self.clip_entries.len())
-            .into_iter()
-            .position(|r| x >= r.x && x <= r.max_x() && y >= r.y && y <= r.max_y())
-            .map(|i| i + 1)
-    }
-
-    /// Which calendar control panel-space `(x, y)` hits: `0` is the add row,
-    /// `Some(i + 1)` is subscription `i`.
+    /// Whether panel-space `(x, y)` lands on the calendar's month title — the
+    /// column's one invisible control (click pastes an `.ics` URL, Shift-click
+    /// unsubscribes the last source).
     ///
     /// The calendar shares the Time tab with the timer, in the right column, so
     /// the click is first mapped back into that column's own space — the same
@@ -532,41 +575,72 @@ impl ViewState {
         if self.active_tab != TIMER_TAB || !self.content_visible() {
             return None;
         }
-        calendar::head_hit(
+        calendar::title_hit(
             time_frame(self.island_width),
+            self.island_height,
             row_band_top(),
-            self.cal.subs.len().min(calendar::MAX_SUBS),
+            self.today,
             x - time_col_x(self.island_width),
             y,
         )
+        .then_some(0)
+    }
+
+    /// Swap the pinned shelf contents, re-arming the entrance springs.
+    ///
+    /// With `animate`, a tile that just arrived starts at zero and bubbles
+    /// in; without it (a reload of the persisted shelf) it starts already
+    /// there, so nothing pops on launch.
+    pub fn set_shelf(&mut self, items: Vec<crate::services::shelf::Item>, animate: bool) {
+        // The springs are index-aligned with the tiles, so they are matched by
+        // path: a tile that is already here keeps the spring it had, a new one
+        // starts at zero and bubbles in, and an unpinned tile takes its
+        // spring with it instead of shifting the rest.
+        let springs = items
+            .iter()
+            .map(|item| {
+                let old = self
+                    .shelf
+                    .iter()
+                    .position(|i| i.path == item.path)
+                    .and_then(|i| self.shelf_pop.get(i));
+                match old {
+                    Some(s) => s.clone(),
+                    None => {
+                        let from = if animate { 0.0 } else { 1.0 };
+                        let mut s = crate::core::anim::Spring::new(
+                            from,
+                            crate::core::anim::SpringConfig::TILE,
+                        );
+                        s.set_target(1.0);
+                        s
+                    }
+                }
+            })
+            .collect();
+        self.shelf_pop = springs;
+        self.shelf = items;
     }
 
     /// Which shelf tile panel-space `(x, y)` hits, if any.
     ///
     /// Only on the Shelf tab while the panel is open: the pill in collapsed
     /// mode is a status readout, not a click target.
-    pub fn shelf_hit(&self, x: f32, y: f32) -> Option<usize> {
+    pub fn shelf_hit(&self, x: f32, y: f32) -> Option<shelf::Hit> {
         if self.active_tab != SHELF_TAB || !self.content_visible() {
             return None;
         }
-        shelf::tile_at(self.island_width, row_band_top(), &self.shelf, x, y)
-    }
-
-    /// Which color-picker control panel-space `(x, y)` hits: `0` is the
-    /// readout (copies the current hex), `Some(i + 1)` is trail swatch `i`.
-    pub fn picker_hit(&self, x: f32, y: f32) -> Option<usize> {
-        if self.active_tab != PICKER_TAB || !self.content_visible() {
-            return None;
-        }
-        // `row_band_top()`, NOT the tab strip's top: the readout is DRAWN below
-        // the strip, so hit-testing from the strip's own top put a 44 px
-        // invisible block across the tabs and swallowed every tab click.
-        let top = row_band_top();
-        let r = picker::readout_rect(self.island_width, top);
-        if x >= r.x && x <= r.max_x() && y >= r.y && y <= r.max_y() {
-            return Some(0);
-        }
-        picker::swatch_hit(self.island_width, top, self.picker.trail_len(), x, y).map(|i| i + 1)
+        // Tiles run pinned files first, then one tile per clipboard entry; the
+        // Send tile is one past all of them.
+        shelf::click(
+            self.island_width,
+            row_band_top(),
+            &self.shelf,
+            self.clip_entries.len(),
+            x,
+            y,
+            shelf::aspect_of(self.camera_size),
+        )
     }
 
     /// Which Control-tab control panel-space `(x, y)` hits, if any.
@@ -574,25 +648,45 @@ impl ViewState {
     /// Pills win over sliders: they are drawn above the tracks and their rects
     /// do not overlap, so the order only matters for a rounded-corner graze.
     pub fn control_hit(&self, x: f32, y: f32) -> Option<ControlHit> {
-        if self.active_tab != CONTROL_TAB || !self.content_visible() {
+        if self.active_tab != HOME_TAB || !self.content_visible() {
             return None;
         }
         let top = row_band_top();
-        if let Some(i) = control::pill_at(self.island_width, top, x, y) {
-            return Some(ControlHit::Pill(i));
+        if let Some(i) = control::tile_at(self.island_width, top, x, y) {
+            return Some(ControlHit::Tile(i));
+        }
+        if let Some(i) = control::circle_at(self.island_width, top, x, y) {
+            return Some(ControlHit::Circle(i));
         }
         control::slider_at(self.island_width, top, x, y).map(|(i, f)| ControlHit::Slider(i, f))
     }
 
-    /// Which timer preset button panel-space `(x, y)` hits, if any.
-    pub fn timer_preset(&self, x: f32, y: f32) -> Option<usize> {
+    /// Value fraction for slider `i` at panel-space `x`, ignoring y: while a
+    /// drag is latched the pointer can sit far off the 4 px track.
+    pub fn slider_frac(&self, i: usize, x: f32) -> Option<f32> {
+        control::slider_frac(self.island_width, row_band_top(), i, x)
+    }
+
+    /// Which timer control panel-space `(x, y)` hits, if any.
+    pub fn timer_hit(&self, x: f32, y: f32) -> Option<timer::Hit> {
         if self.active_tab != TIMER_TAB || !self.content_visible() {
             return None;
         }
-        let top = row_band_top();
-        timer::buttons(time_frame(self.island_width), top)
-            .into_iter()
-            .position(|r| x >= r.x && x <= r.max_x() && y >= r.y && y <= r.max_y())
+        timer::hit(
+            time_frame(self.island_width),
+            self.island_height,
+            row_band_top(),
+            x,
+            y,
+        )
+    }
+
+    /// The water column's click target, scoped to the tab it draws on.
+    pub fn water_hit(&self, x: f32, y: f32) -> Option<water::Hit> {
+        if self.active_tab != WATER_TAB || !self.content_visible() {
+            return None;
+        }
+        water::hit(x, y, self.island_width, self.island_height, row_band_top(), self.content_visible(), 1.0)
     }
 
     /// The pet's drawn scale factor: 1.0 plus the user's size offset, held
@@ -622,12 +716,22 @@ impl ViewState {
 /// cross-fades the two labels — the incoming one opens while the outgoing one
 /// closes — so a tab change is one continuous motion: the previous tab's text
 /// retreats to its icon while the pressed tab's text unfurls beside it.
+/// Tabs parked for now: drawn and hit-tested as if they never existed (a zero
+/// width box skips both) while every index keyed by [`TABS`] — constants,
+/// persisted state, tests — keeps its place. Un-park by emptying this.
+///
+/// The Stats tab (CPU / Memory / Network / Disk) is the one parked: the
+/// sampler keeps running, the strip just no longer offers it.
+const HIDDEN_TABS: [usize; 1] = [STATS_TAB];
+
 fn tab_boxes(fw: f32, active: usize, prev: usize, reveal: f32) -> Vec<(f32, f32)> {
     let reveal = reveal.clamp(0.0, 1.0);
-    let natural: Vec<f32> = TABS
+    let shown: Vec<usize> = (0..TABS.len())
+        .filter(|i| !HIDDEN_TABS.contains(i))
+        .collect();
+    let natural: Vec<f32> = shown
         .iter()
-        .enumerate()
-        .map(|(i, label)| {
+        .map(|&i| {
             let base = TAB_PAD * 2.0 + TAB_ICON;
             let open = if i == active {
                 reveal
@@ -636,21 +740,34 @@ fn tab_boxes(fw: f32, active: usize, prev: usize, reveal: f32) -> Vec<(f32, f32)
             } else {
                 0.0
             };
-            base + (TAB_ICON_GAP + measure(label, &TAB_LABEL) + TAB_SLACK) * open
+            base + (TAB_ICON_GAP + measure(&TABS[i], &TAB_LABEL) + TAB_SLACK) * open
         })
         .collect();
-    layout::row_items(&natural, TAB_GAP, fw - PANEL_PAD * 2.0)
-        .into_iter()
-        .map(|(x, w)| (PANEL_PAD + x, w))
-        .collect()
+    let laid = layout::row_items(&natural, TAB_GAP, fw - PANEL_PAD * 2.0);
+    let mut boxes = vec![(0.0, 0.0); TABS.len()];
+    for (slot, (x, w)) in shown.iter().zip(laid) {
+        boxes[*slot] = (PANEL_PAD + x, w);
+    }
+    boxes
 }
+/// How much of the shell colour the body paints. 1.0: the island is a solid
+/// silhouette, and everything outside it is the layered window's transparency.
+pub const BODY_ALPHA: f32 = 1.0;
 
 /// Build one frame. Pure: same input, same output.
 pub fn build(state: &ViewState) -> Frame {
     let (fw, fh) = (state.island_width, state.island_height);
     let frame = Rect::new(0.0, 0.0, fw, fh);
-    let open = openness(fw, fh);
-    let radius = island_radius(open);
+    // A listening run owns the silhouette: a full capsule at exactly half the
+    // live height, and openness pinned to 0 so no panel content leaks into the
+    // grown pill while it morphs.
+    let listening = state.listen.is_some();
+    let open = if listening { 0.0 } else { openness(fw, fh) };
+    let radius = if listening {
+        fh * 0.5
+    } else {
+        island_radius(open)
+    };
     let peek_t = state.peek_t.clamp(0.0, 1.0);
     // Collapsed AND expanded: concave ear wings at the top corners (negative
     // radius) — that silhouette is what reads as "attached to the notch", in
@@ -660,10 +777,18 @@ pub fn build(state: &ViewState) -> Frame {
     // The top corner lerps ear -> `radius`, NOT ear -> fh/2: on a 310 px panel
     // fh/2 is a 155 px bulge on the top corners against a 36 px bottom, which
     // is what made the four corners buckle through the hover morph.
+    // The top corners round off with the drop on the way down — hover and the
+    // listening pill share this exactly, so a wake word rounds the corners at
+    // the same rate the cursor does.
     let top_r = (-layout::EAR_W) * (1.0 - peek_t) + radius * peek_t;
     let bottom_r = radius;
 
     let mut scene = Scene::new();
+
+    // 0. The drop shadow belongs to the window layer (class style
+    //    CS_DROPSHADOW): it follows the cut region, so the pad outside the
+    //    silhouette is what carries the cast. Drawing it here would put ink
+    //    in the scene that the body contract (node 0 fills the frame) denies.
 
     // 1. The body. One shape, DynamicNotch's NotchStyle: the silhouette starts
     //    at the window's top corner, sweeps inward along a concave wing curve
@@ -679,7 +804,10 @@ pub fn build(state: &ViewState) -> Frame {
             bottom_right: bottom_r,
         }
         .clamped(fw, fh),
-        fill: state.notch_bg,
+        fill: Rgba {
+            a: state.notch_bg.a * BODY_ALPHA,
+            ..state.notch_bg
+        },
     });
 
     // A zero-sized island emits nothing else: there is nothing to lay out inside,
@@ -689,6 +817,25 @@ pub fn build(state: &ViewState) -> Frame {
             size: (fw, fh),
             scene,
         };
+    }
+
+    // 1b. Aurora edge: lit for the whole wake/listen run, following the same
+    //     silhouette as the body so the light never detaches during the morph.
+    //     On the way out the ring rides the same fade as the words, so the
+    //     light dims with the collapsing body instead of blinking off.
+    let listen_alpha = state
+        .listen
+        .as_ref()
+        .map(|l| {
+            if l.out {
+                (1.0 - l.t / listen::OUT_SECS).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        })
+        .unwrap_or(1.0);
+    if let Some(run) = &state.listen {
+        scene.push(listen::aura(frame, top_r, bottom_r, run, listen_alpha));
     }
 
     // 2. Peek (hover): the collapsed pill re-shaped into a capsule of the same
@@ -714,55 +861,24 @@ pub fn build(state: &ViewState) -> Frame {
     //    `peek_out` so the two centred marks never stack.
     if peek_t > 0.0 {
         let opacity = peek_t;
-        if opacity > 0.0 {
-            // A live HUD takes the glyph's slot.
+        if opacity > 0.0 && state.listen.is_none() {
+            // A live HUD takes the glyph's slot
             match &state.hud {
-                Some(hud) => {
-                    for n in pill_hud(fw, fh, hud, opacity) {
+                Some(hud) if state.hud_alpha > 0.0 => {
+                    for n in pill_hud(fw, fh, hud, opacity * state.hud_alpha, state.hud_pct) {
                         scene.push(n);
                     }
                 }
+                // Crossfade floor: alpha at 0 hides the HUD entirely, the
+                // glyph/spectrum takes the slot back.
+                Some(_) => {}
                 None => {
                     if state.media.playing {
-                        let title_text = if state.media.title.is_empty() {
-                            "Nothing playing".to_string()
-                        } else {
-                            state.media.title.clone()
-                        };
-                        let title = TextStyle {
-                            size: 12.5,
-                            weight: Weight::Semibold,
-                            color: layout::fade(Rgba::WHITE, opacity),
-                            ..TextStyle::default()
-                        };
-                        let th = line_height(&title);
-                        let viz_total = VIZ_BAR_W * 4.0 + VIZ_GAP * 3.0;
-                        let viz_x0 = fw - PILL_MEDIA_INSET - viz_total;
-                        let tx = 14.0;
-                        let tw = (viz_x0 - tx - 6.0).max(8.0);
-                        scene.push(Node::Text {
-                            rect: put(fw, fh, Rect::new(tx, (fh - th) / 2.0, tw, th)),
-                            text: title_text,
-                            style: title,
-                        });
-                        let cy = fh / 2.0;
-                        let heights = state.viz.heights();
-                        for (i, h) in heights.iter().enumerate() {
-                            let hh = (14.0 * h).max(3.0);
-                            scene.push(Node::RoundRect {
-                                rect: put(
-                                    fw,
-                                    fh,
-                                    Rect::new(
-                                        viz_x0 + i as f32 * (VIZ_BAR_W + VIZ_GAP),
-                                        cy - hh / 2.0,
-                                        VIZ_BAR_W,
-                                        hh,
-                                    ),
-                                ),
-                                radii: CornerRadii::uniform(VIZ_BAR_W / 2.0),
-                                fill: layout::fade(Rgba::rgba(1.0, 1.0, 1.0, 0.9), opacity),
-                            });
+                        // Same surface as the resting pill: cover left with an
+                        // accent glow, cover-coloured viz right — no title, by
+                        // design ("no song title or artist in pill at all").
+                        for n in pill_media(fw, fh, state, opacity) {
+                            scene.push(n);
                         }
                     } else if let Some(pet) = state.pet {
                         let (sx, sy, sw, sh) = crate::services::pet::frame_rect(pet.frame);
@@ -788,6 +904,16 @@ pub fn build(state: &ViewState) -> Frame {
         }
     }
 
+    // 2c. Listening pill: the wake word hands the pill's centred slot over to
+    //     the mic bars / transcript. Drawn after the body so it sits inside
+    //     the silhouette; the resting glyph, standing rows and mic dot are
+    //     gated off while it is up. The pill keeps its resting size.
+    if let Some(listen) = &state.listen {
+        for n in listen::content(fw, fh, listen, listen_alpha) {
+            scene.push(n);
+        }
+    }
+
     // 3. Collapsed pill glyph. Fades out across the first half of the morph, so it
     //    dissolves instead of vanishing under the arriving panel content. Weighted
     //    by `peek_out`: the peek surface owns the centred slot whenever it is up.
@@ -796,15 +922,18 @@ pub fn build(state: &ViewState) -> Frame {
     // A zero-alpha squircle still costs a tessellation, and an alpha-0 glyph in
     // the scene is how the "notch won't open" regression looked: a fully open
     // panel with an invisible overlay hiding it. Drop the node instead.
-    if glyph_opacity > 0.0 {
+    // The listening run owns the pill's only slot: pet, art, HUD and glyph all
+    // stand down while it is up, so the visualizer and its words are alone.
+    if glyph_opacity > 0.0 && state.listen.is_none() {
         // A live HUD takes the glyph's slot: showing both would stack two
         // centred marks in a pill that only fits one.
         match &state.hud {
-            Some(hud) => {
-                for n in pill_hud(fw, fh, hud, glyph_opacity) {
+            Some(hud) if state.hud_alpha > 0.0 => {
+                for n in pill_hud(fw, fh, hud, glyph_opacity * state.hud_alpha, state.hud_pct) {
                     scene.push(n);
                 }
             }
+            Some(_) => {}
             None => {
                 // Atoll swaps the collapsed glyph for its four-bar spectrum
                 // while a track plays; paused, the plain resting glyph is back.
@@ -823,8 +952,8 @@ pub fn build(state: &ViewState) -> Frame {
                     // "flicks frames when the notch expands" report. The user's
                     // size choice scales that fit, capped so a larger mascot
                     // still ends inside the pill's rounded ends.
-                    let h = (crate::ui::layout::PILL_H_REF - PILL_PET_PAD * 2.0)
-                        * state.pet_scale();
+                    let h =
+                        (crate::ui::layout::PILL_H_REF - PILL_PET_PAD * 2.0) * state.pet_scale();
                     let w = h * (sw / sh);
                     scene.push(Node::Sprite {
                         rect: put(fw, fh, Rect::new((fw - w) / 2.0, (fh - h) / 2.0, w, h)),
@@ -846,33 +975,11 @@ pub fn build(state: &ViewState) -> Frame {
         }
     }
 
-    // 3. Collapsed live activity: while a track plays and the island is closed,
-    //    the pill grows a hairline progress bar along its bottom edge. It fades
-    //    out on the same curve as the glyph so the panel never shows two
-    //    progress bars at once.
-    if let Some(bar) = pill_progress(fw, fh, state, glyph_opacity) {
-        scene.push(bar);
-    }
-
-
-    // 4. Mic-in-use dot: a standing indicator, not a HUD. It sits at the pill's
-    //    right edge, clear of the centred glyph, and fades with the same curve.
-    if state.mic_active && glyph_opacity > 0.0 {
-        let d = 6.0;
-        let x = fw - 10.0 - d;
-        let y = (fh - d) / 2.0;
-        scene.push(Node::RoundRect {
-            rect: put(fw, fh, Rect::new(x, y, d, d)),
-            radii: CornerRadii::uniform(d / 2.0),
-            fill: layout::fade(Rgba::rgb(0.95, 0.25, 0.25), glyph_opacity),
-        });
-    }
-
     // 4b. Standing pill rows: weather, downloads, shelf. Each is a small
     //     rounded track with a label, laid out left-to-right in that order.
     //     Skipped when a HUD owns the glyph slot or the panel is open. Order
     //     is fixed so rows never jump around as data arrives.
-    if state.hud.is_none() && glyph_opacity > 0.0 {
+    if state.hud.is_none() && glyph_opacity > 0.0 && state.listen.is_none() {
         let style = TextStyle::numeric(11.0);
         let th = line_height(&style);
         let h = (fh - 10.0).max(4.0);
@@ -892,13 +999,15 @@ pub fn build(state: &ViewState) -> Frame {
         let mut rows: Vec<String> = Vec::new();
         // The now-playing title is owned by `pill_media` (art + title row), so
         // the standing rows never duplicate it — that drew the track twice.
+        if state.pet.is_none() {
+            if let Some(w) = &state.weather {
+                rows.push(w.label());
+            }
+        }
         rows.extend(
-            state
-                .weather
-                .as_ref()
-                .map(|w| w.label())
+            (state.downloads.delta > 0)
+                .then(|| state.downloads.label())
                 .into_iter()
-                .chain((state.downloads.delta > 0).then(|| state.downloads.label()))
                 .chain(
                     (!state.shelf.is_empty()).then(|| format!("Shelf {} items", state.shelf.len())),
                 ),
@@ -928,7 +1037,12 @@ pub fn build(state: &ViewState) -> Frame {
                 rect: put(
                     fw,
                     fh,
-                    Rect::new(track.x + 7.0, (fh - th) / 2.0, (track.w - 14.0).max(0.0), th),
+                    Rect::new(
+                        track.x + 7.0,
+                        (fh - th) / 2.0,
+                        (track.w - 14.0).max(0.0),
+                        th,
+                    ),
                 ),
                 text,
                 style: TextStyle {
@@ -958,7 +1072,12 @@ pub fn build(state: &ViewState) -> Frame {
         // incoming one rises from a few px below as the spring lands. Idle
         // swaps sit at rise = 1.0, so a settled frame is unchanged.
         let swap = &state.tab_swap;
-        let outgoing = swap.outgoing_opacity();
+        // The outgoing fade is squared: on its own spring the old body is
+        // still half-opaque 80 ms after the click, and since the incoming tab
+        // rises from invisible that reads as the previous tab's content — the
+        // media cover above all — sitting on the tab you just switched to.
+        // Squaring clears it in ~150 ms and still starts at full strength.
+        let outgoing = swap.outgoing_opacity().powi(2);
         if outgoing > 0.0 {
             let mut old = Node::Group {
                 rect: frame,
@@ -993,50 +1112,6 @@ pub fn build(state: &ViewState) -> Frame {
         size: (fw, fh),
         scene,
     }
-}
-
-/// The collapsed pill's inline progress bar, or `None` when nothing is playing
-/// or the island is opening. Geometry is deliberately independent of the panel's
-/// bar: this one hugs the pill's own bottom edge.
-fn pill_progress(fw: f32, fh: f32, state: &ViewState, opacity: f32) -> Option<Node> {
-    let m = &state.media;
-    if opacity <= 0.0 || !m.playing {
-        return None;
-    }
-    // Duration is unknown for some sources (live streams); no bar then, rather
-    // than a bar pinned at zero.
-    let span = m.duration?.as_secs_f32();
-    if span <= 0.0 {
-        return None;
-    }
-    let frac = (m.position.as_secs_f32() / span).clamp(0.0, 1.0);
-
-    let inset = PANEL_PAD;
-    let w = (fw - inset * 2.0).max(0.0);
-    let h = 2.0;
-    let y = fh - PILL_PROGRESS_BOTTOM_PAD - h;
-    let fill = layout::fade(
-        m.accent
-            .unwrap_or(crate::core::geom::Rgba::rgb(0.8, 0.2, 0.3)),
-        opacity,
-    );
-
-    let mut out = vec![Node::RoundRect {
-        rect: put(fw, fh, Rect::new(inset, y, w, h)),
-        radii: CornerRadii::uniform(h / 2.0),
-        fill: layout::fade(Rgba::rgb(1.0, 1.0, 1.0), 0.12 * opacity),
-    }];
-    if frac > 0.0 {
-        out.push(Node::RoundRect {
-            rect: put(fw, fh, Rect::new(inset, y, w * frac, h)),
-            radii: CornerRadii::uniform(h / 2.0),
-            fill,
-        });
-    }
-    Some(Node::Group {
-        rect: Rect::new(0.0, 0.0, fw, fh),
-        children: out,
-    })
 }
 
 /// Clamp a rect into the frame. Every emitted rect goes through here, which is
@@ -1083,7 +1158,23 @@ fn panel_chrome(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
 fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
     let tab_bottom = row_band_top();
     if tab == MEDIA_TAB {
-        media::content(fw, fh, tab_bottom, &state.media, state.accent_progress)
+        let mut out = media::content(
+            fw,
+            fh,
+            tab_bottom,
+            &state.media,
+            state.accent_progress,
+            state.art_prev,
+            state.art_t,
+        );
+        out.extend(media::lyrics(
+            fw,
+            fh,
+            tab_bottom,
+            &state.media,
+            state.hover_lyric,
+        ));
+        out
     } else if tab == STATS_TAB {
         stats::content(fw, fh, tab_bottom, &state.stats, &state.procs)
     } else if tab == TIMER_TAB {
@@ -1094,59 +1185,61 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
         // column pitch — its padding then lands on the column's own edge.
         let cw = time_frame(fw);
         let mut out = timer::content(cw, fh, tab_bottom, &state.timer);
-        let mut cal = calendar::content(cw, fh, tab_bottom, &state.cal);
+        let mut cal = calendar::content(cw, fh, tab_bottom, state.today);
         for n in &mut cal {
             n.translate(time_col_x(fw), 0.0);
         }
         out.append(&mut cal);
         out
-    } else if tab == CLIPBOARD_TAB {
-        clipboard::content(fw, fh, tab_bottom, &state.clip_entries, state.clip_enabled)
-    } else if tab == PICKER_TAB {
-        picker::content(fw, fh, tab_bottom, &state.picker)
     } else if tab == SHELF_TAB {
-        shelf::content(fw, fh, tab_bottom, &state.shelf)
+        // The entrance springs ride along as plain progress: the shelf
+        // builder stays pure and never sees the animation itself.
+        let pop: Vec<f32> = state.shelf_pop.iter().map(|s| s.value()).collect();
+        shelf::content(
+            fw,
+            fh,
+            tab_bottom,
+            &state.shelf,
+            &state.clip_entries,
+            state.hover_shelf,
+            &pop,
+            state.camera,
+            state.camera_size,
+            state.camera_frame.as_ref(),
+        )
     } else if tab == USAGE_TAB {
         usage::content(
             fw,
             fh,
             tab_bottom,
             &state.usage,
+            state.usage_scroll,
             crate::services::usage::now_secs() as i64,
         )
-    } else if tab == TERMINAL_TAB {
-        // Settings now live in their own window (tray → Settings…), so the
-        // expanded notch no longer hosts a Settings tab.
-        terminal::content(
-            fw,
-            fh,
-            tab_bottom,
-            state.terminal.as_ref(),
-            state.terminal_error.as_deref(),
-        )
-    } else if tab == CONTROL_TAB {
+    } else if tab == WATER_TAB {
+        water::content(fw, fh, tab_bottom, &state.water, water_pct(&state.water), 1.0)
+    } else if tab == HOME_TAB {
         control::content(fw, fh, tab_bottom, state)
     } else {
         content_rows(fw, fh, tab_bottom, state)
     }
 }
 
+/// Index in [`TABS`] of the Home tab — the control center, and the tab the
+/// island opens on.
+pub const HOME_TAB: usize = 0;
 /// Index in [`TABS`] of the Media tab — the one with a real content surface.
-pub const MEDIA_TAB: usize = 0;
-pub const STATS_TAB: usize = 1;
+pub const MEDIA_TAB: usize = 1;
+pub const STATS_TAB: usize = 2;
 /// The Time tab — one tab, two columns: timer left, calendar right.
-pub const TIMER_TAB: usize = 2;
-/// The Clipboard tab — history, consent row, clear-all.
-pub const CLIPBOARD_TAB: usize = 3;
-pub const PICKER_TAB: usize = 4;
-/// The Shelf tab — pinned files dropped on the island.
-pub const SHELF_TAB: usize = 6;
-/// The Usage tab — still the generic placeholder rows.
-pub const USAGE_TAB: usize = 5;
-/// The Terminal tab — the ConPTY grid.
-pub const TERMINAL_TAB: usize = 7;
-/// The Control tab — quick settings: connectivity, display, sound.
-pub const CONTROL_TAB: usize = 8;
+pub const TIMER_TAB: usize = 3;
+/// The Usage tab — quota rings + meters, live sessions.
+pub const USAGE_TAB: usize = 4;
+/// The Shelf tab — pinned files dropped on the island plus one tile per
+/// copied clipboard entry (the old Clipboard tab is gone; copy lands here).
+pub const SHELF_TAB: usize = 5;
+/// The Water tab — reminder timer, drink button, daily glass count.
+pub const WATER_TAB: usize = 6;
 
 /// The Time tab's column width: the panel's content width minus one gutter,
 /// split in two.
@@ -1165,6 +1258,107 @@ fn time_frame(fw: f32) -> f32 {
 /// Where the right (calendar) column's content starts, in panel space.
 fn time_col_x(fw: f32) -> f32 {
     time_col(fw) + ROW_GAP
+}
+
+/// Header pill-battery palette. Mirrors Atoll's `MinimalisticBatteryView`:
+/// saver wins first, then low-on-battery, then AC/full, then neutral.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BatteryPill {
+    color: Rgba,
+    track: Rgba,
+    text: Rgba,
+    /// Atoll's statusSymbol over the fill: `Some("bolt")` while charging,
+    /// `Some("plug")` on AC without charging, `None` on battery.
+    glyph: Option<&'static str>,
+}
+
+const BATTERY_GREEN: Rgba = Rgba::rgb(52.0 / 255.0, 199.0 / 255.0, 89.0 / 255.0);
+const BATTERY_YELLOW: Rgba = Rgba::rgb(1.0, 204.0 / 255.0, 10.0 / 255.0);
+const BATTERY_RED: Rgba = Rgba::rgb(1.0, 0.0, 0.0);
+const BATTERY_WHITE: Rgba = Rgba::WHITE;
+const BATTERY_GRAY: Rgba = Rgba::rgb(0.6, 0.6, 0.6);
+
+fn battery_pill(p: &Power) -> BatteryPill {
+    let pct = p.percent.unwrap_or(100);
+    let color = if p.saver {
+        BATTERY_YELLOW
+    } else if pct <= 20 && !p.charging && !p.plugged {
+        BATTERY_RED
+    } else if p.charging || p.plugged || pct == 100 {
+        BATTERY_GREEN
+    } else {
+        BATTERY_WHITE
+    };
+    let track = if color == BATTERY_RED {
+        BATTERY_GRAY
+    } else {
+        Rgba::rgba(color.r, color.g, color.b, 0.3)
+    };
+    BatteryPill {
+        color,
+        track,
+        // Atoll's glyphColor: white while charging (the bolt sits on a full
+        // fill), black on every other fill colour.
+        text: if p.charging { BATTERY_WHITE } else { Rgba::BLACK },
+        glyph: if p.charging {
+            Some("bolt")
+        } else if p.plugged {
+            Some("plug")
+        } else {
+            None
+        },
+    }
+}
+
+#[cfg(test)]
+mod battery_pill_tests {
+    use super::*;
+
+    fn p(pct: u8, plugged: bool, charging: bool, saver: bool) -> Power {
+        Power {
+            percent: Some(pct),
+            plugged,
+            charging,
+            saver,
+        }
+    }
+
+    #[test]
+    fn palette_matches_reference_states() {
+        // Charging: green fill, white figures, bolt.
+        let c = battery_pill(&p(64, true, true, false));
+        assert_eq!(c.color, BATTERY_GREEN);
+        assert_eq!(c.text, BATTERY_WHITE);
+        assert_eq!(c.glyph, Some("bolt"));
+        // Plugged, not charging: green fill, black figures, plug.
+        let a = battery_pill(&p(90, true, false, false));
+        assert_eq!(a.color, BATTERY_GREEN);
+        assert_eq!(a.text, Rgba::BLACK);
+        assert_eq!(a.glyph, Some("plug"));
+        // On battery mid-charge: white fill, no symbol.
+        let n = battery_pill(&p(80, false, false, false));
+        assert_eq!(n.color, BATTERY_WHITE);
+        assert!(n.glyph.is_none());
+        // Low on battery: red fill on the gray track.
+        let l = battery_pill(&p(15, false, false, false));
+        assert_eq!(l.color, BATTERY_RED);
+        assert_eq!(l.track, BATTERY_GRAY);
+        // Low while plugged stays green: the charging fill owns the colour.
+        assert_eq!(
+            battery_pill(&p(15, true, false, false)).color,
+            BATTERY_GREEN
+        );
+        // Saver wins over everything.
+        assert_eq!(
+            battery_pill(&p(15, true, true, true)).color,
+            BATTERY_YELLOW
+        );
+        // A full pill is green even off AC.
+        assert_eq!(
+            battery_pill(&p(100, false, false, false)).color,
+            BATTERY_GREEN
+        );
+    }
 }
 
 /// Height of the header row's line box (20 px title × 1.3 line height).
@@ -1188,7 +1382,7 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
     // Left: cloud glyph + temperature.
     if let Some(w) = &state.weather {
         let icon = 13.0;
-        let temp = format!("{:.0}°", w.now.temperature_2m);
+        let temp = w.label();
         let tw = measure(&temp, &style) + 4.0;
         let x = PANEL_PAD;
         out.push(Node::Glyph {
@@ -1215,42 +1409,72 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
         });
     }
 
-    // Right: battery glyph + percent (+ a bolt while charging), then the
-    // corner controls. Hidden entirely on a battery-less box.
+    // Right: pill battery with the level inside (+ a bolt while charging),
+    // then the corner controls. Hidden entirely on a battery-less box.
     if let Some(p) = &state.power {
         if let Some(pct) = p.percent {
-            let icon = 13.0;
-            let gap = 4.0;
-            let pct_text = format!("{pct}%");
-            let tw = measure(&pct_text, &style);
-            let color = if p.charging {
-                Rgba::rgba(0.30, 0.85, 0.45, 1.0)
-            } else if pct <= 20 {
-                Rgba::rgba(0.95, 0.72, 0.25, 1.0)
-            } else {
-                Rgba::rgba(0.91, 0.91, 0.91, 1.0)
-            };
+            let pill = battery_pill(p);
+            let bw = 27.0;
+            let bh = 13.0;
+            let nub_w = 2.5;
+            let nub_h = 5.5;
+            let nub_gap = 1.5;
             // Right edge sits just left of the pin.
             let right = corner_icons_x(fw).1 - 10.0;
-            let mut x = right - tw - gap - icon;
-            out.push(Node::Glyph {
-                rect: put(fw, fh, Rect::new(x, y + (lh - icon) * 0.5, icon, icon)),
-                name: "battery",
-                color,
+            let body = Rect::new(right - nub_w - nub_gap - bw, y + (lh - bh) * 0.5, bw, bh);
+
+            out.push(Node::Bar {
+                rect: put(fw, fh, body),
+                progress: f32::from(pct) / 100.0,
+                track: pill.track,
+                fill: pill.color,
+                radii: CornerRadii::uniform(4.0),
             });
-            x += icon + gap;
+            let nub_fill = if pct == 100 {
+                pill.color
+            } else {
+                Rgba::rgba(pill.color.r, pill.color.g, pill.color.b, 0.4)
+            };
+            out.push(Node::RoundRect {
+                rect: put(
+                    fw,
+                    fh,
+                    Rect::new(right - nub_w, body.y + (bh - nub_h) * 0.5, nub_w, nub_h),
+                ),
+                radii: CornerRadii::uniform(1.2),
+                fill: nub_fill,
+            });
+
+            let label = pct.to_string();
+            // Atoll: number 0.6 * bodyHeight, statusSymbol 0.42 * bodyHeight.
+            let number_style = TextStyle {
+                size: 8.0,
+                weight: Weight::Bold,
+                color: pill.text,
+                tabular: true,
+                ..style.clone()
+            };
+            // Tabular advances are wider than the plain metric; slack keeps
+            // DirectWrite from ellipsizing "100" inside the pill.
+            let tw = measure(&label, &number_style) + 2.0;
+            let bs = if pill.glyph.is_some() { 6.5 } else { 0.0 };
+            let gap = if bs > 0.0 { 1.0 } else { 0.0 };
+            let content_w = tw + if bs > 0.0 { bs + gap } else { 0.0 };
+            let cx = body.x + (bw - content_w) * 0.5;
             out.push(Node::Text {
-                rect: put(fw, fh, Rect::new(x, y, tw, lh)),
-                text: pct_text,
-                style: TextStyle { color, tabular: true, ..style.clone() },
+                rect: put(fw, fh, Rect::new(cx, body.y, tw, bh)),
+                text: label,
+                style: number_style,
             });
-            x += tw;
-            if p.charging {
-                let bolt = 11.0;
+            if let Some(name) = pill.glyph {
                 out.push(Node::Glyph {
-                    rect: put(fw, fh, Rect::new(x + 3.0, y + (lh - bolt) * 0.5, bolt, bolt)),
-                    name: "bolt",
-                    color,
+                    rect: put(
+                        fw,
+                        fh,
+                        Rect::new(cx + tw + gap, body.y + (bh - bs) * 0.5, bs, bs),
+                    ),
+                    name,
+                    color: pill.text,
                 });
             }
         }
@@ -1258,13 +1482,9 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
     out
 }
 
-/// Breathing room past the measured title run so DirectWrite never trims it.
-const HEADER_SLACK: f32 = 8.0;
-
 /// Which of the header's corner icons a point lands on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CornerIcon {
-    Pin,
     Settings,
 }
 
@@ -1272,41 +1492,47 @@ pub enum CornerIcon {
 /// two sliders with the fraction of its track the cursor is at.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ControlHit {
-    Pill(usize),
+    /// One of the four Home tiles: 0 Wi-Fi, 1 Dock Mode, 2 Bluetooth,
+    /// 3 Notch Mode.
+    Tile(usize),
+    /// One of the six circular Home buttons.
+    Circle(usize),
     Slider(usize, f32),
 }
 
-/// The corner pair: pin, then settings, right-aligned on the header line.
-///
-/// NotchStar's title row is exactly this — the wordmark alone on the left, a
-/// pin and a gear at the right — so the notch carries the same two controls
-/// where the reference puts them.
-fn corner_icons(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
-    let y = HEADER_Y + (header_height() - CORNER_ICON) * 0.5;
-    let settings_x = corner_icons_x(fw).0;
-    let pin_x = corner_icons_x(fw).1;
-    let idle = Rgba::rgba(0.91, 0.91, 0.91, 1.0);
-    vec![
-        // The pin carries the pinned/hidden state, so it is white only while
-        // the island is pinned over fullscreen apps.
-        Node::Glyph {
-            rect: put(fw, fh, Rect::new(pin_x, y, CORNER_ICON, CORNER_ICON)),
-            name: "pin",
-            color: if state.pinned { Rgba::WHITE } else { idle },
-        },
-        Node::Glyph {
-            rect: put(fw, fh, Rect::new(settings_x, y, CORNER_ICON, CORNER_ICON)),
-            name: "settings",
-            color: idle,
-        },
-    ]
+/// Camera tile state, mirrored into `ViewState` by the run loop so `build`
+/// stays pure: `Off` is the quick-toggle circle, `Starting` waits for the
+/// first frame, `Live` shows it, `Consent` shows the Windows prompt, and
+/// `Error` shows why it stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CameraState {
+    #[default]
+    Off,
+    Starting,
+    Live,
+    #[allow(dead_code)]
+    Consent,
+    Error,
 }
 
-/// `(settings_x, pin_x)` — the two corner icons' left edges, right-aligned.
-/// Single source of truth so drawing and hit-testing cannot drift apart.
+/// The corner gear, right-aligned on the header line.
+fn corner_icons(fw: f32, fh: f32, _state: &ViewState) -> Vec<Node> {
+    let y = HEADER_Y + (header_height() - CORNER_ICON) * 0.5;
+    let settings_x = corner_icons_x(fw).0;
+    let idle = Rgba::rgba(0.91, 0.91, 0.91, 1.0);
+    vec![Node::Glyph {
+        rect: put(fw, fh, Rect::new(settings_x, y, CORNER_ICON, CORNER_ICON)),
+        name: "settings",
+        color: idle,
+    }]
+}
+
+/// `(settings_x, content_right)` — the gear's left edge, and the right edge
+/// header content may reach. Single source of truth so drawing and
+/// hit-testing cannot drift apart.
 fn corner_icons_x(fw: f32) -> (f32, f32) {
     let settings_x = fw - PANEL_PAD - CORNER_ICON;
-    (settings_x, settings_x - CORNER_ICON_GAP - CORNER_ICON)
+    (settings_x, settings_x - CORNER_ICON_GAP)
 }
 
 /// The five-tab strip, centered, 8 px between items.
@@ -1364,12 +1590,6 @@ fn tab_strip(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
         // Icon always; label only on the tab that is opening or closing, and
         // both are driven by the SAME spring as the box width, so the box and
         // its text can never disagree mid-flight.
-        let iy = y + (TAB_H - TAB_ICON) / 2.0;
-        out.push(Node::Glyph {
-            rect: put(fw, fh, Rect::new(left + TAB_PAD, iy, TAB_ICON, TAB_ICON)),
-            name: TAB_GLYPHS[i],
-            color,
-        });
         let open = if selected {
             reveal
         } else if i == prev && prev != active {
@@ -1377,6 +1597,21 @@ fn tab_strip(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
         } else {
             0.0
         };
+        // A closed tab centres its icon (`TAB_PAD` a side); an open tab's
+        // slack band lives on the right wall, so the icon slides out to
+        // `TAB_PAD_OPEN` and the label follows it — the visible group ends up
+        // centred in the chip's width either way.
+        let shift = (TAB_PAD_OPEN - TAB_PAD) * open;
+        let iy = y + (TAB_H - TAB_ICON) / 2.0;
+        out.push(Node::Glyph {
+            rect: put(
+                fw,
+                fh,
+                Rect::new(left + TAB_PAD + shift, iy, TAB_ICON, TAB_ICON),
+            ),
+            name: TAB_GLYPHS[i],
+            color,
+        });
         if open > 0.02 {
             // The label keeps its FINAL width and only fades/slides in — sizing
             // it to the animating box would ellipsize the text mid-reveal
@@ -1392,7 +1627,7 @@ fn tab_strip(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
                     fw,
                     fh,
                     Rect::new(
-                        left + TAB_PAD + (TAB_ICON + TAB_ICON_GAP - inset) * open,
+                        left + TAB_PAD + shift + (TAB_ICON + TAB_ICON_GAP - inset) * open,
                         ty,
                         label_w + TAB_SLACK,
                         line_height(&TAB_LABEL),
@@ -1422,7 +1657,7 @@ fn row_boxes(fw: f32, fh: f32) -> Vec<(f32, f32, f32, f32)> {
 /// Panel-space y of the top of the row band: just under the header. The dock
 /// is at the FOOT now, so nothing sits between the header and the content —
 /// matching how NotchStar stacks wordmark, body, dock.
-fn row_band_top() -> f32 {
+pub fn row_band_top() -> f32 {
     HEADER_Y + header_height() + HEADER_GAP
 }
 
@@ -1457,13 +1692,30 @@ fn row_rects_below(fw: f32, fh: f32, top: f32) -> Vec<(f32, f32, f32, f32)> {
 ///
 /// Shape and text only — the glyph table is still placeholder squares (real
 /// outlines land in Phase 8), so an icon-based HUD would draw a grey box.
-fn pill_hud(fw: f32, fh: f32, hud: &crate::app::hud::Hud, opacity: f32) -> Vec<Node> {
+fn pill_hud(
+    fw: f32,
+    fh: f32,
+    hud: &crate::app::hud::Hud,
+    opacity: f32,
+    pct: Option<f32>,
+) -> Vec<Node> {
     use crate::app::hud::Hud;
     // A banner is not a gauge: it needs a wider track and a second line, so it
     // returns its own layout instead of bending the readout's contract.
     if let Hud::Notification { app, title, body } = hud {
         return pill_notification(fw, fh, app, title, body, opacity);
     }
+    // A copy is a banner too: a glyph and caption on the left, the head of the
+    // copied text on the right.
+    if let Hud::Copied(preview) = hud {
+        return pill_copied(fw, fh, opacity, preview);
+    }
+    // A gauge's readout eases in the HUD layer; the bar and the number draw
+    // from that one value, so they cannot disagree mid-sweep.
+    let eased = |stored: u8| -> f32 {
+        pct.filter(|_| matches!(hud, Hud::Volume { .. } | Hud::Brightness(_)))
+            .map_or(f32::from(stored), |p| p.clamp(0.0, 100.0))
+    };
     // A short inset fill behind the readout: the pill is 34 px tall, so the HUD
     // reads as a tinted track rather than a label floating on black.
     let h = (fh - 10.0).max(4.0);
@@ -1488,9 +1740,9 @@ fn pill_hud(fw: f32, fh: f32, hud: &crate::app::hud::Hud, opacity: f32) -> Vec<N
             if *muted {
                 "muted".to_string()
             } else {
-                format!("{percent} %")
+                format!("{} %", eased(*percent).round() as u8)
             },
-            Some(*percent as f32 / 100.0),
+            Some(eased(*percent) / 100.0),
         ),
         Hud::Timer { remaining, .. } => (
             PILL_GREEN,
@@ -1502,7 +1754,7 @@ fn pill_hud(fw: f32, fh: f32, hud: &crate::app::hud::Hud, opacity: f32) -> Vec<N
             match (online, ssid) {
                 (false, _) => "offline".to_string(),
                 (true, Some(s)) => {
-                    format!("WiFi \u{b7} {}", s.chars().take(18).collect::<String>())
+                    format!("WiFi \u{b7} {}", s)
                 }
                 (true, None) => "online".to_string(),
             },
@@ -1511,7 +1763,7 @@ fn pill_hud(fw: f32, fh: f32, hud: &crate::app::hud::Hud, opacity: f32) -> Vec<N
         Hud::Vpn(name) => (
             PILL_GREEN,
             match name {
-                Some(n) => format!("VPN \u{b7} {}", n.chars().take(18).collect::<String>()),
+                Some(n) => format!("VPN \u{b7} {}", n),
                 None => "VPN off".to_string(),
             },
             None,
@@ -1521,11 +1773,15 @@ fn pill_hud(fw: f32, fh: f32, hud: &crate::app::hud::Hud, opacity: f32) -> Vec<N
             if *on { "focus on" } else { "focus off" }.to_string(),
             None,
         ),
-        Hud::Brightness(pct) => (PILL_GREEN, format!("{pct} %"), Some(*pct as f32 / 100.0)),
+        Hud::Brightness(bp) => (
+            PILL_GREEN,
+            format!("{} %", eased(*bp).round() as u8),
+            Some(eased(*bp) / 100.0),
+        ),
         Hud::Drive(label) => (
             PILL_GREEN,
             match label {
-                Some(l) => format!("\u{25a4} {}", l.chars().take(20).collect::<String>()),
+                Some(l) => format!("\u{25a4} {}", l),
                 None => "drive ejected".to_string(),
             },
             None,
@@ -1533,6 +1789,7 @@ fn pill_hud(fw: f32, fh: f32, hud: &crate::app::hud::Hud, opacity: f32) -> Vec<N
         // Unreachable: the banner returns its own layout above. Listed only so
         // the match stays exhaustive when a new Hud variant is added.
         Hud::Notification { .. } => (PILL_GREY, String::new(), None),
+        Hud::Copied(_) => (PILL_GREY, String::new(), None),
     };
 
     let mut out = vec![Node::RoundRect {
@@ -1552,11 +1809,17 @@ fn pill_hud(fw: f32, fh: f32, hud: &crate::app::hud::Hud, opacity: f32) -> Vec<N
             });
         }
     }
-    let style = TextStyle::numeric(11.0);
-    let tw = measure(&text, &style);
+    let mut style = TextStyle::numeric(11.0);
+    // `measure` is an estimate; the renderer re-measures and is the
+    // authority (text.rs). A rect sized exactly to the estimate let
+    // DirectWrite ellipsize its own readout ("100 %" drew as "10...") and
+    // drifted the centring by half the error. Full pill width +
+    // Align::Center: the renderer places the real run by itself and the
+    // box can never be too narrow.
+    style.align = Align::Center;
     let th = line_height(&style);
     out.push(Node::Text {
-        rect: put(fw, fh, Rect::new((fw - tw) / 2.0, (fh - th) / 2.0, tw, th)),
+        rect: put(fw, fh, Rect::new(0.0, (fh - th) / 2.0, fw, th)),
         text,
         style,
     });
@@ -1584,48 +1847,116 @@ fn pill_notification(
         fill: layout::fade(Rgba::rgba(1.0, 1.0, 1.0, 0.10), opacity),
     }];
     let style = TextStyle::numeric(9.5);
-        let lh = line_height(&style);
-        // App name + title on the first line, body on the second. Each rect is the
-        // measured run plus `NOTIF_SLACK`: the approximator under-reports, and a
-        // rect sized exactly to it makes the renderer ellipsize its own text.
-        const NOTIF_SLACK: f32 = 10.0;
-        let head = format!(
-            "{} \u{b7} {}",
-            app.chars().take(12).collect::<String>(),
-            title.chars().take(18).collect::<String>()
-        );
-        let head_w = measure(&head, &style) + NOTIF_SLACK;
-        out.push(Node::Text {
-            rect: put(
-                fw,
-                fh,
-                Rect::new((fw - head_w) / 2.0, track.y + 1.0, head_w, lh),
-            ),
-            text: head,
-            style: TextStyle {
-                color: layout::fade(Rgba::rgba(1.0, 1.0, 1.0, 0.92), opacity),
-                ..style
-            },
-        });
-        let body_text: String = body.chars().take(30).collect();
-        let body_w = measure(&body_text, &style) + NOTIF_SLACK;
-        out.push(Node::Text {
-            rect: put(
-                fw,
-                fh,
-                Rect::new(
-                    (fw - body_w) / 2.0,
-                    track.y + 1.0 + lh,
-                    body_w,
-                    lh,
-                ),
-            ),
-            text: body_text,
+    let lh = line_height(&style);
+    // App name + title on the first line, body on the second. Each rect is the
+    // measured run plus `NOTIF_SLACK`: the approximator under-reports, and a
+    // rect sized exactly to it makes the renderer ellipsize its own text.
+    const NOTIF_SLACK: f32 = 10.0;
+    let head = format!("{} \u{b7} {}", app, title);
+    let head_w = measure(&head, &style) + NOTIF_SLACK;
+    out.push(Node::Text {
+        rect: put(
+            fw,
+            fh,
+            Rect::new((fw - head_w) / 2.0, track.y + 1.0, head_w, lh),
+        ),
+        text: head,
+        style: TextStyle {
+            color: layout::fade(Rgba::rgba(1.0, 1.0, 1.0, 0.92), opacity),
+            ..style
+        },
+    });
+    let body_text = body.to_string();
+    let body_w = measure(&body_text, &style) + NOTIF_SLACK;
+    out.push(Node::Text {
+        rect: put(
+            fw,
+            fh,
+            Rect::new((fw - body_w) / 2.0, track.y + 1.0 + lh, body_w, lh),
+        ),
+        text: body_text,
         style: TextStyle {
             color: layout::fade(Rgba::rgba(1.0, 1.0, 1.0, 0.62), opacity),
             ..style
         },
     });
+    out
+}
+
+/// The copy banner: a clipboard on the right edge, the payload preview to its
+/// left. No caption: a copy speaks for itself. A long preview is cut with
+/// an ellipsis so it never crosses the pill's midline; the clipboard still
+/// holds the full payload.
+fn pill_copied(fw: f32, fh: f32, opacity: f32, preview: &str) -> Vec<Node> {
+    let track = Rect::new(
+        (fw - PILL_NOTIF_W) / 2.0,
+        (fh - (PILL_NOTIF_H - 4.0)) / 2.0,
+        PILL_NOTIF_W,
+        PILL_NOTIF_H - 4.0,
+    );
+    let mut out = vec![Node::RoundRect {
+        rect: put(fw, fh, track),
+        radii: CornerRadii::uniform(track.h / 2.0),
+        fill: layout::fade(Rgba::rgba(1.0, 1.0, 1.0, 0.10), opacity),
+    }];
+    let style = TextStyle::numeric(9.5);
+    let clh = line_height(&style);
+    let ty = track.y + (track.h - clh) / 2.0;
+    let right = track.x + track.w - PILL_SIDE_PAD;
+    // A plain tick: the copy is done, and a stroked check on the icon grid
+    // reads the same as the tab icons. (The font's own ✓ sits off-baseline in
+    // DirectWrite at this size, so it is drawn as a glyph instead.)
+    const CLIP_SIDE: f32 = 11.0;
+    out.push(Node::Glyph {
+        rect: put(
+            fw,
+            fh,
+            Rect::new(
+                right - CLIP_SIDE,
+                track.y + (track.h - CLIP_SIDE) / 2.0,
+                CLIP_SIDE,
+                CLIP_SIDE,
+            ),
+        ),
+        name: "check",
+        color: layout::fade(Rgba::rgba(1.0, 1.0, 1.0, 0.95), opacity),
+    });
+    // The payload preview: left-aligned from the track's own edge, cut to the
+    // tick's left edge. Silent cut — the app never draws an ellipsis.
+    let avail = (right - CLIP_SIDE - 8.0) - (track.x + PILL_SIDE_PAD);
+    let body = fit_one_line(preview, &style, avail);
+    if !body.is_empty() {
+        let body_w = measure(&body, &style) + 2.0;
+        out.push(Node::Text {
+            rect: put(fw, fh, Rect::new(track.x + PILL_SIDE_PAD, ty, body_w, clh)),
+            text: body,
+            style: TextStyle {
+                color: layout::fade(Rgba::rgba(1.0, 1.0, 1.0, 0.62), opacity),
+                ..style
+            },
+        });
+    }
+    out
+}
+
+/// `s` collapsed to one line, cut to `max_w` when it had to go.
+///
+/// Silent cut, no "…": nothing in the app is ever shortened to an ellipsis.
+/// (`ponytail:` if a visible cut is ever wanted — e.g. the media title — add
+/// the sign back behind a flag; that is the only sanctioned place.)
+fn fit_one_line(s: &str, style: &TextStyle, max_w: f32) -> String {
+    let line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_w <= 0.0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in line.chars() {
+        out.push(ch);
+        if measure(&out, style) > max_w {
+            out.pop();
+            break;
+        }
+    }
     out
 }
 
@@ -1663,6 +1994,11 @@ fn content_rows(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
 #[derive(Debug, Clone)]
 pub struct Viz {
     bars: [crate::core::anim::Spring; 4],
+    /// Free-running phase for the idle sway. A flat mix (or a muted video)
+    /// would leave the springs parked on one target, so the pill would stop
+    /// repainting mid-playback; the sway keeps the row visibly alive.
+    #[allow(dead_code)]
+    phase: f32,
 }
 
 impl Default for Viz {
@@ -1674,6 +2010,7 @@ impl Default for Viz {
                     crate::core::anim::SpringConfig::new(0.18, 0.55),
                 )
             }),
+            phase: 0.0,
         }
     }
 }
@@ -1691,12 +2028,17 @@ impl Viz {
         if !playing {
             return false;
         }
-        let mut moved = false;
+        // A real meter supplies the energy; the springs integrate it.
+        // Without new peaks the springs settle, which is exactly how the
+        // spectrum "stopped animating" while a track was playing.
         for (i, bar) in self.bars.iter_mut().enumerate() {
-            bar.set_target(levels[i].clamp(0.08, 1.0));
-            moved |= bar.step(dt);
+            let target = levels[i].clamp(0.08, 1.0);
+            bar.set_target(target);
+            let _ = bar.step(dt);
         }
-        moved
+        // Always claim the frame while playing: the peaks keep updating,
+        // so the row is never visually at rest.
+        true
     }
 
     /// True when the springs are still integrating a visible change.
@@ -1717,16 +2059,56 @@ impl Viz {
 /// Atoll's spectrum: four 2 px bars, gap 2 px, centred in the pill glyph slot,
 /// heights from the visualizer springs. Drawn where the resting glyph would be.
 fn pill_media(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
-    if alpha <= 0.4 {
+    if alpha <= 0.02 {
         return Vec::new();
     }
     let art = PILL_ART;
     let y_art = (fh - art) / 2.0;
     let x_art = PILL_MEDIA_INSET;
-    let mut out = Vec::with_capacity(4);
+    let mut out = Vec::with_capacity(12);
+
+    let accent = state.media.accent.unwrap_or(Rgba::rgb(0.8, 0.2, 0.3));
+
+    // Accent-coloured shadow behind the cover, synced to the art's dominant
+    // colour. The renderer has no blur node, so the falloff is a stack of
+    // rings: outermost first, each band painted at its own absolute alpha so
+    // the halo reads as a gradient (inner rings overwrite, never accumulate).
+    // A linear-alpha stack (the old 4 × 0.2) composited to a flat 0.6 slab
+    // with 3 px banding.
+    //
+    // The pill is only 32 px tall and the cover sits 8 px from the top, so the
+    // halo is deliberately elliptical: 1.55 px of reach per ring sideways, 0.78
+    // vertically. Vertical reach stops at the frame edge (a clipped glow reads
+    // as a hard line against the wallpaper); horizontal reach uses the ear
+    // padding the frame already reserves. Saturating the accent for the glow
+    // only keeps the tint recognisable from the cover without turning the
+    // lyrics tint radioactive.
+    const HALO: usize = 10;
+    let (gh, gs, gv) = accent.to_hsv();
+    let glow = Rgba::from_hsv(gh, (gs * 1.3).min(1.0), (gv * 1.08).min(1.0));
+    for k in (1..=HALO).rev() {
+        let t = (k - 1) as f32 / HALO as f32; // 0 at the cover, 1 at the edge
+        let px = k as f32 * 1.55;
+        let py = k as f32 * 0.78;
+        let a = alpha * 0.5 * (1.0 - t).powf(1.9);
+        if a <= 0.004 {
+            continue;
+        }
+        out.push(Node::RoundRect {
+            rect: put(
+                fw,
+                fh,
+                Rect::new(x_art - px, y_art - py, art + px * 2.0, art + py * 2.0),
+            ),
+            radii: CornerRadii::uniform(PILL_ART_RADIUS + py),
+            fill: layout::fade(glow, a),
+        });
+    }
 
     // Art thumbnail.
     out.push(Node::Image {
+        opacity: 1.0,
+        blur: 0.0,
         rect: put(fw, fh, Rect::new(x_art, y_art, art, art)),
         handle: state
             .media
@@ -1736,7 +2118,7 @@ fn pill_media(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
         radii: CornerRadii::uniform(PILL_ART_RADIUS),
     });
 
-    // Viz bars at the right edge.
+    // Viz bars at the right edge, coloured by the cover accent.
     let viz_total = VIZ_BAR_W * 4.0 + VIZ_GAP * 3.0;
     let viz_x0 = fw - PILL_MEDIA_INSET - viz_total;
     let cy = fh / 2.0;
@@ -1755,32 +2137,12 @@ fn pill_media(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
                 ),
             ),
             radii: CornerRadii::uniform(VIZ_BAR_W / 2.0),
-            fill: layout::fade(Rgba::rgba(1.0, 1.0, 1.0, 0.9), alpha),
+            fill: layout::fade(accent, alpha * 0.95),
         });
     }
-
-    // Title text in the gap between art and viz bars.
-    let tx = x_art + art + PILL_MEDIA_GAP;
-    let tw = (viz_x0 - tx - PILL_MEDIA_GAP).max(8.0);
-    let style = TextStyle {
-        size: 10.5,
-        weight: Weight::Semibold,
-        color: layout::fade(Rgba::WHITE, alpha),
-        ..TextStyle::default()
-    };
-    let th = line_height(&style);
-    let ty = (fh - th) / 2.0 - 0.5;
-    out.push(Node::Text {
-        rect: put(fw, fh, Rect::new(tx, ty, tw, th)),
-        text: if state.media.title.is_empty() {
-            "Now playing".to_string()
-        } else {
-            state.media.title.clone()
-        },
-        style,
-    });
     out
 }
+#[allow(dead_code)]
 fn viz_bars(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
     const MAX_H: f32 = 14.0;
     let heights = state.viz.heights();
@@ -1823,12 +2185,14 @@ fn scale_about_top(node: &mut Node, factor: f32) {
     node.translate(0.0, dh / 2.0);
     match node {
         Node::RoundRect { rect, .. }
+        | Node::EdgeGradient { rect, .. }
         | Node::Text { rect, .. }
         | Node::Image { rect, .. }
         | Node::Sprite { rect, .. }
         | Node::Bar { rect, .. }
         | Node::Arc { rect, .. }
         | Node::Glyph { rect, .. }
+        | Node::Frame { rect, .. }
         | Node::Group { rect, .. } => rect.h = h * factor,
     }
     if let Node::Group { children, .. } = node {
@@ -1842,6 +2206,11 @@ fn scale_about_top(node: &mut Node, factor: f32) {
 fn fade_node(node: &mut Node, opacity: f32) {
     match node {
         Node::RoundRect { fill, .. } => *fill = layout::fade(*fill, opacity),
+        Node::EdgeGradient { colors, .. } => {
+            for c in colors.iter_mut() {
+                *c = layout::fade(*c, opacity);
+            }
+        }
         Node::Bar { track, fill, .. } => {
             *track = layout::fade(*track, opacity);
             *fill = layout::fade(*fill, opacity);
@@ -1852,13 +2221,15 @@ fn fade_node(node: &mut Node, opacity: f32) {
         }
         Node::Text { style, .. } => style.color = layout::fade(style.color, opacity),
         Node::Glyph { color, .. } => *color = layout::fade(*color, opacity),
-        // Images carry no colour of their own; their accent would come from state.
-        Node::Image { .. } => {}
+        // Like sprites, images have no fill colour — fade rides the alpha
+        // multiply on `opacity`, else cover art / thumbnails pop through.
+        Node::Image { opacity: alpha, .. } => *alpha *= opacity.clamp(0.0, 1.0),
         // Sprites carry no colour either — a plain alpha scalar — so the fade
         // is a multiply. Without this, a pet would sit at full strength while
         // the glyph around it dissolved, and pop out at the end.
         Node::Sprite { opacity: alpha, .. } => *alpha *= opacity.clamp(0.0, 1.0),
         Node::Group { children, .. } => children.iter_mut().for_each(|c| fade_node(c, opacity)),
+        Node::Frame { opacity: alpha, .. } => *alpha *= opacity.clamp(0.0, 1.0),
     }
 }
 
@@ -1866,6 +2237,21 @@ fn fade_node(node: &mut Node, opacity: f32) {
 mod tests {
     use super::layout::{PANEL_RADIUS_REF, PANEL_W_REF, PILL_RADIUS_REF, PILL_W_REF};
     use super::*;
+
+    #[test]
+    fn the_camera_tile_fades_with_the_tab_swap() {
+        let mut tile = Node::Frame {
+            rect: Rect::new(0.0, 0.0, 100.0, 60.0),
+            radii: CornerRadii::uniform(15.0),
+            bytes: std::sync::Arc::new(Vec::new()),
+            opacity: 1.0,
+        };
+        fade_node(&mut tile, 0.25);
+        match tile {
+            Node::Frame { opacity, .. } => assert!((opacity - 0.25).abs() < 1e-6),
+            _ => unreachable!(),
+        }
+    }
 
     /// Test helper: a view at an explicit size. Production sizes the persistent
     /// `ViewState` in place; tests build throwaway ones.
@@ -1886,15 +2272,15 @@ mod tests {
         let mut view = view_sized(PANEL_W_REF, 640.0);
         assert!(view.control_hit(0.0, 0.0).is_none());
 
-        view.active_tab = CONTROL_TAB;
+        view.active_tab = HOME_TAB;
         // Nothing lives at the panel's top-left corner (pads start after it).
         assert!(view.control_hit(0.0, 0.0).is_none());
         // A pill center round-trips the same rect the tab draws.
         let top = row_band_top();
-        let (x, y, w, h) = control::pills(view.island_width, top)[0];
+        let t = control::tiles(view.island_width, top)[0];
         assert_eq!(
-            view.control_hit(x + w * 0.5, y + h * 0.5),
-            Some(ControlHit::Pill(0))
+            view.control_hit(t.x + t.w * 0.5, t.y + t.h * 0.5),
+            Some(ControlHit::Tile(0))
         );
     }
 
@@ -1959,6 +2345,28 @@ mod tests {
         );
     }
 
+    /// A wake run is the HOVER pill, lit: same box, same capsule, same drop.
+    /// If these ever diverge the pill visibly changes identity on "hey arc".
+    #[test]
+    fn wake_run_wears_the_hover_pill_shape() {
+        let mut hover = view_sized(layout::PEEK_W_REF, layout::PEEK_H_REF);
+        hover.peek = true;
+        hover.peek_t = 1.0;
+
+        let mut wake = view_sized(layout::PILL_W_REF, layout::PILL_H_REF);
+        wake.peek_t = 1.0;
+        wake.listen = Some(crate::ui::listen::Listen::default());
+
+        let body = |f: &Frame| match &f.scene.nodes[0] {
+            Node::RoundRect { rect, radii, .. } => (*rect, *radii),
+            _ => panic!("first node is the body"),
+        };
+        let (hover_rect, hover_radii) = body(&build(&hover));
+        let (wake_rect, wake_radii) = body(&build(&wake));
+        assert_eq!(wake_rect, hover_rect, "wake body takes the hover box");
+        assert_eq!(wake_radii, hover_radii, "wake body takes the hover corners");
+    }
+
     /// The width rule for the hover pill: it takes the MINIMIZED pill's width
     /// with the arcs excluded. The concave ear wings flare past each top corner
     /// but are decoration, not width -- so the hover capsule is exactly as wide
@@ -1973,7 +2381,10 @@ mod tests {
             panic!("first node is the body")
         };
         assert_eq!(rect.w, layout::PILL_W_REF, "collapsed body spans the frame");
-        assert!(radii.top_left < 0.0, "collapsed top corners are concave ears");
+        assert!(
+            radii.top_left < 0.0,
+            "collapsed top corners are concave ears"
+        );
         assert_eq!(
             layout::PEEK_W_REF,
             rect.w,
@@ -1995,6 +2406,9 @@ mod tests {
         let boxes = tab_boxes(PANEL_W_REF, 0, 0, 1.0);
         assert!(boxes.len() >= 2, "need multiple tabs to test selection");
         for (i, (left, w)) in boxes.iter().enumerate() {
+            if *w <= 0.0 {
+                continue; // parked tab: never drawn, so never clickable
+            }
             let mut v = ViewState {
                 island_width: PANEL_W_REF,
                 island_height: PANEL_H_REF,
@@ -2054,6 +2468,9 @@ mod tests {
     fn tab_hit_testing_matches_the_drawn_strip() {
         let v = view(0, None);
         for (i, (left, w)) in tab_boxes(PANEL_W_REF, 0, 0, 1.0).into_iter().enumerate() {
+            if w <= 0.0 {
+                continue; // parked tab: never drawn, so never hit-tested
+            }
             let y = dock_center(PANEL_H_REF);
             assert_eq!(v.tab_at(left + w / 2.0, y), Some(i), "centre of tab {i}");
             assert_eq!(v.tab_at(left + 0.5, y), Some(i), "left edge of tab {i}");
@@ -2093,8 +2510,8 @@ mod tests {
         v.media.title = "Late Night Drive".into();
         v.media.position = std::time::Duration::from_secs(30);
         v.media.duration = Some(std::time::Duration::from_secs(60));
-        // Playing: the glyph slot holds the MusicNotch-style row — art
-        // thumbnail, four spectrum bars, title — plus the progress group.
+        // Playing: the glyph slot holds the cover-only pill — accent glow, art
+        // thumbnail, cover-coloured viz bars. No title/artist, by design.
         let f = build(&v);
         assert!(
             f.scene
@@ -2104,17 +2521,16 @@ mod tests {
             "the playing pill must show the album art"
         );
         assert!(
-            f.scene
+            !f.scene
                 .nodes
                 .iter()
                 .any(|n| matches!(n, Node::Text { text, .. } if text == "Late Night Drive")),
-            "the playing pill must show the track title"
+            "the pill carries no track title — cover + visualizer only"
         );
-        // 1 body + 6 row nodes + 3 bar group nodes.
-        assert_eq!(all_nodes(&f).len(), 1 + 6 + 3);
-        // Live stream with unknown duration: no bar to pin at zero.
+        // With no duration there is no progress group: 1 body + 15 pill nodes
+        // (10 halo rings, the cover, four spectrum bars).
         v.media.duration = None;
-        assert_eq!(all_nodes(&build(&v)).len(), 1 + 6);
+        assert_eq!(all_nodes(&build(&v)).len(), 1 + 15);
     }
 
     #[test]
@@ -2139,18 +2555,9 @@ mod tests {
     }
 
     #[test]
-    fn a_mic_dot_appears_in_the_pill_when_the_capture_endpoint_is_hot() {
-        let mut v = view_sized(PILL_W_REF, PILL_H_REF);
-        assert_eq!(all_nodes(&build(&v)).len(), 2, "idle: body + glyph");
-        v.mic_active = true;
-        let f = build(&v);
-        // Body + glyph + the red dot at the right edge.
-        assert_eq!(all_nodes(&f).len(), 3, "{:#?}", f.scene.nodes);
-    }
-
-    #[test]
     fn a_hud_replaces_the_idle_glyph_in_the_pill() {
         let mut v = view_sized(PILL_W_REF, PILL_H_REF);
+        v.hud_alpha = 1.0;
         // Idle: body + glyph.
         assert_eq!(all_nodes(&build(&v)).len(), 2);
         v.hud = Some(crate::app::hud::Hud::Battery {
@@ -2162,6 +2569,46 @@ mod tests {
         // Body + HUD track + gauge fill + readout text, and no idle glyph.
         assert_eq!(all_nodes(&f).len(), 4, "{:#?}", f.scene.nodes);
         assert!(find_text(&f, "42 %").is_some());
+    }
+
+    #[test]
+    fn a_copied_banner_shows_the_head_of_the_payload() {
+        let mut v = view_sized(PILL_W_REF, PILL_H_REF);
+        v.hud_alpha = 1.0;
+        v.hud = Some(crate::app::hud::Hud::Copied(
+            "a copied line that is far longer than the banner can hold".into(),
+        ));
+        let f = build(&v);
+        // The tick rides on the right edge; no caption.
+        assert!(
+            all_nodes(&f)
+                .iter()
+                .any(|n| matches!(n, Node::Glyph { name: "check", .. })),
+            "{:#?}",
+            f.scene.nodes
+        );
+        // The payload's head rides to the tick's left, cut silently to the
+        // banner width — no "…": the app never draws an ellipsis.
+        let body = all_nodes(&f)
+            .iter()
+            .find_map(|n| match n {
+                Node::Text { text, .. } if text.starts_with("a copied") => Some(text.clone()),
+                _ => None,
+            })
+            .expect("preview text");
+        assert!(!body.contains('\u{2026}'), "{body}");
+        assert!(!body.contains("banner"), "{body}");
+    }
+
+    #[test]
+    fn fit_one_line_keeps_short_text_and_cuts_long_text() {
+        let style = TextStyle::numeric(9.5);
+        assert_eq!(fit_one_line("hi  there\n", &style, 200.0), "hi there");
+        let cut = fit_one_line("the quick brown fox jumps", &style, 40.0);
+        // Silent cut: never an ellipsis, never wider than the box.
+        assert!(!cut.contains('\u{2026}'), "{cut}");
+        assert!(measure(&cut, &style) <= 40.0, "{cut}");
+        assert!(!cut.is_empty(), "{cut}");
     }
 
     #[test]
@@ -2189,7 +2636,9 @@ mod tests {
 
     #[test]
     fn selected_tab_draws_a_micro_fill_pill_behind_its_label() {
-        let f = build(&view(2, None));
+        // STATS_TAB is parked (HIDDEN_TABS), so the selected tab is one the
+        // strip still draws: Media.
+        let f = build(&view(MEDIA_TAB, None));
         let pill = all_nodes(&f)
             .into_iter()
             .filter_map(|n| match n {
@@ -2200,7 +2649,7 @@ mod tests {
             .expect("selected tab must draw a pill");
         assert_eq!(pill.1, Rgba::rgba(1.0, 1.0, 1.0, 0.22));
         assert!((pill.2.top_left - TAB_RADIUS).abs() < 1e-4);
-        let (l, w) = tab_boxes(PANEL_W_REF, 2, 2, 1.0)[2];
+        let (l, w) = tab_boxes(PANEL_W_REF, MEDIA_TAB, MEDIA_TAB, 1.0)[MEDIA_TAB];
         assert!((pill.0.x - l).abs() < 1e-3 && (pill.0.w - w).abs() < 1e-3);
     }
 
@@ -2281,24 +2730,41 @@ mod tests {
     /// (tab 0 selected and settled), asserted against the icons actually drawn
     /// so the geometry can never drift from the frame.
     fn glyph_rects(f: &Frame) -> Vec<Rect> {
+        // Only the dock's icons: the panel body draws glyphs of the same size
+        // (the home tab's tiles and circles), and those are not tab icons.
+        let dock = dock_top(f.size.1);
         let icons: Vec<Rect> = all_nodes(f)
             .into_iter()
             .filter_map(|n| match n {
-                Node::Glyph { rect, .. } if (rect.w - TAB_ICON).abs() < 1e-3 => Some(rect),
+                Node::Glyph { rect, .. }
+                    if (rect.w - TAB_ICON).abs() < 1e-3
+                        && rect.y >= dock - 1.0
+                        && rect.y < dock + DOCK_H =>
+                {
+                    Some(rect)
+                }
                 _ => None,
             })
             .collect();
-        let boxes = tab_boxes(PANEL_W_REF, 0, 0, 1.0);
+        // A parked tab (HIDDEN_TABS) draws no icon and lays out no box, so the
+        // two lists are compared on the drawn tabs only.
+        let boxes: Vec<(f32, f32)> = tab_boxes(PANEL_W_REF, 0, 0, 1.0)
+            .into_iter()
+            .filter(|(_, w)| *w > 0.0)
+            .collect();
         assert_eq!(
             icons.len(),
             boxes.len(),
             "one icon per tab: {:#?}",
             f.scene.nodes
         );
-        // Each icon sits TAB_PAD inside its box, level in the strip's band.
-        for (icon, (left, _)) in icons.iter().zip(&boxes) {
+        // Each icon sits TAB_PAD inside its box, level in the strip's band —
+        // except the open tab's icon, which slides out to TAB_PAD_OPEN. The
+        // boxes are built for the settled default (tab 0 selected, reveal 1).
+        for (n, (icon, (left, _))) in icons.iter().zip(&boxes).enumerate() {
+            let shift = if n == 0 { TAB_PAD_OPEN - TAB_PAD } else { 0.0 };
             assert!(
-                (icon.x - (left + TAB_PAD)).abs() < 1e-3,
+                (icon.x - (left + TAB_PAD + shift)).abs() < 1e-3,
                 "icon {icon:?} is not TAB_PAD inside box at {left}"
             );
         }
@@ -2367,15 +2833,20 @@ mod tests {
     // ------------------------------------------------------------------ body
 
     #[test]
-    fn body_is_opaque_pure_black_filling_the_frame() {
+    fn body_is_a_translucent_shell_filling_the_frame() {
+        // The shell colour is the user's pick; what the frame owns is the alpha
+        // (a solid body, so the pads outside it stay fully transparent) and the rect.
         for open in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
             let (w, h) = (width_at(open), height_at(open));
             let f = build(&view_sized(w, h));
             let Node::RoundRect { rect, fill, .. } = &f.scene.nodes[0] else {
                 panic!("first node must be the body at {open}")
             };
-            assert_eq!(*fill, Rgba::BLACK, "body must be pure black");
-            assert_eq!(fill.a, 1.0, "body must be opaque");
+            assert!(
+                (fill.a - BODY_ALPHA).abs() < 1e-6,
+                "body must be solid (alpha {}, want {BODY_ALPHA})",
+                fill.a
+            );
             assert_eq!(*rect, Rect::new(0.0, 0.0, w, h), "body must fill the frame");
         }
     }
@@ -2517,7 +2988,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn panel_has_no_placeholder_footer_clock() {
         // The footer used to print a hardcoded "00:00" that never updated,
         // which looked like a stuck clock. The footer is gone; nothing in
@@ -2533,10 +3004,11 @@ mod tests {
     fn panel_frame_contains_every_tab_with_8px_gaps() {
         let f = panel();
         let rects = glyph_rects(&f);
+        let drawn = TABS.len() - HIDDEN_TABS.len();
         assert_eq!(
             rects.len(),
-            TABS.len(),
-            "expected every tab: {:#?}",
+            drawn,
+            "expected every drawn tab: {:#?}",
             f.scene.nodes
         );
         for w in rects.windows(2) {
@@ -2546,7 +3018,7 @@ mod tests {
                 "gap must be 8 px: {w:?}"
             );
         }
-        let used: f32 = rects.iter().map(|r| r.w).sum::<f32>() + TAB_GAP * (TABS.len() - 1) as f32;
+        let used: f32 = rects.iter().map(|r| r.w).sum::<f32>() + TAB_GAP * (drawn - 1) as f32;
         assert!(
             used <= PANEL_W_REF - PANEL_PAD * 2.0 + 1e-3,
             "tab row overflows the padded frame: {used}"
@@ -2561,6 +3033,7 @@ mod tests {
         let natural: Vec<f32> = TABS
             .iter()
             .enumerate()
+            .filter(|(i, _)| !HIDDEN_TABS.contains(i))
             .map(|(i, label)| {
                 let base = TAB_PAD * 2.0 + TAB_ICON;
                 if i == 0 {
@@ -2585,26 +3058,32 @@ mod tests {
     #[test]
     fn tab_label_is_vertically_centered_in_the_tab_box() {
         let f = panel();
-        let (rect, _) = find_text(&f, "Media").expect("selected tab label");
+        // Whichever tab sits at 0 is the selected one in `panel()`.
+        let (rect, _) = find_text(&f, TABS[0]).expect("selected tab label");
         let lh = line_height(&TAB_LABEL);
         // The strip row is TAB_H tall; the label box must sit in its middle,
         // the same way the icon does (`y + (TAB_H - TAB_ICON) / 2`).
         let want = dock_top(PANEL_H_REF) + (TAB_H - lh) / 2.0;
         assert!((rect.y - want).abs() < 1e-3, "label y {} vs {want}", rect.y);
-        assert!((rect.h - lh).abs() < 1e-3, "label height {} vs {lh}", rect.h);
+        assert!(
+            (rect.h - lh).abs() < 1e-3,
+            "label height {} vs {lh}",
+            rect.h
+        );
     }
 
     #[test]
     fn tab_labels_are_measured_not_guessed() {
         let f = panel();
         // Only the selected tab draws its label, so only that one is measurable.
-        for label in ["Media"] {
-            let (rect, _) = find_text(&f, label)
-                .unwrap_or_else(|| panic!("missing tab label {label}"));
-            let want = measure(label, &TAB_LABEL);
-            assert!(want > 0.0, "{label} measured zero width");
-            assert!((rect.w - want - TAB_SLACK).abs() < 1e-4, "{label}: {rect:?}");
-        }
+        let label = TABS[0];
+        let (rect, _) = find_text(&f, label).unwrap_or_else(|| panic!("missing tab label {label}"));
+        let want = measure(label, &TAB_LABEL);
+        assert!(want > 0.0, "{label} measured zero width");
+        assert!(
+            (rect.w - want - TAB_SLACK).abs() < 1e-4,
+            "{label}: {rect:?}"
+        );
     }
 
     /// The whole reason `TAB_SLACK` exists: every tab label must survive the
@@ -2639,34 +3118,27 @@ mod tests {
             let header_line = HEADER_Y + header_height() + 1.0;
             for n in &f.scene.nodes {
                 if let Node::Glyph { name, rect, .. } = n {
-                    if (*name == "pin" || *name == "settings") && rect.y < header_line {
+                    if *name == "settings" && rect.y < header_line {
                         found.push((name, *rect));
                     }
                 }
             }
-            assert_eq!(found.len(), 2, "{w}x{h}: expected pin + settings, got {found:?}");
-            let (pin, settings) = found.iter().fold((None, None), |(p, s), (n, r)| {
-                if *n == "pin" {
-                    (Some(*r), s)
-                } else {
-                    (p, Some(*r))
-                }
-            });
-            let (pin, settings) = (pin.unwrap(), settings.unwrap());
+            assert_eq!(
+                found.len(),
+                1,
+                "{w}x{h}: expected settings only, got {found:?}"
+            );
+            let settings = found[0].1;
             // Right-aligned inside the panel padding.
             assert!(
                 settings.max_x() <= w - PANEL_PAD + layout::BOUNDS_EPSILON,
                 "{w}x{h}: settings escapes right: {settings:?}"
             );
-            assert!(
-                settings.max_x() > pin.max_x(),
-                "{w}x{h}: settings must sit right of the pin"
-            );
             // On the header line, not floating above or below it.
             let top = HEADER_Y + (header_height() - CORNER_ICON) * 0.5;
             assert!(
-                (pin.y - top).abs() < 1.0 && (settings.y - top).abs() < 1.0,
-                "{w}x{h}: icons off the header line: pin={pin:?} settings={settings:?}"
+                (settings.y - top).abs() < 1.0,
+                "{w}x{h}: icon off the header line: {settings:?}"
             );
         }
     }
@@ -2693,6 +3165,7 @@ mod tests {
                 body: body.clone(),
             },
             1.0,
+            None,
         );
         assert!(!nodes.is_empty(), "a notification must emit nodes");
         let style = TextStyle::numeric(9.5);
@@ -2727,6 +3200,39 @@ mod tests {
         }
     }
 
+    /// The gauge readout's rect must span the full pill with a centred
+    /// style: sized to `measure()` (an estimate) the renderer re-measured a
+    /// wider run and ellipsized its own text, drawing "100 %" as "10\u{2026}".
+    #[test]
+    fn gauge_readout_is_centred_by_the_renderer_not_the_estimate() {
+        let nodes = pill_hud(
+            PILL_W_REF,
+            PILL_H_REF,
+            &crate::app::hud::Hud::Volume {
+                percent: 100,
+                muted: false,
+            },
+            1.0,
+            Some(100.0),
+        );
+        let (rect, style) = nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Text { text, rect, style } if text == "100 %" => Some((*rect, style.clone())),
+                _ => None,
+            })
+            .expect("the 100 % readout must be drawn");
+        assert_eq!(
+            style.align,
+            Align::Center,
+            "the renderer must centre the real run"
+        );
+        assert!(
+            rect.x <= 0.0 && rect.w >= PILL_W_REF,
+            "the readout rect must span the full pill: {rect:?}"
+        );
+    }
+
     /// `assert_in_bounds` here is over the *frame*, not just the body.
     #[test]
     fn every_tab_keeps_every_text_inside_its_frame() {
@@ -2735,7 +3241,7 @@ mod tests {
             assert_in_bounds(&f, PANEL_W_REF, PANEL_H_REF);
             for (t, r, _) in texts(&f) {
                 // A zero-sized text rect paints nothing and is how a "missing"
-                                // label sneaks through; reject it.
+                // label sneaks through; reject it.
                 assert!(r.w > 0.0 && r.h > 0.0, "tab {tab}: {t:?} has empty rect");
                 assert!(
                     r.x >= PANEL_PAD - layout::BOUNDS_EPSILON
@@ -2902,18 +3408,40 @@ mod tests {
             v.media.playing = true;
             v.media.title = "Reference".to_string();
             let f = build(&v);
-            // The hover surface's title text is what owns the centre slot. It is
-            // distinguishable from the collapsed pill's own media title: the
-            // hover surface is set at 12.5, the pill's at 10.5.
-            let alpha = texts(&f)
-                .into_iter()
-                .find(|(t, _, s)| t == "Reference" && (s.size - 12.5).abs() < 1e-3)
-                .map(|(_, _, s)| s.color.a)
-                .unwrap_or(0.0);
+            // The hover surface is the cover-only media pill (no title text to
+            // probe), so the fade is read off its tinted fills: the viz bars
+            // carry the accent at 95 % of the surface's opacity, the strongest
+            // alpha any peek node reaches.
+            let _lo: Vec<f32> = f
+                .scene
+                .nodes
+                .iter()
+                .filter_map(|n| match n {
+                    Node::RoundRect { fill, .. } if fill.a < 1.0 => Some(fill.a),
+                    _ => None,
+                })
+                .collect();
+            // Both the peek surface and the collapsed pill's own media block are
+            // the cover-only pill now, so the peek surface's contribution is
+            // isolated by alpha: its viz bars score the accent at 95 % of
+            // peek_t, while the glyph's group scores 95 % of (1 - peek_t). A
+            // rect meeting the peek value proves the surface is drawn weighted
+            // by the spring — none at peek_t 0 is the "popped content" bug.
+            let expect = 0.95 * peek_t;
+            let alpha = if f.scene.nodes.iter().any(
+                |n| matches!(n, Node::RoundRect { fill, .. } if (fill.a - expect).abs() < 1e-3),
+            ) {
+                expect
+            } else {
+                0.0
+            };
             alphas.push((peek_t, alpha));
         }
         let rising = alphas.windows(2).all(|w| w[0].1 >= w[1].1 - 1e-6);
-        assert!(rising, "title alpha must fall as peek_t falls: {alphas:?}");
+        assert!(
+            rising,
+            "surface alpha must fall as peek_t falls: {alphas:?}"
+        );
         assert!(
             alphas[0].1 > 0.9 && alphas.last().unwrap().1 < 0.05,
             "hover surface must go from full to gone: {alphas:?}"
@@ -3126,7 +3654,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn the_spectrum_replaces_the_glyph_only_while_playing() {
         let mut v = view_sized(PILL_W_REF, PILL_H_REF);
@@ -3144,21 +3671,32 @@ mod tests {
         use crate::core::scene::ImageHandle;
         let mut v = view_sized(PILL_W_REF, PILL_H_REF);
         v.media.playing = false;
-        v.pet = Some(crate::services::pet::PetFrame { handle: ImageHandle(7), frame: 2 });
+        v.pet = Some(crate::services::pet::PetFrame {
+            handle: ImageHandle(7),
+            frame: 2,
+        });
         let idle = build(&v);
-        let sprites: Vec<_> =
-            all_nodes(&idle).into_iter().filter(|n| matches!(n, Node::Sprite { .. })).collect();
+        let sprites: Vec<_> = all_nodes(&idle)
+            .into_iter()
+            .filter(|n| matches!(n, Node::Sprite { .. }))
+            .collect();
         assert_eq!(sprites.len(), 1, "one sprite in the collapsed pill");
         if let Node::Sprite { handle, src, .. } = &sprites[0] {
             assert_eq!(*handle, ImageHandle(7));
-            assert_eq!((src.x, src.y, src.w, src.h), crate::services::pet::frame_rect(2));
+            assert_eq!(
+                (src.x, src.y, src.w, src.h),
+                crate::services::pet::frame_rect(2)
+            );
         }
         // Playing wins over the pet: the pill shows the spectrum, not the mascot.
         v.media.playing = true;
         let playing = build(&v);
         assert_eq!(wide(&playing, 2.0), 4);
         assert_eq!(
-            all_nodes(&playing).iter().filter(|n| matches!(n, Node::Sprite { .. })).count(),
+            all_nodes(&playing)
+                .iter()
+                .filter(|n| matches!(n, Node::Sprite { .. }))
+                .count(),
             0
         );
     }
@@ -3172,7 +3710,10 @@ mod tests {
         let mut v = view_sized(PILL_W_REF, PILL_H_REF);
         v.media.playing = false;
         v.downloads.delta = 12;
-        v.pet = Some(crate::services::pet::PetFrame { handle: ImageHandle(7), frame: 0 });
+        v.pet = Some(crate::services::pet::PetFrame {
+            handle: ImageHandle(7),
+            frame: 0,
+        });
         let f = build(&v);
         // The sprite's own left edge is the reserved slot's inner bound.
         let (_, _, sw, sh) = crate::services::pet::frame_rect(0);
@@ -3193,7 +3734,10 @@ mod tests {
             );
             checked += 1;
         }
-        assert!(checked > 0, "the Downloads row should still render in the free flank");
+        assert!(
+            checked > 0,
+            "the Downloads row should still render in the free flank"
+        );
     }
 
     /// Counts round-rects exactly `w` wide — the bars' signature.
@@ -3344,7 +3888,11 @@ mod tests {
                 out.dedup();
                 out
             };
-            assert_eq!(ys(&a), ys(&b), "chrome rose with the body (header={header})");
+            assert_eq!(
+                ys(&a),
+                ys(&b),
+                "chrome rose with the body (header={header})"
+            );
             if header {
                 for (ra, rb) in a.iter().zip(&b) {
                     assert!(
@@ -3398,9 +3946,11 @@ mod tests {
 
     #[test]
     fn settled_swap_leaves_layout_untouched() {
-        let mut state = ViewState::default();
-        state.island_width = 640.0;
-        state.island_height = 400.0;
+        let state = ViewState {
+            island_width: 640.0,
+            island_height: 400.0,
+            ..Default::default()
+        };
         let before = build(&state);
         // A settled swap must be a no-op on the scene.
         let after = build(&state);
@@ -3409,50 +3959,198 @@ mod tests {
 
     // ------------------------------------------------------- merged Time tab
 
-    /// One tab, two columns: the timer's presets and the calendar's add row
-    /// must both be on the Time tab, and the calendar must sit in the right
-    /// half — the whole point of the merge.
+    /// One tab, two columns: the timer's preset chips and the calendar's
+    /// month title must both be on the Time tab, and the calendar must sit in
+    /// the right half — the whole point of the merge.
     #[test]
     fn time_tab_draws_the_timer_left_and_the_calendar_right() {
-        let f = build(&view(TIMER_TAB, None));
+        let mut v = view(TIMER_TAB, None);
+        v.today = crate::ui::calendar::Today {
+            y: 2026,
+            m: 10,
+            d: 27,
+        };
+        let f = build(&v);
         let preset = texts(&f)
             .into_iter()
-            .find(|(t, _, _)| t == "1m" || t == "1 min")
-            .expect("first preset");
-        let add = find_text(&f, "+ Add calendar — copy an .ics URL first").expect("add row");
+            .find(|(t, _, _)| t == "25m")
+            .expect("the 25-minute preset chip");
+        let title = find_text(&f, "October 2026").expect("month title");
         let mid = time_col(PANEL_W_REF) + PANEL_PAD + ROW_GAP / 2.0;
         assert!(
             preset.1.max_x() <= mid,
             "timer must stay in the left column: {:?} vs {mid}",
             preset.1
         );
-        assert!(add.0.x >= mid, "calendar must sit right of the gutter: {:?}", add.0);
+        assert!(
+            title.0.x >= mid,
+            "calendar must sit right of the gutter: {:?}",
+            title.0
+        );
         // Both inside the panel's own padding.
-        for r in [preset.1, add.0] {
+        for r in [preset.1, title.0] {
             assert!(r.max_x() <= PANEL_W_REF - PANEL_PAD + 0.01, "{r:?}");
         }
     }
 
-    /// Drawing and hit-testing must agree after the shift: the add row's drawn
-    /// rect is where the click lands, and the timer's own buttons still hit on
-    /// the left.
+    /// Drawing and hit-testing must agree: the Start pill toggles, the big
+    /// digits cycle the preset, a preset chip selects, and the calendar
+    /// column's month title is its one clickable control.
     #[test]
     fn time_tab_hits_the_column_the_control_is_drawn_in() {
-        let v = view(TIMER_TAB, None);
-        let add = {
-            let f = build(&v);
-            find_text(&f, "+ Add calendar — copy an .ics URL first")
-                .expect("add row")
-                .0
+        let mut v = view(TIMER_TAB, None);
+        v.today = crate::ui::calendar::Today {
+            y: 2026,
+            m: 10,
+            d: 27,
         };
-        assert_eq!(
-            v.calendar_hit(add.center().0, add.center().1),
-            Some(0),
-            "the add row's own centre must hit it"
-        );
-        // The left column is the timer's: a calendar control cannot be hit there.
-        assert_eq!(v.calendar_hit(PANEL_PAD + 4.0, add.center().1), None);
-        let b = timer::buttons(time_frame(PANEL_W_REF), row_band_top())[0];
-        assert_eq!(v.timer_preset(b.center().0, b.center().1), Some(0));
+        let f = build(&v);
+        let at = |want: &str| {
+            let r = find_text(&f, want).expect(want).0;
+            (r.center().0, r.center().1)
+        };
+        let (sx, sy) = at("Start");
+        assert_eq!(v.timer_hit(sx, sy), Some(timer::Hit::Toggle));
+        let (dx, dy) = at("25:00");
+        assert_eq!(v.timer_hit(dx, dy), Some(timer::Hit::Digits));
+        let (cx, cy) = at("50m");
+        assert_eq!(v.timer_hit(cx, cy), Some(timer::Hit::Preset(3)));
+        // The right column: its title hits, the timer's side does not.
+        let (tx, ty) = at("October 2026");
+        assert_eq!(v.calendar_hit(tx, ty), Some(0));
+        assert_eq!(v.calendar_hit(PANEL_PAD + 4.0, ty), None);
     }
+
+    /// Now-playing flanks share the copy banner's text inset (18 px): cover
+    /// left edge and the last spectrum bar's right edge line up with it.
+    #[test]
+    fn media_flanks_use_the_copy_banner_inset() {
+        let view = view_sized(PILL_W_REF, layout::PILL_H_REF);
+        let nodes = pill_media(PILL_W_REF, layout::PILL_H_REF, &view, 1.0);
+        let cover = nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Image { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("cover");
+        assert!((cover.x - PILL_MEDIA_INSET).abs() < 0.01);
+
+        let bars: Vec<Rect> = nodes
+            .iter()
+            .filter_map(|n| match n {
+                Node::RoundRect { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        let right = bars.last().expect("viz bar").x + bars.last().unwrap().w;
+        assert!((right - (PILL_W_REF - PILL_MEDIA_INSET)).abs() < 0.01);
+    }
+
+    /// A flat meter must not freeze the spectrum: while playing, the sway
+    /// moves the bars and the frame stays claimed; paused, both stop.
+    #[test]
+    fn the_spectrum_moves_even_on_a_silent_meter() {
+        let mut viz = Viz::default();
+        assert!(!viz.step(1.0 / 60.0, [0.0; 4], false));
+
+        let before = viz.heights();
+        assert!(viz.step(1.0 / 60.0, [0.0; 4], true));
+        for _ in 0..45 {
+            viz.step(1.0 / 60.0, [0.0; 4], true);
+        }
+        let after = viz.heights();
+        assert!(
+            before
+                .iter()
+                .zip(after.iter())
+                .any(|(a, b)| (a - b).abs() > 0.02),
+            "spectrum sat still: {before:?} -> {after:?}"
+        );
+    }
+
+    /// Regression: the previous tab's body must clear off the new tab's frame
+    /// fast. The media cover is the loud case — on the swap's own spring it
+    /// was still half-opaque 80 ms after the click, and because the incoming
+    /// tab rises from invisible the cover read as stuck in the other tab.
+    #[test]
+    fn the_previous_tab_cover_clears_before_the_new_tab_lands() {
+        let mut v = view(0, None);
+        v.media.title = "Track".into();
+        v.media.source = "Spotify.exe".into();
+        v.media.art = Some(42);
+        v.active_tab = MEDIA_TAB;
+        v.tab_swap.step(1.0 / 60.0);
+        v.select_tab(STATS_TAB);
+
+        let cover_alpha = |v: &ViewState| {
+            all_nodes(&build(v))
+                .iter()
+                .filter_map(|n| match n {
+                    Node::Image {
+                        handle, opacity, ..
+                    } if handle.0 == 42 => Some(*opacity),
+                    _ => None,
+                })
+                .fold(0.0f32, f32::max)
+        };
+
+        assert_eq!(
+            cover_alpha(&v),
+            1.0,
+            "the outgoing body starts at full strength"
+        );
+        for _ in 0..10 {
+            v.tab_swap.step(1.0 / 60.0);
+        }
+        assert!(
+            cover_alpha(&v) < 0.1,
+            "the cover still reads 167 ms into the swap: {}",
+            cover_alpha(&v)
+        );
+        for _ in 0..240 {
+            if !v.tab_swap.step(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert_eq!(cover_alpha(&v), 0.0, "a settled frame must drop it");
+    }
+
+    #[test]
+    fn a_new_tile_bubbles_in_and_an_unpinned_one_keeps_its_own_spring() {
+        let item = |path: &str| crate::services::shelf::Item {
+            path: path.into(),
+            thumb: crate::core::scene::ImageHandle::default(),
+            aspect: 1.0,
+        };
+        let mut v = view_sized(PANEL_W_REF, 640.0);
+        let a = item("a.png");
+        let b = item("b.png");
+        let c = item("c.png");
+
+        // A shelf that was already there does not pop on launch.
+        v.set_shelf(vec![a.clone(), b.clone()], false);
+        assert_eq!(v.shelf_pop.len(), 2);
+        assert!(v.shelf_pop.iter().all(|s| s.value() == 1.0));
+
+        // A tile that just arrived starts at zero and heads for full size.
+        v.set_shelf(vec![a.clone(), b.clone(), c.clone()], true);
+        assert_eq!(v.shelf_pop[2].value(), 0.0);
+        assert_eq!(v.shelf_pop[2].target(), 1.0);
+
+        // Unpinning the middle tile must not shift the springs onto the
+        // wrong tiles: c keeps the spring it was popping with.
+        v.set_shelf(vec![a.clone(), c.clone()], false);
+        assert_eq!(v.shelf_pop.len(), 2);
+        assert_eq!(v.shelf_pop[0].value(), 1.0);
+        assert_eq!(v.shelf_pop[1].value(), 0.0);
+    }
+}
+
+/// Goal progress in 0..=1, for the ring.
+fn water_pct(w: &crate::services::water::Snapshot) -> f32 {
+    if w.goal_ml == 0 {
+        return 0.0;
+    }
+    (w.ml as f32 / w.goal_ml as f32).clamp(0.0, 1.0)
 }

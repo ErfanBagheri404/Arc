@@ -4,30 +4,57 @@
 //! answers "what should the pill show" and "which preset is highlighted".
 
 /// Preset lengths offered in the Timer tab, in seconds.
-pub const PRESETS: [u32; 5] = [60, 180, 300, 600, 900];
+pub const PRESETS: [u32; 4] = [300, 900, 1500, 3000];
+
+/// The preset a fresh timer sits on (25 min), like the reference.
+pub const DEFAULT_PRESET: usize = 2;
 
 /// A preset button's label. Every preset is under an hour, so minutes only.
+#[allow(dead_code)]
 pub fn preset_label(secs: u32) -> String {
     format!("{} min", secs / 60)
 }
 
 /// The running (or idle) countdown.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timer {
     /// Seconds left when running, else 0.
     pub remaining: u32,
-    /// The preset this run started from; equals `PRESETS[0]` by default.
+    /// The preset this run started from.
     pub preset: usize,
+    /// Whether the run is currently ticking.
+    pub running: bool,
+    /// Length of a typed-in run, in seconds. 0 = use the preset's length.
+    pub total: u32,
+    /// The user is typing a length into the digits right now.
+    pub editing: bool,
+}
+
+impl Default for Timer {
+    fn default() -> Self {
+        Self {
+            remaining: 0,
+            preset: DEFAULT_PRESET,
+            running: false,
+            total: 0,
+            editing: false,
+        }
+    }
 }
 
 impl Timer {
-    /// Seconds left, formatted `MM:SS` (or `H:MM:SS` past an hour).
+    /// Seconds left, formatted `MM:SS` (or `H:MM:SS` past an hour). An idle
+    /// timer shows the selected preset's length, so Start has a visible target.
     pub fn label(&self) -> String {
-        let (h, m, s) = (
-            self.remaining / 3600,
-            (self.remaining % 3600) / 60,
-            self.remaining % 60,
-        );
+        // Mid-edit the buffer is the truth, including "empty" (00:00) — the
+        // preset fallback below would resurrect the old length and eat the
+        // first `0` the user types.
+        let total = if self.remaining == 0 && !self.editing {
+            self.length()
+        } else {
+            self.remaining
+        };
+        let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
         if h > 0 {
             format!("{h}:{m:02}:{s:02}")
         } else {
@@ -35,9 +62,20 @@ impl Timer {
         }
     }
 
+    /// The duration this run counts down from: a typed length if one was set,
+    /// else the selected preset.
+    pub fn length(&self) -> u32 {
+        if self.total > 0 {
+            self.total
+        } else {
+            PRESETS[self.preset.min(PRESETS.len() - 1)]
+        }
+    }
+
     /// Fraction of the run already elapsed, `0.0..=1.0`. The ring draws this.
+    #[allow(dead_code)]
     pub fn progress(&self) -> f32 {
-        let total = PRESETS[self.preset.min(PRESETS.len() - 1)].max(1);
+        let total = self.length().max(1);
         1.0 - (self.remaining as f32 / total as f32)
     }
 }
@@ -47,8 +85,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_idle_timer_shows_no_countdown() {
-        assert_eq!(Timer::default().label(), "00:00");
+    fn an_idle_timer_shows_the_selected_preset() {
+        assert_eq!(Timer::default().label(), "25:00");
+    }
+
+    #[test]
+    fn an_empty_edit_shows_zero_not_the_old_length() {
+        // Deleting every digit must clear the digits: the preset fallback
+        // would otherwise resurrect the value and swallow a leading `0`.
+        let t = Timer {
+            remaining: 0,
+            preset: 2,
+            running: false,
+            total: 0,
+            editing: true,
+        };
+        assert_eq!(t.label(), "00:00");
+        let idle = Timer {
+            editing: false,
+            ..t
+        };
+        assert_eq!(idle.label(), "25:00");
     }
 
     #[test]
@@ -56,6 +113,9 @@ mod tests {
         let t = Timer {
             remaining: 5 * 60 + 7,
             preset: 2,
+            running: true,
+            total: 0,
+            editing: false,
         };
         assert_eq!(t.label(), "05:07");
     }
@@ -64,7 +124,10 @@ mod tests {
     fn a_run_past_an_hour_gains_the_hour_field() {
         let t = Timer {
             remaining: 3600 + 65,
-            preset: 4,
+            preset: 3,
+            running: true,
+            total: 0,
+            editing: false,
         };
         assert_eq!(t.label(), "1:01:05");
     }
@@ -72,12 +135,18 @@ mod tests {
     #[test]
     fn the_ring_fills_as_the_run_elapses() {
         let t0 = Timer {
-            remaining: 300,
+            remaining: 1500,
             preset: 2,
+            running: true,
+            total: 0,
+            editing: false,
         };
         let t1 = Timer {
-            remaining: 150,
+            remaining: 750,
             preset: 2,
+            running: true,
+            total: 0,
+            editing: false,
         };
         assert!(t0.progress() < t1.progress());
         assert!(t0.progress() < 0.01 && t1.progress() > 0.49);
@@ -88,7 +157,10 @@ mod tests {
         assert!(
             (Timer {
                 remaining: 0,
-                preset: 0
+                preset: 0,
+                running: false,
+                total: 0,
+                editing: false,
             }
             .progress())
                 >= 1.0
@@ -97,7 +169,7 @@ mod tests {
 
     #[test]
     fn every_preset_labels_in_minutes() {
-        assert_eq!(preset_label(60), "1 min");
-        assert_eq!(preset_label(900), "15 min");
+        assert_eq!(preset_label(300), "5 min");
+        assert_eq!(preset_label(1500), "25 min");
     }
 }

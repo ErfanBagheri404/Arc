@@ -8,34 +8,33 @@ pub mod hud;
 mod state;
 pub mod timer;
 
-pub use state::IslandState;
+pub use state::{IslandState, LISTEN_H, LISTEN_MAX_W, LISTEN_W};
 
 use std::time::{Duration, Instant};
 
+use crate::core::anim::{Spring, SpringConfig};
 use crate::platform::settings_window::{self, SettingsEvent, SettingsWindow};
 use crate::platform::{Event, Overlay, Renderer};
+use crate::services::answers;
 use crate::services::audio::{self, Audio};
 use crate::services::calendars::Calendar;
+use crate::services::camera::{self, Camera};
 use crate::services::clipboard::Clipboard;
 use crate::services::downloads;
 use crate::services::media::Media;
 use crate::services::metrics::Sampler;
 use crate::services::net::{self, NetState};
-use crate::services::picker::Picker;
 use crate::services::power;
 use crate::services::processes::Processes;
 use crate::services::shelf::Shelf;
 use crate::services::status;
-use crate::services::terminal::Terminal;
 use crate::services::weather::Weather;
 use crate::services::{pet, settings};
 use crate::ui;
 use hud::Hud;
 use std::path::PathBuf;
 use timer::{Timer, PRESETS};
-use windows::Win32::Foundation::POINT;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 /// Apply a Settings sheet click and persist it. Sheet clicks are how the user
 /// reaches every knob now, so the view carries the mirrored state (pet on/off,
@@ -120,12 +119,22 @@ fn notch_bg_from(table: &toml::Table) -> crate::core::geom::Rgba {
         .unwrap_or(crate::core::geom::Rgba::BLACK)
 }
 
+/// End a listening run without cutting its words and ring off mid-paint. The
+/// pill's collapse spring needs ~220 ms to settle; keeping the slot alive for
+/// that long lets the words fade on the same curve instead of flashing the
+/// glyph back over a still-wide pill.
+fn mark_listen_out(view: &mut ui::ViewState) {
+    if let Some(l) = view.listen.as_mut() {
+        l.out = true;
+        l.t = 0.0;
+    }
+}
+
 /// Build the Settings sheet's state for one paint: the knobs' current values
 /// plus the gallery the user is actually looking at.
 fn settings_model(
     pet_on: bool,
     pet_slugs: &[String],
-    clip_on: bool,
     equipped: Option<String>,
     view: &ui::ViewState,
     gallery: pet::GallerySnapshot,
@@ -136,8 +145,7 @@ fn settings_model(
         pet_count: pet_slugs.len(),
         equipped,
         notch_bg: view.notch_bg,
-        clip_on,
-        accent_progress: view.accent_progress,
+        knob_t: view.knob_t,
         pet_scale: settings::get_f64(&settings::load(), "pet_scale", 1.0),
         gallery: Some(gallery),
         scroll,
@@ -162,7 +170,16 @@ struct Countdown {
     last: Instant,
     /// True between a preset click and the run reaching zero.
     running: bool,
+    /// Digits typed since the numbers were clicked; `None` = not editing.
+    typed: Option<String>,
+    /// Snapshot to restore when the edit is abandoned with Escape.
+    typed_before: Timer,
+    /// Last keystroke; an edit left alone commits instead of eating keys forever.
+    typed_at: Instant,
 }
+
+/// How long a typed edit survives without a keystroke before it commits.
+const EDIT_IDLE: Duration = Duration::from_secs(8);
 
 impl Countdown {
     fn new(now: Instant) -> Self {
@@ -170,6 +187,9 @@ impl Countdown {
             view: Timer::default(),
             last: now,
             running: false,
+            typed: None,
+            typed_before: Timer::default(),
+            typed_at: now,
         }
     }
 
@@ -179,6 +199,9 @@ impl Countdown {
         self.view = Timer {
             remaining: PRESETS[preset],
             preset,
+            running: true,
+            total: 0,
+            editing: false,
         };
         self.last = now;
         self.running = true;
@@ -187,6 +210,9 @@ impl Countdown {
     /// Roll the countdown down. Returns `true` on the tick where the run hit
     /// zero, so the caller fires exactly one notification.
     fn step(&mut self, now: Instant) -> bool {
+        if self.typed.is_some() && now.duration_since(self.typed_at) > EDIT_IDLE {
+            self.end_edit(true);
+        }
         if !self.running {
             return false;
         }
@@ -197,6 +223,7 @@ impl Countdown {
         match self.view.remaining.checked_sub(1) {
             Some(0) | None => {
                 self.view.remaining = 0;
+                self.view.running = false;
                 self.running = false;
                 true
             }
@@ -207,11 +234,139 @@ impl Countdown {
         }
     }
 
-    /// Whether a preset click should start a fresh run: any click starts or
-    /// restarts, which is what a single "1 min" button must do.
-    fn click(&mut self, index: usize, now: Instant) -> bool {
-        self.start(index, now);
+    /// Apply a click from the timer column. Returns whether the snapshot
+    /// changed, so the caller knows to copy `view` back and repaint.
+    fn click(&mut self, hit: crate::ui::timer::Hit, now: Instant) -> bool {
+        use crate::ui::timer::Hit;
+        // Clicking anywhere but the numbers is a way out of a typed edit.
+        if hit != Hit::Digits {
+            self.end_edit(true);
+        }
+        match hit {
+            Hit::Preset(i) => self.select(i),
+            Hit::Toggle => return self.toggle(now),
+            Hit::Reset => self.reset(),
+            Hit::Digits => {
+                self.edit(now);
+                return false;
+            }
+        }
         true
+    }
+
+    /// The numbers were clicked: open a typed edit. Keystrokes arrive through
+    /// the platform's low-level relay, never through focus — the island is
+    /// `WS_EX_NOACTIVATE` and must stay that way.
+    fn edit(&mut self, now: Instant) {
+        if self.typed.is_none() {
+            self.typed_before = self.view;
+            self.typed = Some(String::new());
+            crate::platform::window::set_typing(true);
+        }
+        self.typed_at = now;
+        self.running = false;
+        self.view.running = false;
+        self.view.editing = true;
+    }
+
+    /// Close the edit. `keep` commits the typed length; otherwise the pre-edit
+    /// snapshot comes back (Escape).
+    fn end_edit(&mut self, keep: bool) {
+        if self.typed.take().is_some() {
+            crate::platform::window::set_typing(false);
+            if !keep {
+                self.view = self.typed_before;
+            }
+            self.view.editing = false;
+            self.last = Instant::now();
+        }
+    }
+
+    /// A key relayed while editing. Returns whether it was consumed.
+    fn key(&mut self, vk: u32, now: Instant) -> bool {
+        if self.typed.is_none() {
+            return false;
+        }
+        self.typed_at = now;
+        match vk {
+            // Top-row and numpad digits.
+            0x30..=0x39 | 0x60..=0x69 => {
+                let base = if vk >= 0x60 { 0x60 } else { 0x30 };
+                let buf = self.typed.get_or_insert_with(String::new);
+                if buf.len() < 4 {
+                    buf.push((b'0' + (vk - base) as u8) as char);
+                }
+                self.apply_typed();
+                true
+            }
+            0x08 => {
+                if let Some(buf) = self.typed.as_mut() {
+                    buf.pop();
+                }
+                self.apply_typed();
+                true
+            }
+            0x0D => {
+                self.end_edit(true);
+                true
+            }
+            0x1B => {
+                self.end_edit(false);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Paint the typed digits into the countdown: two or fewer digits are
+    /// seconds, three or four read as `m:ss` / `mm:ss` (1234 → 12:34).
+    fn apply_typed(&mut self) {
+        let Some(buf) = self.typed.as_deref() else {
+            return;
+        };
+        let n: u32 = buf.parse().unwrap_or(0);
+        let secs = if buf.len() <= 2 {
+            n
+        } else {
+            (n / 100) * 60 + (n % 100).min(59)
+        };
+        // Zero is a real state while editing: an emptied buffer has to clear
+        // the digits, otherwise the last value survives deletion.
+        self.view.remaining = secs;
+        self.view.total = secs;
+    }
+
+    /// Pick a duration without starting it: the digits show the new length so
+    /// the Start pill has something to start.
+    fn select(&mut self, index: usize) {
+        let preset = index.min(PRESETS.len() - 1);
+        self.view = Timer {
+            remaining: PRESETS[preset],
+            preset,
+            running: false,
+            total: 0,
+            editing: false,
+        };
+        self.running = false;
+    }
+
+    /// Start pill: run when idle, pause mid-run, resume a paused one.
+    fn toggle(&mut self, now: Instant) -> bool {
+        if (self.view.remaining == 0 || self.view.remaining == PRESETS[self.view.preset])
+            && !self.running
+        {
+            self.start(self.view.preset, now);
+            return true;
+        }
+        self.running = !self.running;
+        self.view.running = self.running;
+        self.last = now;
+        true
+    }
+
+    /// Reset glyph: back to the selected duration, stopped.
+    fn reset(&mut self) {
+        self.select(self.view.preset);
     }
 }
 
@@ -223,12 +378,42 @@ const IDLE_POLL: Duration = Duration::from_millis(200);
 
 /// TEMP DEBUG: which site set redraw this iteration.
 static DBG_REASON: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const DBG_REASONS: [&str; 32] = [
-    "none", "vis_toggle", "filedrop", "pill_toggle", "media_cmd", "timer_preset", "clip_hit",
-    "cal_hit", "shelf_hit", "settings_hit", "tab_click", "cursor_moved", "cursor_left", "key",
-    "resize", "media_snap", "stats_snap", "petframe", "hud_expire", "power", "drive", "picker",
-    "clip_snap", "cal_snap", "usage_snap", "dl_snap", "mic", "volume", "timer_view",
-    "timer_zero", "timer_run", "ctl_hit",
+const DBG_REASONS: [&str; 35] = [
+    "none",
+    "vis_toggle",
+    "filedrop",
+    "pill_toggle",
+    "media_cmd",
+    "timer_preset",
+    "unused6",
+    "cal_hit",
+    "shelf_hit",
+    "settings_hit",
+    "tab_click",
+    "cursor_moved",
+    "cursor_left",
+    "key",
+    "resize",
+    "media_snap",
+    "stats_snap",
+    "petframe",
+    "hud_expire",
+    "power",
+    "drive",
+    "picker",
+    "clip_snap",
+    "cal_snap",
+    "usage_snap",
+    "dl_snap",
+    "mic",
+    "volume",
+    "timer_view",
+    "timer_zero",
+    "timer_run",
+    "ctl_hit",
+    "hud_fade",
+    "camera_state",
+    "camera_frame",
 ];
 /// TEMP DEBUG: microseconds spent in the draw block of the last painted frame.
 static DBG_DRAW_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -239,11 +424,15 @@ static DBG_SVC_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 static DBG_SLEEP_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DBG_WANT_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DBG_AT_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// TEMP DEBUG: where the loop is right now, sampled by a watchdog thread.
+pub(crate) static STAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DBG_SPAWN_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DBG_PARK_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DBG_EV_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DBG_POLLS_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DBG_PRE_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DBG_POST_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 
 pub fn dbg_reason(i: usize) {
     DBG_REASON.fetch_or(1 << i, std::sync::atomic::Ordering::Relaxed);
@@ -262,7 +451,6 @@ fn dbg_take_reasons() -> String {
         out.join("+")
     }
 }
-
 
 /// TEMP DEBUG
 pub fn dbg_spawn_log(name: &str) {
@@ -360,7 +548,8 @@ fn power_hud(
         // First reading: only announce a low battery, never a routine 80 %.
         None => power::is_low(Some(percent)),
         Some(prev) => {
-            prev.charging != p.charging
+            prev.plugged != p.plugged
+                || prev.charging != p.charging
                 || power::is_low(Some(percent)) != power::is_low(prev.percent)
         }
     };
@@ -370,8 +559,9 @@ fn power_hud(
     layer.arm(
         hud::Hud::Battery {
             percent,
-            charging: p.charging,
-            low: !p.charging && power::is_low(Some(percent)),
+            // The bolt and the charging fill mean "charging", not merely AC.
+            charging: p.plugged || p.charging,
+            low: !p.plugged && power::is_low(Some(percent)),
         },
         now,
     );
@@ -414,7 +604,140 @@ fn net_hud(
     }
 }
 
+/// Virtual-key codes for the two chords Arc speaks: Ctrl+C, Ctrl+V.
+const VK_CTRL: u16 = 0x11;
+const VK_C: u16 = 0x43;
+const VK_V: u16 = 0x56;
+
+/// Carry out one voice decision's effects: every arm is a single service call,
+/// so a retrained label set that gains no code still drives the app. Labels
+/// `effects_for` does not know arrive as an empty list and never get here.
+fn run_effects(
+    effects: &[crate::services::actions::Effect],
+    audio: &Audio,
+    media: &Media,
+    timer: &mut Countdown,
+    view: &mut ui::ViewState,
+    now: Instant,
+) {
+    use crate::services::actions::Effect;
+    for e in effects {
+        match e {
+            Effect::OpenUri(target) => {
+                crate::services::shelf::open_uri(target);
+            }
+            Effect::OpenOwned(target) => {
+                crate::services::shelf::open_uri(target);
+            }
+            Effect::VolumeSet(pct) => {
+                let v = (*pct).min(100);
+                audio.set_volume(v);
+                view.volume_pct = v;
+            }
+            Effect::VolumeUp | Effect::VolumeDown => {
+                let step: i16 = if matches!(e, Effect::VolumeUp) { 5 } else { -5 };
+                let base = audio.snapshot().volume.unwrap_or(50) as i16;
+                let v = (base + step).clamp(0, 100) as u8;
+                audio.set_volume(v);
+                view.volume_pct = v;
+            }
+            Effect::MuteToggle => {
+                let muted = audio.snapshot().muted.unwrap_or(false);
+                audio.set_mute(!muted);
+            }
+            // Brightness goes through the coalescing writer, never the UI
+            // thread: DDC is a ~100 ms round-trip per call.
+            Effect::BrightnessUp | Effect::BrightnessDown => {
+                let step: i16 = if matches!(e, Effect::BrightnessUp) {
+                    10
+                } else {
+                    -10
+                };
+                let base = crate::services::brightness::cached()
+                    .or(view.bright_pct)
+                    .unwrap_or(50) as i16;
+                let v = (base + step).clamp(0, 100) as u8;
+                crate::services::brightness::queue_brightness(v);
+                view.bright_pct = Some(v);
+            }
+            Effect::BrightnessSet(pct) => {
+                let v = (*pct).min(100);
+                crate::services::brightness::queue_brightness(v);
+                view.bright_pct = Some(v);
+            }
+            // A toggle trusts the radio's last known state; with no reading,
+            // "connected SSID" is the honest guess for WiFi, "on" for BT.
+            Effect::Wifi(want) => {
+                let on = want.unwrap_or_else(|| {
+                    !crate::services::net::wifi_requested()
+                        .unwrap_or_else(|| crate::services::net::wifi_ssid().is_some())
+                });
+                crate::services::net::set_wifi(on);
+                log::info!("wifi {}", if on { "on" } else { "off" });
+            }
+            Effect::Bluetooth(want) => {
+                let on =
+                    want.unwrap_or_else(|| !crate::services::net::bluetooth_on().unwrap_or(false));
+                crate::services::net::set_bluetooth(on);
+                log::info!("bluetooth {}", if on { "on" } else { "off" });
+            }
+            Effect::CloseApp => match crate::platform::input::close_foreground() {
+                Some(t) => log::info!("closed \"{t}\""),
+                None => log::warn!("close_app: nothing closeable in front"),
+            },
+            Effect::FocusApp(name) => match crate::platform::input::find(name) {
+                Some((hwnd, t)) => {
+                    crate::platform::input::focus(hwnd);
+                    log::info!("focused \"{t}\"");
+                }
+                None => log::warn!("focus_app: no window matching \"{name}\""),
+            },
+            Effect::Copy => crate::platform::input::chord(&[VK_CTRL], VK_C),
+            Effect::Paste => crate::platform::input::chord(&[VK_CTRL], VK_V),
+            Effect::Media(command) => media.send(*command),
+            Effect::TimerStart => timer.start(crate::app::timer::DEFAULT_PRESET, now),
+            Effect::TimerStop => {
+                timer.running = false;
+                timer.view.running = false;
+            }
+            Effect::ShowTab(tab) => view.select_tab(*tab),
+            Effect::TypeText(text) => crate::platform::input::type_text(text),
+            Effect::ShowSettings => crate::platform::settings_window::request_open(),
+            Effect::Run(exe, args) => {
+                // CREATE_NO_WINDOW: the child must never flash a console over
+                // the notch. Nothing waits on it — rundll32 exits on its own.
+                use std::os::windows::process::CommandExt as _;
+                let _ = std::process::Command::new(exe)
+                    .arg(args)
+                    .creation_flags(0x0800_0000)
+                    .stdin(std::process::Stdio::null())
+                    .spawn();
+            }
+        }
+    }
+}
+
 /// Entry point.
+/// Write a control-centre slider's value through to its service and mirror it
+/// into the view (used by click and drag paths).
+fn apply_slider(view: &mut ui::ViewState, audio: &Audio, i: usize, frac: f32) {
+    let v = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+    match i {
+        0 => {
+            audio.set_volume(v);
+            view.volume_pct = v;
+        }
+        1 => {
+            // Never touch the panel from the window thread: a drag fires
+            // this once per mouse-move and the DDC/WMI round-trip blocks,
+            // which is what killed the app mid-drag.
+            crate::services::brightness::queue_brightness(v);
+            view.bright_pct = Some(v);
+        }
+        _ => {}
+    }
+}
+
 pub fn run() -> std::process::ExitCode {
     let Some(mut overlay) = Overlay::new() else {
         eprintln!("arc: could not create the overlay window");
@@ -452,29 +775,40 @@ pub fn run() -> std::process::ExitCode {
     // drives: outer None = first reading, inner None = nothing plugged in
     let mut last_drive: Option<Option<String>> = None;
     let mut last_power_state: Option<power::Power> = None;
+    // Latched slider-drag index: set on LeftDown over a control track, cleared
+    // on release. While set, cursor moves write the value straight from the
+    // track's x (the 4 px band is too easy to leave mid-gesture).
+    let mut sliding: Option<usize> = None;
     // Audio (volume / mic) runs on its own worker thread — the COM pointer and
     // 250 ms cadence live there, the app only reads the snapshot.
     let audio = Audio::start();
     let procs = Processes::start();
     let clip = Clipboard::start();
-    let picker = Picker::new();
+    // The worker's copy counter, so a capture arms the copied HUD exactly
+    // once. Primed on start: the clipboard's past state is not this app's
+    // copy.
+    let mut last_copies = clip.copy_count();
+    // DDC/WMI brightness reads hang this thread; poll on a worker.
+    crate::services::brightness::start_reader();
     let weather = Weather::new();
     let cals = Calendar::new();
     let usage = crate::services::usage::Usage::new();
     let downloads = downloads::Downloads::new();
     let mut shelf = Shelf::load();
+    let mut water = crate::services::water::Water::default();
+    let mut water_clock = Instant::now();
+    let mut water_acc = 0.0f32;
     let mut last_audio_state: Option<(u8, bool)> = None;
-    // The terminal is a long-lived shell: spawn once, keep it for the app's
-    // lifetime. A failed spawn leaves `terminal` as a dead-but-valid surface
-    // whose `error()` the UI shows instead of a blank grid.
-    let terminal = Terminal::new();
-    // Focus is expensive to change and easy to thrash, so it flips only on a
-    // transition, not every frame.
-    let mut had_keys = false;
 
     // Countdown: the app owns the clock, the UI only formats. Kept next to the
     // island state because the run continues while the island is collapsed.
     let mut timer = Countdown::new(Instant::now());
+    if std::env::var("ARC_TEST_EDIT").is_ok() {
+        // Debug/verification: arm the typed edit with no click, so the key
+        // relay can be exercised by synthesised keystrokes alone.
+        timer.edit(Instant::now());
+        crate::platform::window::set_typing(true);
+    }
 
     let mut state = IslandState::collapsed();
     if std::env::var("ARC_FORCE_EXPANDED").is_ok() {
@@ -484,12 +818,39 @@ pub fn run() -> std::process::ExitCode {
     }
     // The tab selection and hover persist across frames; everything else the UI
     // needs is derived from the size springs.
-    let mut view = ui::ViewState::default();
     // Control centre is the expanded notch's home: that is the panel a fresh
-    // expansion lands on, not last session's tab.
-    view.active_tab = ui::CONTROL_TAB;
+    // expansion lands on, not last session's tab. `ARC_START_TAB=<n>` overrides
+    // it for verification captures, matching `ARC_FORCE_EXPANDED`'s job.
+    let mut view = ui::ViewState {
+        active_tab: std::env::var("ARC_START_TAB")
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .filter(|&t| t < ui::TABS.len())
+            .unwrap_or(ui::HOME_TAB),
+        ..Default::default()
+    };
+    // The view starts empty and is only refreshed on drop/unpin, so the
+    // persisted shelf must be seeded here or a pin made in the last session
+    // draws nothing on the next launch.
+    view.set_shelf(shelf.items().to_vec(), false);
+    view.water = water.state();
+    if std::env::var("ARC_DBG_LISTEN").is_ok() {
+        // Debug/verification: hold the listening pill open so its edge can be
+        // captured without a live mic run.
+        state.set_listen(true);
+        // A sample phrase so the demo shows the pill's centred transcript.
+        view.listen = Some(ui::listen::Listen {
+            lines: vec!["open the lights".into()],
+            ..Default::default()
+        });
+    }
     let mut settings_win: Option<SettingsWindow> = None;
     let mut settings_dirty = false;
+    // Settings-sheet knob springs (pet / clip / accent) and the media cover's
+    // crossfade spring — stepped with the frame, retargeted from live state.
+    let mut knob_springs: [Spring; 3] =
+        std::array::from_fn(|_| Spring::new(0.0, SpringConfig::GENERIC));
+    let mut art_fade = Spring::new(1.0, SpringConfig::SWAP);
     // The idle-notch pet: settings decide whether it shows and which petdex
     // install it uses. Only the selected sheet is read and interned; the
     // Settings picker needs the install count and the current name, nothing more.
@@ -501,14 +862,23 @@ pub fn run() -> std::process::ExitCode {
     pet.reload(&pet_slug);
     view.pet_on = pet_on;
     view.notch_bg = notch_bg_from(&boot);
-    view.pet_zoom = (ui::settings::scale_snapped(settings::get_f64(&boot, "pet_scale", 1.0)) - 1.0) as f32;
+    view.pet_zoom =
+        (ui::settings::scale_snapped(settings::get_f64(&boot, "pet_scale", 1.0)) - 1.0) as f32;
     view.accent_progress = settings::get_bool(&boot, "accent_progress", false);
+    // Dock Mode survives restarts; the tile's "Peek"/"Fixed" reads it.
+    view.dock_fixed = settings::get_bool(&boot, "dock_fixed", false);
     // The gallery lives in the pet service's worker; asking for a snapshot at
     // boot starts the manifest fetch, so the sheet has tiles to show the first
     // time the user opens it instead of an empty "Loading…".
     let mut gallery = pet::snapshot();
     let mut gallery_v = gallery.version;
-    pet::request_thumbs(&gallery.tiles.iter().map(|t| t.slug.clone()).collect::<Vec<_>>());
+    pet::request_thumbs(
+        &gallery
+            .tiles
+            .iter()
+            .map(|t| t.slug.clone())
+            .collect::<Vec<_>>(),
+    );
     // Settings window scroll, in logical px. The window is fixed-size, so this
     // is the only thing that moves the sheet's contents.
     let mut settings_scroll = 0.0_f32;
@@ -537,7 +907,14 @@ pub fn run() -> std::process::ExitCode {
     // expanded and collapsed layouts here, before `show()`, moves that cost to
     // boot and the morph then runs at a flat display rate.
     let frame = ui::build(&view);
-    renderer.present(&frame, overlay.dpi().scale, 0.0, state.body_offset_x(), state.body_offset_y(), true);
+    renderer.present(
+        &frame,
+        overlay.dpi().scale,
+        0.0,
+        state.body_offset_x(),
+        state.body_offset_y(),
+        true,
+    );
 
     // 1 ms timer resolution for the morph's frame pacing; without it every
     // `sleep` rounds up to 15.6 ms and the morph runs at ~45 fps with jitter.
@@ -562,10 +939,220 @@ pub fn run() -> std::process::ExitCode {
     if let Some(f) = dbg_log.as_mut() {
         f.get_mut().set_len(0).ok();
     }
+    // VLM hand-off: `decide` runs llama over a screen grab and takes seconds,
+    // so it lives on a worker thread; this channel carries the answer back to
+    // the loop (polled every pass, at worst 200 ms late while parked).
+    // Two stages, because they are two waits: the transcript lands in about a
+    // second, the decision takes tens. The pill shows each as it arrives.
+    enum VlmReply {
+        Heard(String),
+        /// Decision ready. The token names the run that asked for it — an
+        /// answer whose token no longer matches `run_gen` belongs to a run
+        /// the user cancelled (or superseded) and is dropped without acting.
+        Done(Option<u64>, Option<crate::services::vlm::Decision>),
+        /// Speech onset, from the capture thread: nothing is transcribed yet.
+        Listening,
+        /// The running transcript of the burst, refreshed while the user is
+        /// still speaking, so the pill types the sentence out.
+        Partial(String),
+        /// A caption for what the run is doing right now ("peeking out the
+        /// window…") — the pill narrates instead of parking on a transcript.
+        Stage(String),
+        /// The run is cancelling: drop the recording/decision, back to idle.
+        /// Ignored when nothing is in flight, so a stray cancel never
+        /// paints a banner over an idle pill.
+        Cancelled,
+    }
+    let (vlm_tx, vlm_rx) = std::sync::mpsc::channel::<VlmReply>();
+    // Generation counter stamped on every accepted phrase. `decide` runs on
+    // its own thread and cannot be interrupted, so a cancelled run's answer
+    // is dropped by mismatch instead: `ask` stamps it, cancel bumps it, the
+    // receiver refuses anything whose stamp no longer matches.
+    let run_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // Last accepted phrase + when: a wake command can arrive twice (wake text
+    // and the armed re-listen), and without a dedupe the second copy starts a
+    // run whose whole job is to notice it is a duplicate. Same normalized
+    // text inside 2 s is the same utterance.
+    let last_ask: std::sync::Arc<std::sync::Mutex<Option<(String, Instant)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    // Shared by the wake, hotkey and panel paths: dedupe, stamp, caption the
+    // pill, then `decide` on its own thread. Each site takes a clone — the
+    // closure only borrows its captures, and the sites need owned copies.
+    let ask = {
+        let tx = vlm_tx.clone();
+        let gen = run_gen.clone();
+        let dedupe = last_ask.clone();
+        move |phrase: String| {
+            let norm: String = phrase
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            {
+                let mut slot = dedupe.lock().unwrap_or_else(|e| e.into_inner());
+                if slot
+                    .as_ref()
+                    .is_some_and(|(p, t)| *p == norm && t.elapsed() < Duration::from_secs(2))
+                {
+                    log::info!("ask: dropped duplicate {norm:?}");
+                    return;
+                }
+                *slot = Some((norm, Instant::now()));
+            }
+            // Stamp after the dedupe: a dropped duplicate must not bump the
+            // counter and kill the run it duplicates.
+            let token = gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let _ = tx.send(VlmReply::Heard(phrase.clone()));
+            if crate::services::vlm::cancel_intent(&phrase) {
+                // The cancel phrase is its own run: the bump invalidates any
+                // decision still in flight, `Cancelled` closes it, and with
+                // nothing open the receiver ignores this silently.
+                let _ = tx.send(VlmReply::Cancelled);
+                return;
+            }
+            crate::services::stt::set_cancel_armed(true);
+            let _ = tx.send(VlmReply::Stage(crate::services::vlm::thinking_line(
+                &phrase,
+            )));
+            let tx_done = tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx_done.send(VlmReply::Done(
+                    Some(token),
+                    crate::services::vlm::decide(&phrase),
+                ));
+            });
+        }
+    };
+    // Wake word: "hey arc" instead of the hotkey. The listener blocks on the
+    // mic for the life of the process, so it is spawned once; the hotkey stays
+    // as the manual fallback. Commands rejoin the same channel the hotkey path
+    // uses, so the pill and the decision code do not know which one fired.
+    {
+        let tx = vlm_tx.clone();
+        let tx_hook = tx.clone();
+        crate::services::stt::set_speech_hook(move || {
+            // Barge-in: the moment the user starts talking, cut anything the
+            // voice is still saying so the mic hears them.
+            let _ = tx_hook.send(VlmReply::Listening);
+        });
+        let tx_partial = tx.clone();
+        crate::services::stt::set_partial_hook(move |text| {
+            let _ = tx_partial.send(VlmReply::Partial(text.to_string()));
+        });
+        // Cancel from the always-listening mic: bump first so `decide`'s
+        // answer — arriving whenever — is already stale by the time the loop
+        // would read it. This is the path that works while the main loop is
+        // blocked, where a queued message would sit unread.
+        let tx_cancel = tx.clone();
+        let gen_cancel = run_gen.clone();
+        crate::services::stt::set_cancel_hook(move |text| {
+            if crate::services::vlm::cancel_intent(text) {
+                gen_cancel.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx_cancel.send(VlmReply::Cancelled);
+            }
+        });
+        let ask_wake = ask.clone();
+        crate::services::stt::spawn_wake(move |phrase| {
+            ask_wake(phrase);
+        });
+    }
+    let mut vlm_busy = false;
+    // A wake run with no command behind it never sends `Done`, so the pill
+    // would sit on "listening" forever: close it once the armed window
+    // (stt::ARM_SECS = 10 s) has clearly passed with nothing heard.
+    let mut listen_opened: Option<Instant> = None;
+    // TEMP DEBUG: sample the loop stage even when the loop itself is wedged.
+    std::thread::spawn(|| {
+        for _ in 0..600 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            log::info!(
+                "wd stage={}",
+                STAGE.load(std::sync::atomic::Ordering::Relaxed)
+            );
+        }
+    });
+    // TEMP DEBUG: the camera pipeline, measured around construction.
+    let cam_init0 = Instant::now();
+    let mut cam = Camera::new();
+    // The camera comes up with the app (the shelf tile shows the live
+    // picture), so the start is attempted once and never repeated behind
+    // the user's back.
+    let mut cam_tried = false;
+    DBG_SPAWN_US.store(
+        cam_init0.elapsed().as_micros() as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let mut last_beat = u64::MAX;
     loop {
+        STAGE.store(1, std::sync::atomic::Ordering::Relaxed);
         let dbg_loop0 = Instant::now();
-        DBG_AT_US.store(dbg_at0.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
+        DBG_AT_US.store(
+            dbg_at0.elapsed().as_micros() as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let mut redraw = false;
+        // TEMP: liveness beat so a silent death shows which side died.
+        if dbg_at0.elapsed().as_secs() != last_beat {
+            last_beat = dbg_at0.elapsed().as_secs();
+            log::info!("beat {last_beat}s");
+        }
+        // The shelf tile shows the live picture, so the pipeline comes up
+        // with the app instead of waiting for a tap. One attempt: a refusal
+        // (no device, consent off) leaves the tile dark with "Camera off",
+        // and a tap retries.
+        if !cam_tried {
+            cam_tried = true;
+            match cam.start(overlay.hwnd()) {
+                Ok(()) => {
+                    view.camera = ui::CameraState::Starting;
+                    view.camera_err = None;
+                }
+                Err(e) => {
+                    view.camera = ui::CameraState::Error;
+                    view.camera_err = Some(e.clone());
+                    log::warn!("camera: start refused: {e}");
+                }
+            }
+        }
+        // Camera tile: drain the newest wire frame, decode it once here, and
+        // mirror the pipeline's own liveness — the worker flips `running` off
+        // on its way out (device vanished, format refused — its last words
+        // land in the HUD log), so the tile goes dark with it.
+        if let Some(bytes) = cam.poll() {
+            if let Some((w, h)) = camera::frame_size(&bytes) {
+                // The wire packet IS the renderer's frame format (magic,
+                // size, pixels) — keep it whole, header included.
+                let frame = Some(std::sync::Arc::new(bytes));
+                view.camera_size = (w, h);
+                if view.camera_frame != frame {
+                    view.camera_frame = frame;
+                    dbg_reason(33);
+                    redraw = true;
+                }
+                if view.camera != ui::CameraState::Live {
+                    view.camera = ui::CameraState::Live;
+                    view.camera_err = None;
+                    dbg_reason(32);
+                    redraw = true;
+                }
+            }
+        }
+        if !cam.running()
+            && matches!(
+                view.camera,
+                ui::CameraState::Starting | ui::CameraState::Live
+            )
+        {
+            view.camera = ui::CameraState::Off;
+            view.camera_frame = None;
+            view.camera_err = None;
+            dbg_reason(32);
+            redraw = true;
+        }
+        STAGE.store(2, std::sync::atomic::Ordering::Relaxed);
         let scale = overlay.dpi().scale;
         // The persistent view must carry the current geometry: this iteration's
         // clicks are hit-tested against it.
@@ -588,20 +1175,98 @@ pub fn run() -> std::process::ExitCode {
         // live body slides under it mid-morph.
         let (hover_w, hover_h, hover_oy) = state.hover_box();
         overlay.set_hover_target(hover_w, hover_h, hover_oy);
+        STAGE.store(3, std::sync::atomic::Ordering::Relaxed);
         let dbg_e0 = Instant::now();
         let events = overlay.pump_events();
-        DBG_EV_US.store(dbg_e0.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
+        DBG_EV_US.store(
+            dbg_e0.elapsed().as_micros() as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         for event in events {
             match event {
-                Event::ToggleIsland => state.toggle(),
+                Event::ToggleIsland => {
+                    // A live wake run owns the pill: clicking it means "open the
+                    // notch", not "grow the capsule", so the run is dropped and
+                    // the panel morphs open in its place.
+                    if state.listening() {
+                        crate::services::stt::request_stop();
+                        state.set_listen(false);
+                        mark_listen_out(&mut view);
+                        dbg_reason(21);
+                        redraw = true;
+                    }
+                    state.toggle();
+                }
                 // Ctrl+Shift+Z: user owns visibility from here on.
                 Event::ToggleVisibility => {
                     state.toggle_visibility();
                     dbg_reason(1);
                     redraw = true;
                 }
+                // Ctrl+Shift+V: speak a command at the mic, the transcript goes
+                // to the VLM with a screen grab. Pressing it again while the
+                // pill listens cuts the recording short instead of being
+                // swallowed — the silence gate covers the normal case.
+                Event::AskVlm => {
+                    if vlm_busy {
+                        // Second press mid-run cancels the whole run: the
+                        // arm stops the recording if one is open, the bump
+                        // makes any in-flight decision's answer go stale, and
+                        // `Cancelled` closes the pill.
+                        run_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let _ = vlm_tx.send(VlmReply::Cancelled);
+                        continue;
+                    }
+                    vlm_busy = true;
+                    // The capsule is the whole listening affordance now; the
+                    // old "Listening…" banner sat on top of it saying the same
+                    // thing in words.
+                    if !state.expanded() {
+                        state.set_listen(true);
+                        ui::listen::arm(view.listen.get_or_insert_with(Default::default));
+                    }
+                    listen_opened = Some(Instant::now());
+                    // The mic hears the whole recording: "never mind" lands
+                    // even before whisper has the words.
+                    crate::services::stt::set_cancel_armed(true);
+                    redraw = true;
+                    let tx = vlm_tx.clone();
+                    let ask_hot = ask.clone();
+                    // Stamped at press: if this recording is cancelled, the
+                    // counter has moved by the time whisper returns, so the
+                    // no-speech answer is dropped instead of printing
+                    // "nothing heard" over the cancel banner.
+                    let gen0 = run_gen.load(std::sync::atomic::Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        let Some(phrase) = crate::services::stt::listen() else {
+                            let _ = tx.send(VlmReply::Done(Some(gen0), None));
+                            return;
+                        };
+                        // Everything else — dedupe, stamp, caption, decide —
+                        // is the shared path, so the hotkey cannot drift from
+                        // the wake word.
+                        ask_hot(phrase);
+                    });
+                }
+                // A file drag is over the island: open the panel onto the
+                // Shelf while the cursor is still holding the file, so the
+                // drop lands somewhere visible instead of on a bare pill.
+                Event::DragEnter => {
+                    if state.drag_enter() {
+                        dbg_reason(2);
+                    }
+                    view.select_tab(ui::SHELF_TAB);
+                    redraw = true;
+                }
+                Event::DragLeave => {
+                    if state.drag_leave() {
+                        dbg_reason(2);
+                        redraw = true;
+                    }
+                }
                 // A file dropped on the island pins to the shelf.
                 Event::FilesDropped { paths } => {
+                    state.drag_end();
                     // NotchDrop's gesture: the notch answers the drop by
                     // opening on the Shelf so the user sees where the file
                     // went, instead of a file silently vanishing into a tab
@@ -619,7 +1284,7 @@ pub fn run() -> std::process::ExitCode {
                             redraw = true;
                         }
                     }
-                    view.shelf = shelf.items().to_vec();
+                    view.set_shelf(shelf.items().to_vec(), true);
                 }
                 Event::FullscreenEnter => state.fullscreen_enter(),
                 // Back to whatever we were showing before the fullscreen app —
@@ -627,7 +1292,30 @@ pub fn run() -> std::process::ExitCode {
                 Event::FullscreenExit => state.fullscreen_exit(),
                 // Clicks arrive in physical client pixels; the UI lays out in
                 // logical ones, so scale before hit-testing.
+                // Slider drags latch on press: the thumb then follows the
+                // pointer's x (even with y far off the 4 px track) until
+                // release, instead of only updating while grazing the band.
+                Event::LeftDown { x, y } => {
+                    if !state.expanded() {
+                        continue;
+                    }
+                    let lx = x / scale - state.body_offset_x();
+                    let ly = y / scale - state.body_offset_y();
+                    if let Some(ui::ControlHit::Slider(i, _)) = view.control_hit(lx, ly) {
+                        sliding = Some(i);
+                        let frac = view.slider_frac(i, lx).unwrap_or(0.0);
+                        apply_slider(&mut view, &audio, i, frac);
+                        redraw = true;
+                    }
+                }
                 Event::LeftClick { x, y } => {
+                    // A release that ends a slider drag is not a click: it must
+                    // not fall through and hit whatever control is under the
+                    // pointer now.
+                    if sliding.take().is_some() {
+                        redraw = true;
+                        continue;
+                    }
                     // The window is the fixed max frame; the body sits centred
                     // inside it. Translate into body space and ignore clicks on
                     // the transparent ear margins — they look like desktop and
@@ -640,9 +1328,26 @@ pub fn run() -> std::process::ExitCode {
                     // A collapsed pill is pressable: any click inside it
                     // toggles the island (DynamicNotch/Atoll behaviour).
                     if !state.expanded() {
+                        // A woken pill must hand the click to the notch, not
+                        // leave the live transcript layered on the panel and
+                        // let the same click fall through to a tab/control hit.
+                        let was_listening = state.listening();
+                        if was_listening {
+                            state.set_listen(false);
+                            mark_listen_out(&mut view);
+                            crate::services::stt::request_stop();
+                        }
                         state.toggle();
                         dbg_reason(3);
                         redraw = true;
+                        // Pressing the collapsed media pill opens the media tab,
+                        // so the cover → expanded notch lands on the lyrics view.
+                        if view.media.playing {
+                            view.active_tab = ui::MEDIA_TAB;
+                        }
+                        if was_listening {
+                            continue;
+                        }
                     }
                     // The tab strip is checked FIRST, above every content
                     // hit. Content controls may be drawn close to the strip;
@@ -660,115 +1365,232 @@ pub fn run() -> std::process::ExitCode {
                                 dbg_reason(16);
                                 redraw = true;
                             }
-                            ui::CornerIcon::Pin => {
-                                state.toggle_visibility();
-                                dbg_reason(17);
-                                redraw = true;
-                            }
                         }
                     } else if let Some(cmd) = view.media_command(lx, ly) {
                         media.send(cmd);
                         dbg_reason(4);
                         redraw = true;
-                    } else if let Some(preset) = view.timer_preset(lx, ly) {
-                        if timer.click(preset, Instant::now()) {
+                    } else if let Some(hit) = view.timer_hit(lx, ly) {
+                        if timer.click(hit, Instant::now()) {
                             view.timer = timer.view;
                             dbg_reason(5);
                             redraw = true;
                         }
-                    } else if let Some(hit) = view.picker_hit(lx, ly) {
-                        // 0 is the readout; every other hit is trail swatch
-                        // `i - 1`. Either way, copy that color's hex.
-                        let hex = if hit == 0 {
-                            picker.current().map(|c| c.hex())
-                        } else {
-                            picker.trail().get(hit - 1).map(|c| c.hex())
+                    } else if let Some(hit) = view.water_hit(lx, ly) {
+                        use crate::services::water::WaterCmd;
+                        use crate::ui::water::Hit;
+                        let cmd = match hit {
+                            Hit::Drink => WaterCmd::Drink,
+                            Hit::Undo => WaterCmd::Undo,
+                            Hit::Toggle => {
+                                if water.state().running {
+                                    WaterCmd::Stop
+                                } else {
+                                    WaterCmd::Start
+                                }
+                            }
+                            Hit::Settings | Hit::Close => WaterCmd::Settings,
+                            Hit::Goal(d) => WaterCmd::SetGoal(d),
+                            Hit::Bottle(d) => WaterCmd::SetBottle(d),
+                            Hit::Interval(d) => WaterCmd::SetInterval(d),
                         };
-                        if let Some(hex) = hex {
-                            let _ = Clipboard::restore(&hex);
-                        }
-                    } else if let Some(hit) = view.clipboard_hit(lx, ly) {
-                        // 0 is the consent row when off or the capture row when
-                        // on; every other hit is history row `i - 1`.
-                        if !clip.enabled() {
-                            clip.set_enabled(true);
-                        } else if hit == 0 {
-                            clip.clear();
-                        } else if let Some(entry) = view.clip_entries.get(hit - 1) {
-                            let _ = Clipboard::restore(&entry.text.clone());
-                        }
-                        // VNotch's copy surface: confirm the restore with a
-                        // transient pill toast so the gesture is visible.
-                        if clip.enabled() && hit > 0 {
-                            hud.arm(
-                                hud::Hud::Notification {
-                                    app: "Clipboard".into(),
-                                    title: "Copied".into(),
-                                    body: view
-                                        .clip_entries
-                                        .get(hit - 1)
-                                        .map(|e| e.text.clone())
-                                        .unwrap_or_default(),
-                                },
-                                std::time::Instant::now(),
-                            );
-                            view.hud = hud.current();
-                        }
-                        dbg_reason(6);
+                        water.apply(&cmd, Instant::now());
+                        view.water = water.state();
+                        dbg_reason(5);
                         redraw = true;
                     } else if let Some(hit) = view.calendar_hit(lx, ly) {
-                        // Row 0 pastes the clipboard as a new `.ics` URL; any
-                        // other row removes that subscription.
+                        // The grid has no visible add control; the month title
+                        // pastes an `.ics` URL off the clipboard as a new
+                        // subscription. Shift-click unsubscribes the last one.
                         if hit == 0 {
-                            if let Some(url) = crate::services::clipboard::paste() {
+                            if shift_held() {
+                                if let Some(sub) = view.cal.subs.last() {
+                                    cals.unsubscribe(&sub.url.clone());
+                                    view.cal = cals.snapshot();
+                                }
+                            } else if let Some(url) = crate::services::clipboard::paste() {
                                 if let Some(name) = sub_name(url.trim()) {
                                     cals.subscribe(&name, url.trim());
                                     view.cal = cals.snapshot();
                                 }
                             }
-                        } else if let Some(sub) = view.cal.subs.get(hit - 1) {
-                            cals.unsubscribe(&sub.url.clone());
-                            view.cal = cals.snapshot();
                         }
                         dbg_reason(7);
                         redraw = true;
-                    } else if let Some(i) = view.shelf_hit(lx, ly) {
-                        // A pinned tile opens with its default handler; a
-                        // missing one drops from the shelf. Shift sends it to
-                        // LocalSend instead, which opens its own target picker.
-                        if let Some(item) = view.shelf.get(i) {
-                            if shift_held() {
-                                crate::services::localsend::handoff(&[PathBuf::from(&item.path)]);
-                            } else if !crate::services::shelf::open(std::path::Path::new(
-                                &item.path,
-                            )) {
-                                shelf.unpin(&item.path.clone());
-                                view.shelf = shelf.items().to_vec();
+                    } else if let Some(hit) = view.shelf_hit(lx, ly) {
+                        // A pinned tile opens with its default handler;
+                        // a missing one drops from the shelf, and shift sends
+                        // that one file to LocalSend instead. A clipboard tile
+                        // copies its stored text back, confirmed with the same
+                        // pill a live copy shows.
+                        match hit {
+                            ui::shelf::Hit::Camera => {
+                                // A tap on a live frame shoots it: the
+                                // picture lands in the Pictures folder and
+                                // pins itself on the shelf. Shift keeps the
+                                // older trick of copying the frame instead. A
+                                // tap while the camera is down starts (or
+                                // retries) the pipeline.
+                                if view.camera == ui::CameraState::Live {
+                                    if let (Some(pix), (w, h)) =
+                                        (view.camera_frame.as_ref(), view.camera_size)
+                                    {
+                                        if w > 0 && h > 0 {
+                                            // The stored frame is the wire
+                                            // packet; the writers want the
+                                            // bare BGRA body.
+                                            let body = camera::frame_body(pix);
+                                            if shift_held() {
+                                                if crate::services::clipboard::set_bgra(w, h, body)
+                                                {
+                                                    hud.arm(
+                                                        hud::Hud::Copied("Camera shot".into()),
+                                                        Instant::now(),
+                                                    );
+                                                    view.hud = hud.current();
+                                                    view.hud_alpha = hud.fade;
+                                                    view.hud_pct = hud.display_pct();
+                                                }
+                                            } else {
+                                                match camera::save_shot(w, h, body) {
+                                                    Ok(path) => {
+                                                        shelf.pin(&path);
+                                                        view.set_shelf(
+                                                            shelf.items().to_vec(),
+                                                            true,
+                                                        );
+                                                        hud.arm(
+                                                            hud::Hud::Copied(
+                                                                "Saved to shelf".into(),
+                                                            ),
+                                                            Instant::now(),
+                                                        );
+                                                        view.hud = hud.current();
+                                                        view.hud_alpha = hud.fade;
+                                                        view.hud_pct = hud.display_pct();
+                                                    }
+                                                    Err(e) => {
+                                                        log::warn!("camera: shot failed: {e}");
+                                                        hud.arm(
+                                                            hud::Hud::Copied("Save failed".into()),
+                                                            Instant::now(),
+                                                        );
+                                                        view.hud = hud.current();
+                                                        view.hud_alpha = hud.fade;
+                                                        view.hud_pct = hud.display_pct();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if !cam.running() {
+                                    match cam.start(overlay.hwnd()) {
+                                        Ok(()) => {
+                                            view.camera = ui::CameraState::Starting;
+                                            view.camera_err = None;
+                                        }
+                                        Err(e) => {
+                                            view.camera = ui::CameraState::Error;
+                                            view.camera_err = Some(e.clone());
+                                            log::warn!("camera: start refused: {e}");
+                                            hud.arm(
+                                                hud::Hud::Copied("Camera disabled".into()),
+                                                Instant::now(),
+                                            );
+                                            view.hud = hud.current();
+                                            view.hud_alpha = hud.fade;
+                                            view.hud_pct = hud.display_pct();
+                                        }
+                                    }
+                                }
+                            }
+                            ui::shelf::Hit::Tile(i) if i < view.shelf.len() => {
+                                let item = &view.shelf[i];
+                                if shift_held() {
+                                    crate::services::localsend::handoff(&[PathBuf::from(
+                                        &item.path,
+                                    )]);
+                                } else if !crate::services::shelf::open(std::path::Path::new(
+                                    &item.path,
+                                )) {
+                                    shelf.unpin(&item.path.clone());
+                                    view.set_shelf(shelf.items().to_vec(), false);
+                                }
+                            }
+                            ui::shelf::Hit::Tile(i) => {
+                                // Clipboard tiles sit past the pinned files.
+                                // An image entry is a label only — the pixels
+                                // were never stored, so there is nothing to
+                                // put back.
+                                let entry = &view.clip_entries[i - view.shelf.len()];
+                                if !entry.is_image() {
+                                    let _ = Clipboard::restore(&entry.text.clone());
+                                    hud.arm(
+                                        hud::Hud::Copied(entry.text.clone()),
+                                        std::time::Instant::now(),
+                                    );
+                                    view.hud = hud.current();
+                                    view.hud_alpha = hud.fade;
+                                    view.hud_pct = hud.display_pct();
+                                }
                             }
                         }
                         dbg_reason(8);
                         redraw = true;
                     } else if let Some(hit) = view.control_hit(lx, ly) {
-                        // Quick settings: the radios hand off to the OS's own
-                        // settings pages (WinRT `Radio` would be a second API
-                        // for one switch), the pin and mute act here, and the
-                        // two sliders write through their services — the app
-                        // thread only mirrors the value it just asked for, and
-                        // the next poll corrects it if the write failed.
+                        // Home control center: the Wi-Fi / Bluetooth tiles hand
+                        // off to the OS settings pages (WinRT `Radio` would be a
+                        // second API for one switch — except the Bluetooth
+                        // *state*, which we do read so the tile can report On /
+                        // Off, so toggling it here is one call), Dock Mode and
+                        // Notch Mode act here, and the two sliders write through
+                        // their services. The app thread only mirrors the value
+                        // it just asked for, and the next poll corrects it if
+                        // the write failed.
                         match hit {
-                            ui::ControlHit::Pill(0) => {
+                            ui::ControlHit::Tile(0) => {
                                 crate::services::shelf::open_uri("ms-settings:network-wifi");
                             }
-                            ui::ControlHit::Pill(1) => {
-                                crate::services::shelf::open_uri("ms-settings:bluetooth");
+                            ui::ControlHit::Tile(1) => {
+                                view.dock_fixed = !view.dock_fixed;
+                                let mut t = crate::services::settings::load();
+                                crate::services::settings::set_bool(
+                                    &mut t,
+                                    "dock_fixed",
+                                    view.dock_fixed,
+                                );
+                                crate::services::settings::save(&t);
                             }
-                            ui::ControlHit::Pill(2) => state.toggle_visibility(),
-                            ui::ControlHit::Pill(3) => {
-                                let next = !view.muted;
-                                audio.set_mute(next);
-                                view.muted = next;
+                            ui::ControlHit::Tile(2) => {
+                                let next = !view.bluetooth.unwrap_or(false);
+                                if crate::services::net::set_bluetooth(next).is_some() {
+                                    view.bluetooth = Some(next);
+                                }
                             }
-                            ui::ControlHit::Pill(_) => {}
+                            ui::ControlHit::Tile(3) => state.set_pinned(!view.pinned),
+                            ui::ControlHit::Tile(_) => {}
+                            ui::ControlHit::Circle(0) => {
+                                // Do Not Disturb (focus).
+                                crate::services::shelf::open_uri("ms-settings:quiethours");
+                            }
+                            ui::ControlHit::Circle(1) => {
+                                // Screen clip / record — the OS shell's own.
+                                crate::services::shelf::open_uri("ms-screenclip:");
+                            }
+                            ui::ControlHit::Circle(2) => {
+                                crate::services::shelf::open_uri("ms-settings:appsfeatures");
+                            }
+                            ui::ControlHit::Circle(3) => {
+                                crate::services::shelf::open_uri("ms-settings:notifications");
+                            }
+                            ui::ControlHit::Circle(4) => settings_window::request_open(),
+                            ui::ControlHit::Circle(5) => {
+                                // Refresh: rewind the poll clocks so the next
+                                // frame re-reads network + volume + brightness
+                                // instead of waiting out their intervals.
+                                last_net = Instant::now() - NET_POLL;
+                            }
+                            ui::ControlHit::Circle(_) => {}
                             ui::ControlHit::Slider(0, frac) => {
                                 let v = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
                                 audio.set_volume(v);
@@ -776,9 +1598,8 @@ pub fn run() -> std::process::ExitCode {
                             }
                             ui::ControlHit::Slider(1, frac) => {
                                 let v = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
-                                if crate::services::status::set_brightness(v) {
-                                    view.bright_pct = Some(v);
-                                }
+                                crate::services::brightness::queue_brightness(v);
+                                view.bright_pct = Some(v);
                             }
                             ui::ControlHit::Slider(_, _) => {}
                         }
@@ -795,11 +1616,32 @@ pub fn run() -> std::process::ExitCode {
                     let tab = view.tab_at(lx, ly);
                     let row = view.row_at(lx, ly);
                     let ctl = view.control_hit(lx, ly);
-                    if tab != view.hover_tab || row != view.hover_row || ctl != view.hover_ctl {
+                    let shelf = view.shelf_hit(lx, ly).map(ui::shelf::Hit::index);
+                    let lyric = ui::media::lyric_at(
+                        view.island_width,
+                        view.island_height,
+                        ui::row_band_top(),
+                        &view.media,
+                        lx,
+                        ly,
+                    );
+                    if tab != view.hover_tab
+                        || row != view.hover_row
+                        || ctl != view.hover_ctl
+                        || shelf != view.hover_shelf
+                        || lyric != view.hover_lyric
+                    {
                         view.hover_tab = tab;
                         view.hover_row = row;
                         view.hover_ctl = ctl;
+                        view.hover_shelf = shelf;
+                        view.hover_lyric = lyric;
                         dbg_reason(11);
+                    }
+                    // Latched slider drag: the value follows the pointer's x.
+                    if let Some(i) = sliding {
+                        let frac = view.slider_frac(i, lx).unwrap_or(0.0);
+                        apply_slider(&mut view, &audio, i, frac);
                     }
                     // The pointer moving is itself the reason to re-evaluate the
                     // peek/busy state on this frame.
@@ -809,37 +1651,51 @@ pub fn run() -> std::process::ExitCode {
                     if view.hover_tab.take().is_some()
                         | view.hover_row.take().is_some()
                         | view.hover_ctl.take().is_some()
+                        | view.hover_shelf.take().is_some()
+                        | view.hover_lyric.take().is_some()
                     {
                         dbg_reason(12);
-                        redraw = true;
                     }
                     // Treat leaving like a hover poll: the pill hears about it
                     // on this frame instead of at the next idle timeout.
                     redraw = true;
                 }
-                // Printable keys go to the shell while the Terminal tab is
-                // open. The island is click-through when collapsed, so these
-                // only arrive while the panel is interactive.
-                Event::Key { ch } => {
-                    if view.active_tab == ui::TERMINAL_TAB && view.content_visible() {
-                        if ch == '\r' {
-                            terminal.line("");
-                        } else if ch == '\x7f' || ch == '\u{8}' {
-                            terminal.key(0x08);
-                        } else if !ch.is_control() {
-                            let mut buf = [0u8; 4];
-                            terminal.write(ch.encode_utf8(&mut buf).as_bytes());
-                        }
-                        dbg_reason(13);
+                // Only the timer's typed edit listens; the relay that feeds it
+                // is armed just while an edit is open (`window::set_typing`).
+                Event::Key { vk } => {
+                    if timer.key(vk, Instant::now()) {
+                        view.timer = timer.view;
+                        dbg_reason(5);
+                        redraw = true;
+                    }
+                }
+                Event::Wheel { delta, x } => {
+                    if view.active_tab == ui::USAGE_TAB && !view.peek {
+                        let top = ui::row_band_top();
+                        let col = ui::usage::column_at(
+                            view.island_width,
+                            view.island_height,
+                            top,
+                            &view.usage,
+                            x / scale - state.body_offset_x(),
+                        );
+                        let max = ui::usage::max_scroll(
+                            view.island_width,
+                            view.island_height,
+                            top,
+                            &view.usage,
+                            col,
+                        );
+                        let step = delta as f32
+                            / crate::platform::settings_window::WHEEL_DELTA as f32
+                            * crate::platform::settings_window::SCROLL_STEP;
+                        // Only the column under the pointer moves; the frame
+                        // loop eases `usage_scroll` toward this target.
+                        view.usage_target[col] = (view.usage_target[col] - step).clamp(0.0, max);
                         redraw = true;
                     }
                 }
                 Event::Resized { .. } | Event::Redraw => {
-                    // The grid is sized to the panel, so a resize means the
-                    // shell's viewport changed too.
-                    if view.active_tab == ui::TERMINAL_TAB {
-                        terminal.resize(80, 24);
-                    }
                     dbg_reason(14);
                     redraw = true;
                 }
@@ -847,13 +1703,23 @@ pub fn run() -> std::process::ExitCode {
                 // Tray right-click → "Settings…": the standalone window answers,
                 // not the notch. This arm only nudges the renderer; the real
                 // toggle lives next to the settings window's pump further down.
+                // `WM_CLIPBOARDUPDATE`: cut the clipboard worker's sleep short
+                // so the sequence counter is re-read this frame.
+                Event::ClipboardChange => clip.wake(),
+
                 Event::OpenSettings => {
                     crate::platform::settings_window::request_open();
                 }
             }
         }
+        STAGE.store(11, std::sync::atomic::Ordering::Relaxed);
 
-        if std::env::var("ARC_DBG_SKIP").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0) == 1 {
+        if std::env::var("ARC_DBG_SKIP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+            == 1
+        {
             last = Instant::now();
             std::thread::sleep(IDLE_POLL);
             continue;
@@ -864,14 +1730,41 @@ pub fn run() -> std::process::ExitCode {
         // track is playing (placeholder art + fake title), so the pill row and
         // the auto-expand can be verified without a live media session.
         let snapshot = if std::env::var("ARC_DEMO_MEDIA").ok().as_deref() == Some("1") {
-            let mut m = crate::services::media::MediaState::default();
-            m.title = "Late Night Drive".into();
-            m.artist = "Example Artist".into();
-            m.source = "Demo".into();
-            m.playing = true;
-            m.position = std::time::Duration::from_secs(85);
-            m.duration = Some(std::time::Duration::from_secs(210));
-            m
+            // Synced lyrics + accent, so the media tab's lyric column can be
+            // verified without a live player that happens to have LRCLIB hits.
+            crate::services::media::MediaState {
+                title: "Late Night Drive".into(),
+                artist: "Example Artist".into(),
+                source: "Demo".into(),
+                playing: true,
+                // Anchored at first use so the lyric column actually advances
+                // while this probe runs, instead of freezing on one line.
+                position: std::time::Duration::from_secs(
+                    40 + {
+                        static T0: std::sync::OnceLock<std::time::Instant> =
+                            std::sync::OnceLock::new();
+                        T0.get_or_init(std::time::Instant::now).elapsed().as_secs() % 170
+                    },
+                ),
+                duration: Some(std::time::Duration::from_secs(210)),
+                lyrics: crate::services::media::parse_lrc(
+                    "[00:05.00] City lights are running slow\n\
+                     [00:20.00] Every window's burning low\n\
+                     [00:35.00] I keep the wheel and let it roll\n\
+                     [00:50.00] Late night drive, nowhere to go\n\
+                     [01:05.00] Static on the radio\n\
+                     [01:20.00] Counting exits as they go",
+                ),
+                accent: Some(crate::core::geom::Rgba::rgb(0.36, 0.55, 0.92)),
+                // Visual probe: point the demo at a real cover file so the
+                // art-dependent paths (media backdrop, blur) can be verified
+                // without a live playback session.
+                art: std::env::var("ARC_ART_DEMO")
+                    .ok()
+                    .and_then(|p| std::fs::read(p).ok())
+                    .map(|bytes| crate::core::imagedb::intern(&bytes).0),
+                ..Default::default()
+            }
         } else {
             media.snapshot()
         };
@@ -883,11 +1776,22 @@ pub fn run() -> std::process::ExitCode {
             // nothing because there was no pill to hover. Now-playing shows in
             // the pill and in the hover (peek) row; the panel opens on hover,
             // click or the hotkey, like every other surface.
+            // A new cover dissolves over the old one instead of popping: keep
+            // the outgoing art (unless a fade is already running) and restart
+            // the crossfade spring for the incoming one.
+            if snapshot.art != view.media.art {
+                if view.art_prev.is_none() {
+                    view.art_prev = view.media.art;
+                }
+                art_fade = Spring::new(0.0, SpringConfig::SWAP);
+                art_fade.set_target(1.0);
+            }
             view.media = snapshot;
             dbg_reason(15);
             redraw = true;
         }
 
+        STAGE.store(12, std::sync::atomic::Ordering::Relaxed);
         // Same rule for the sampler: the 1 Hz worker republishes, this only
         // notices a change and marks the frame dirty.
         let latest = stats.snapshot();
@@ -897,8 +1801,12 @@ pub fn run() -> std::process::ExitCode {
             redraw = true;
         }
 
-
-        if std::env::var("ARC_DBG_SKIP").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0) == 2 {
+        if std::env::var("ARC_DBG_SKIP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+            == 2
+        {
             last = Instant::now();
             std::thread::sleep(IDLE_POLL);
             continue;
@@ -919,7 +1827,8 @@ pub fn run() -> std::process::ExitCode {
         // function of wall time, so a changed frame means repaint. Only the
         // collapsed pill draws the sprite, so the panel-open case skips the
         // check entirely — no 5 Hz wakeups while the user reads the panel.
-        if !state.expanded() && pet_on {
+        // The listening pill hides the pet, so it also stops its repaints.
+        if !state.expanded() && pet_on && view.listen.is_none() {
             let frame = pet.frame_at(now);
             if frame != view.pet {
                 view.pet = frame;
@@ -928,19 +1837,378 @@ pub fn run() -> std::process::ExitCode {
             }
         }
 
+        // VLM answer: shown as a banner. `None` is "no runtime / model /
+        // capture" — a miss, not a crash, so it gets a plain banner too.
+        // The transcript arrives first, while `decide` still grinds on the
+        // screen grab, so the pill proves it heard the right words.
+        // The listening capsule owns the pill while a command is in flight:
+        // grown on speech onset (or the hotkey), given the transcript when it
+        // lands, and dropped the moment the answer exists — the result rides
+        // the HUD banner, so the capsule never lingers showing stale words.
+        if let Ok(reply) = vlm_rx.try_recv() {
+            // A cancelled or superseded run's answer: drop it without acting.
+            // The mic may have moved on while `decide` was still grinding on
+            // a screen grab; an answer from that old run must not execute.
+            if let VlmReply::Done(Some(token), _) = &reply {
+                if *token != run_gen.load(std::sync::atomic::Ordering::SeqCst) {
+                    log::info!("vlm: dropped stale answer from run {token}");
+                    continue;
+                }
+            }
+            let mut run_token: Option<u64> = None;
+            let done = match reply {
+                VlmReply::Listening => {
+                    // Pill-only: with the panel open the run stays silent until
+                    // its result lands, rather than painting over the panel.
+                    if !state.expanded() {
+                        state.set_listen(true);
+                        ui::listen::arm(view.listen.get_or_insert_with(Default::default));
+                    }
+                    listen_opened = Some(now);
+                    crate::services::stt::set_cancel_armed(true);
+                    dbg_reason(21);
+                    redraw = true;
+                    None
+                }
+                VlmReply::Partial(text) => {
+                    // The words arrive as they are spoken; each refresh
+                    // replaces the line rather than appending to it.
+                    if !state.expanded() {
+                        let mut l = view.listen.take().unwrap_or_default();
+                        ui::listen::push_phrase(&mut l.lines, &text);
+                        if let Some(line) = l.lines.first() {
+                            state.set_listen_w(ui::listen::width_for(line, LISTEN_MAX_W));
+                        }
+                        view.listen = Some(l);
+                        state.set_listen(true);
+                    }
+                    listen_opened = Some(now);
+                    dbg_reason(21);
+                    redraw = true;
+                    None
+                }
+                VlmReply::Heard(phrase) => {
+                    if !state.expanded() {
+                        let mut l = view.listen.take().unwrap_or_default();
+                        ui::listen::push_phrase(&mut l.lines, &phrase);
+                        if let Some(line) = l.lines.first() {
+                            state.set_listen_w(ui::listen::width_for(line, LISTEN_MAX_W));
+                        }
+                        view.listen = Some(l);
+                        state.set_listen(true);
+                    }
+                    listen_opened = None;
+                    dbg_reason(21);
+                    redraw = true;
+                    None
+                }
+                VlmReply::Cancelled => {
+                    // Only a run in flight reacts; a stray cancel with the
+                    // pill idle is ignored rather than painting a banner
+                    // over nothing. The banner is built here — the shared
+                    // `Done` path only knows how to narrate a decision.
+                    if vlm_busy || state.listening() {
+                        run_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        crate::services::stt::set_cancel_armed(false);
+                        crate::services::stt::request_stop();
+                        vlm_busy = false;
+                        listen_opened = None;
+                        state.set_listen(false);
+                        mark_listen_out(&mut view);
+                        hud.arm(
+                            hud::Hud::Notification {
+                                app: "Arc".into(),
+                                title: "cancelled".into(),
+                                body: "nothing happened — ask again whenever".into(),
+                            },
+                            now,
+                        );
+                        view.hud = hud.current();
+                        view.hud_alpha = hud.fade;
+                        view.hud_pct = hud.display_pct();
+                        dbg_reason(21);
+                        redraw = true;
+                    }
+                    None
+                }
+                VlmReply::Stage(line) => {
+                    // One caption while the screen is being grabbed, so the
+                    // pill narrates ("peeking out the window…") instead of
+                    // parking on the transcript for tens of seconds.
+                    if state.listening() && !state.expanded() {
+                        let mut l = view.listen.take().unwrap_or_default();
+                        l.lines.clear();
+                        ui::listen::push_phrase(&mut l.lines, &line);
+                        if let Some(line) = l.lines.first() {
+                            state.set_listen_w(ui::listen::width_for(line, LISTEN_MAX_W));
+                        }
+                        view.listen = Some(l);
+                        dbg_reason(21);
+                        redraw = true;
+                    }
+                    None
+                }
+                VlmReply::Done(token, done) => {
+                    run_token = token;
+                    Some(done)
+                }
+            };
+            if let Some(done) = done {
+                listen_opened = None;
+                // Armed the whole time effects run: a cancel landing between
+                // two steps sets this, so the rest of the chain is skipped
+                // and the banner says what actually happened.
+                let mut run_cancelled = false;
+                let mut speak_answer = false;
+                let (mut title, mut body) = match done {
+                    Some(d) if d.action != "none" => {
+                        vlm_busy = false;
+                        // Status answers are the ones worth saying aloud;
+                        // action commands already act, so their banner stays
+                        // silent.
+                        speak_answer = answers::is_status(&d.action);
+                        // One level of `then` gives compound phrases two steps
+                        // without a planner: "open notepad and type hi" arrives
+                        // as open_app + type_text.
+                        let mut steps = vec![d.clone()];
+                        steps.extend(d.then.clone().unwrap_or_default());
+                        // Windows present before the run: a step that opens an
+                        // app hands the focus to whatever window is new.
+                        let mut known = crate::platform::input::windows();
+                        for (i, step) in steps.iter().enumerate() {
+                            // Cancel landed while an earlier step ran: this
+                            // step's effects are computed but not yet run, so
+                            // stopping here leaves at most the previous step
+                            // on screen — the honest "partial" cut.
+                            if run_token
+                                .is_some_and(|t| t != run_gen.load(std::sync::atomic::Ordering::SeqCst))
+                            {
+                                run_cancelled = true;
+                                break;
+                            }
+                            let q = step.query.as_deref().unwrap_or("");
+                            let mut effects = crate::services::actions::effects_for(&step.action);
+                            // "open chrome and search X" comes back as
+                            // open_chrome with the words in query; the search
+                            // wins over the bare launch.
+                            let hit = match step.action.as_str() {
+                                "search_web" | "open_chrome" => {
+                                    crate::services::actions::search_effect(q)
+                                }
+                                "search_images" => crate::services::actions::image_search_effect(q),
+                                "open_app" => crate::services::actions::open_app_effect(q),
+                                "open_settings" => crate::services::actions::settings_effect(q),
+                                "open_website" => crate::services::actions::website_effect(q),
+                                "volume_set" => crate::services::actions::volume_effect(q),
+                                "brightness_set" => crate::services::actions::brightness_effect(q),
+                                "focus_app" => crate::services::actions::focus_effect(q),
+                                "type_text" if !q.trim().is_empty() => {
+                                    Some(crate::services::actions::Effect::TypeText(q.to_string()))
+                                }
+                                _ => None,
+                            };
+                            if let Some(e) = hit {
+                                effects = vec![e];
+                            }
+                            log::info!("act: {:?} -> {:?}", step.action, effects);
+                            if i > 0 {
+                                // The previous step opened a window; typing before
+                                // it owns the focus lands in the window the user
+                                // was on. Wait for the newcomer, then focus it.
+                                crate::platform::input::focus_new_window(&known, 4000);
+                            }
+                            if !effects.is_empty() {
+                                run_effects(
+                                    &effects,
+                                    &audio,
+                                    &media,
+                                    &mut timer,
+                                    &mut view,
+                                    Instant::now(),
+                                );
+                                known = crate::platform::input::windows();
+                            }
+                        }
+                        let slots: Vec<&str> = [d.room.as_deref(), d.door.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                        // Status queries have nothing to run: the banner is the
+                        // answer, built from state Arc already reads every frame
+                        // (GetLocalTime, the media worker's snapshot).
+                        match d.action.as_str() {
+                            "check_time" => {
+                                let st = unsafe { GetLocalTime() };
+                                (
+                                    "check time".into(),
+                                    format!("{:02}:{:02}", st.wHour, st.wMinute),
+                                )
+                            }
+                            "weather" => {
+                                let body = weather
+                                    .snapshot()
+                                    .map(|s| s.answer())
+                                    .unwrap_or_else(|| "no forecast — offline".into());
+                                ("weather".into(), body)
+                            }
+                            "what_is_playing" => {
+                                let ms = media.snapshot();
+                                let body = if ms.title.is_empty() {
+                                    "nothing playing".to_string()
+                                } else {
+                                    let mut b = if ms.playing {
+                                        ms.title.clone()
+                                    } else {
+                                        format!("paused — {}", ms.title)
+                                    };
+                                    if !ms.artist.is_empty() {
+                                        b.push_str(&format!(" · {}", ms.artist));
+                                    }
+                                    b
+                                };
+                                ("now playing".into(), body)
+                            }
+                            "check_date" => {
+                                let st = unsafe { GetLocalTime() };
+                                (
+                                    "check date".into(),
+                                    answers::date(st.wYear, st.wMonth, st.wDay, st.wDayOfWeek),
+                                )
+                            }
+                            "battery" => {
+                                let p = power::read();
+                                (
+                                    "battery".into(),
+                                    answers::battery(
+                                        p.as_ref().and_then(|p| p.percent),
+                                        p.is_some_and(|p| p.plugged),
+                                        p.is_some_and(|p| p.charging),
+                                    ),
+                                )
+                            }
+                            "check_cpu" => (
+                                "check cpu".into(),
+                                answers::cpu(view.stats.current.cpu_percent),
+                            ),
+                            "check_memory" => {
+                                let c = &view.stats.current;
+                                (
+                                    "check memory".into(),
+                                    answers::memory(c.memory_used, c.memory_total),
+                                )
+                            }
+                            "check_disk" => {
+                                let c = &view.stats.current;
+                                (
+                                    "check disk".into(),
+                                    answers::disk(c.disk_free, c.disk_total),
+                                )
+                            }
+                            "check_network" => {
+                                let n = net::sample(false);
+                                (
+                                    "check network".into(),
+                                    answers::network(n.online, n.ssid.as_deref(), n.vpn.as_deref()),
+                                )
+                            }
+                            "check_timer" => (
+                                "check timer".into(),
+                                answers::timer(timer.view.remaining, timer.view.running),
+                            ),
+                            _ => (
+                                d.action.clone(),
+                                format!("{} · {:.0}%", slots.join(" / "), d.confidence * 100.0),
+                            ),
+                        }
+                    }
+                    Some(_) => {
+                        vlm_busy = false;
+                        ("no command".into(), "not a command phrase".into())
+                    }
+                    None => {
+                        vlm_busy = false;
+                        ("no answer".into(), "nothing heard — mic muted?".into())
+                    }
+                };
+                if run_cancelled {
+                    // At most one step ran before the cut; say that instead
+                    // of narrating the steps that never happened.
+                    speak_answer = false;
+                    title = "cancelled".into();
+                    body = "stopped — the rest was not done".into();
+                }
+                if speak_answer {
+                }
+                state.set_listen(false);
+                mark_listen_out(&mut view);
+                hud.arm(
+                    hud::Hud::Notification {
+                        app: "Arc".into(),
+                        title,
+                        body,
+                    },
+                    now,
+                );
+                view.hud = hud.current();
+                view.hud_alpha = hud.fade;
+                view.hud_pct = hud.display_pct();
+                dbg_reason(21);
+                redraw = true;
+                // Every resolution of the run ends the cancel window; the next
+                // record arms it again at its open. Disarming only here keeps
+                // the window open while the steps above execute.
+                crate::services::stt::set_cancel_armed(false);
+            }
+        }
+        // A wake run with nothing behind it: stt gives up after ARM_SECS, so
+        // drop the capsule here too instead of leaving it up forever.
+        if listen_opened.is_some_and(|t| now.duration_since(t) > std::time::Duration::from_secs(13))
+        {
+            listen_opened = None;
+            crate::services::stt::request_stop();
+            state.set_listen(false);
+            mark_listen_out(&mut view);
+            dbg_reason(21);
+            redraw = true;
+        }
+        // The glow's clock runs at frame rate for as long as the run is up:
+        // the intro, the burst and the hue drift all read from it, and
+        // advancing it on a coarser cadence is what made the ring visibly
+        // jump. Nothing here reads the mic — the level meter went away with
+        // the bars.
+        // The outro clock keeps running with the mic already off, so the fade
+        // finishes even though nothing is transcribing anymore; only then does
+        // the slot go away.
+        let mut listen_done = false;
+        if let Some(l) = view.listen.as_mut() {
+            if l.out {
+                l.t += dt.as_secs_f32();
+                listen_done = l.t >= ui::listen::OUT_SECS;
+            } else if state.listening() {
+                l.t += dt.as_secs_f32();
+                redraw = true;
+            }
+        }
+        if listen_done {
+            view.listen = None;
+            redraw = true;
+        }
+        STAGE.store(13, std::sync::atomic::Ordering::Relaxed);
         // HUD layer: expiry first (a HUD that just went away needs a repaint),
         // then the power poll. The getter is cheap and in-process, so it runs on
         // a half-second cadence right here rather than on a worker thread.
         if hud.step(now) {
-            view.hud = None;
+            // The dissolve keeps the expired copy on screen for its ramp:
+            // `last_shown` hands back the old HUD until the fade bottoms out.
+            view.hud = hud.last_shown();
+            view.hud_alpha = hud.fade;
+            view.hud_pct = hud.display_pct();
             dbg_reason(18);
             redraw = true;
         }
         // Notification-banner probe: `ARC_DEMO_NOTIFY=1` fires a toast every
         // 5 s so the two-line banner can be verified without a real listener.
-        if std::env::var("ARC_DEMO_NOTIFY").ok().as_deref() == Some("1")
-            && now >= next_notif
-        {
+        if std::env::var("ARC_DEMO_NOTIFY").ok().as_deref() == Some("1") && now >= next_notif {
             next_notif = now + std::time::Duration::from_secs(5);
             hud.arm(
                 hud::Hud::Notification {
@@ -951,6 +2219,8 @@ pub fn run() -> std::process::ExitCode {
                 now,
             );
             view.hud = hud.current();
+            view.hud_alpha = hud.fade;
+            view.hud_pct = hud.display_pct();
             dbg_reason(20);
             redraw = true;
         }
@@ -959,15 +2229,19 @@ pub fn run() -> std::process::ExitCode {
         // spring by a whole display frame, so they wait for the island to
         // settle — a HUD that arms 300 ms later is invisible, a morph that
         // hitches is not.
+        STAGE.store(14, std::sync::atomic::Ordering::Relaxed);
         let settled = !state.busy();
         if settled && now.duration_since(last_power) >= POWER_POLL {
             last_power = now;
+            STAGE.store(21, std::sync::atomic::Ordering::Relaxed);
             if let Some(p) = power::read() {
+                STAGE.store(22, std::sync::atomic::Ordering::Relaxed);
                 let armed = power_hud(&p, &mut last_power_state, now, &mut hud);
                 if armed {
                     view.hud = hud.current();
+                    view.hud_alpha = hud.fade;
+                    view.hud_pct = hud.display_pct();
                     dbg_reason(19);
-                    redraw = true;
                 }
                 view.power = Some(p);
                 redraw = true;
@@ -975,33 +2249,25 @@ pub fn run() -> std::process::ExitCode {
         }
         if settled && now.duration_since(last_net) >= NET_POLL {
             last_net = now;
-            let net_state = net::sample();
+            // WinRT Bluetooth probe only while the Home tab can show it.
+            STAGE.store(23, std::sync::atomic::Ordering::Relaxed);
+            let net_state = net::sample(view.active_tab == ui::HOME_TAB);
+            STAGE.store(24, std::sync::atomic::Ordering::Relaxed);
             let mut armed = net_hud(&net_state, &mut last_net_state, now, &mut hud);
-            // The SSID is not just a HUD: the Control tab shows it standing.
+            // The SSID is not just a HUD: the Home tab shows it standing, and
+            // so is the Bluetooth radio state on its tile.
             view.ssid = net_state.ssid.clone();
+            view.bluetooth = net_state.bluetooth;
             // Focus: transition-only, same rule as the other HUDs.
             let focus = status::focus_on();
+            STAGE.store(25, std::sync::atomic::Ordering::Relaxed);
             if last_focus.replace(focus) == Some(!focus) {
                 hud.arm(hud::Hud::Focus(focus), now);
                 armed = true;
             }
-            // Brightness: DDC/CI read; arm on a real change (hotkey, slider).
-            // Debounced by 2 %: the panel's own ramp crosses many values per
-            // key-hold, and the HUD's re-arm timer already handles a stream.
-            let bright = status::brightness();
-            view.bright_pct = bright;
-            if let Some(b) = bright {
-                let jumped = match last_brightness.replace(b) {
-                    Some(prev) => prev.abs_diff(b) >= 2,
-                    None => false,
-                };
-                if jumped {
-                    hud.arm(hud::Hud::Brightness(b), now);
-                    armed = true;
-                }
-            }
             // Removable drives: appear/eject transitions only, same rule.
             let drive = status::removable_drive();
+            STAGE.store(27, std::sync::atomic::Ordering::Relaxed);
             if matches!(last_drive, Some(prev) if prev != drive) {
                 hud.arm(hud::Hud::Drive(drive.clone()), now);
                 armed = true;
@@ -1009,51 +2275,66 @@ pub fn run() -> std::process::ExitCode {
             last_drive = Some(drive);
             if armed {
                 view.hud = hud.current();
+                view.hud_alpha = hud.fade;
+                view.hud_pct = hud.display_pct();
                 dbg_reason(20);
                 redraw = true;
             }
         }
 
-        if std::env::var("ARC_DBG_SKIP").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0) == 3 {
+        if std::env::var("ARC_DBG_SKIP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+            == 3
+        {
             last = Instant::now();
             std::thread::sleep(IDLE_POLL);
             continue;
         }
+        STAGE.store(15, std::sync::atomic::Ordering::Relaxed);
         // Audio: read the worker's snapshot every frame (a mutex read) and arm
-        // the volume HUD on change. The mic flag is not a HUD — it is a standing
-        // indicator, so it just rides on the view.
+        // the volume HUD on change.
         let a = audio.snapshot();
         view.procs = procs.snapshot();
-        // The terminal's grid is owned by the service (a reader thread feeds
-        // it); the view only mirrors it so `build` stays pure. A dead shell
-        // stops repainting, which is the correct look.
-        if view.active_tab == ui::TERMINAL_TAB {
-            view.terminal = Some(terminal.screen());
-            view.terminal_error = terminal.error().map(str::to_string);
-        }
-        // The picker samples wherever the cursor is, tab or no tab: one
-        // GetCursorPos plus one GetPixel per tick, both microseconds.
-        if view.active_tab == ui::PICKER_TAB {
-            let mut pt = POINT::default();
-            // SAFETY: `pt` is a valid POINT for the call's duration.
-            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                let before = picker.current();
-                if picker.sample_at(pt.x, pt.y).is_some() && picker.current() != before {
-                    dbg_reason(21);
-                    redraw = true;
-                }
-            }
-        }
         let clip_entries = clip.snapshot();
         let clip_enabled = clip.enabled();
-        if view.active_tab == ui::PICKER_TAB {
-            view.picker = picker.clone();
-            view.weather = weather.snapshot();
-        }
+        view.weather = weather.snapshot();
         if clip_entries != view.clip_entries || clip_enabled != view.clip_enabled {
             view.clip_entries = clip_entries;
             view.clip_enabled = clip_enabled;
             dbg_reason(22);
+            redraw = true;
+        }
+        // A fresh copy: the pill bounces and shows the payload's head,
+        // shortened with `...` (vnotch-copy). The worker's counter moves once
+        // per clipboard change — consent off still counts, because the HUD is
+        // the click's feedback, not history — so this fires once per copy even
+        // when the same text is copied twice.
+        let copies = clip.copy_count();
+        if copies != last_copies {
+            last_copies = copies;
+            if !state.expanded() {
+                state.kick_pop();
+            }
+            // Consent off means no history, but the HUD is feedback, not
+            // storage — read the head straight off the clipboard without
+            // recording it so the confirm pill still shows what was copied.
+            let preview = view
+                .clip_entries
+                .first()
+                .map(|e| e.preview(24))
+                .or_else(|| {
+                    crate::services::clipboard::paste()
+                        .map(|t| crate::services::clipboard::preview(&t, 24))
+                        .or_else(crate::services::clipboard::image_label)
+                })
+                .unwrap_or_default();
+            hud.arm(hud::Hud::Copied(preview), now);
+            view.hud = hud.current();
+            view.hud_alpha = hud.fade;
+            view.hud_pct = hud.display_pct();
+            dbg_reason(27);
             redraw = true;
         }
         let cal = cals.snapshot();
@@ -1062,13 +2343,22 @@ pub fn run() -> std::process::ExitCode {
             dbg_reason(23);
             redraw = true;
         }
-        if std::env::var("ARC_DBG_SKIP").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0) == 4 {
+        if std::env::var("ARC_DBG_SKIP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+            == 4
+        {
             last = Instant::now();
             std::thread::sleep(IDLE_POLL);
             continue;
         }
 
-        let usg = usage.snapshot();
+        let usg = if std::env::var("ARC_MOCK_USAGE").is_ok() {
+            crate::services::usage::mock_snapshot(crate::services::usage::now_secs() as i64)
+        } else {
+            usage.snapshot()
+        };
         if usg != view.usage {
             view.usage = usg;
             dbg_reason(24);
@@ -1080,11 +2370,6 @@ pub fn run() -> std::process::ExitCode {
             dbg_reason(25);
             redraw = true;
         }
-        if a.mic_active != view.mic_active {
-            view.mic_active = a.mic_active;
-            dbg_reason(26);
-            redraw = true;
-        }
         // Wall clock for the header status strip: one GetLocalTime per tick,
         // redraw only when the displayed minute rolls over.
         let st = unsafe { GetLocalTime() };
@@ -1093,9 +2378,45 @@ pub fn run() -> std::process::ExitCode {
             view.clock = clock;
             redraw = true;
         }
+        let today = crate::ui::calendar::Today {
+            y: st.wYear as i32,
+            m: st.wMonth as u32,
+            d: st.wDay as u32,
+        };
+        if view.today != today {
+            view.today = today;
+            redraw = true;
+        }
+        // While the volume slider is being dragged the pointer owns the value:
+        // the endpoint read-back lands a frame behind the write, and letting it
+        // win here would yank the fill backwards mid-drag.
         if let Some(v) = a.volume {
-            if v != view.volume_pct {
+            if sliding != Some(0) && v != view.volume_pct {
                 view.volume_pct = v;
+                redraw = true;
+            }
+        }
+        // Brightness: the value Arc last wrote (the panel's read-back is a
+        // 1.5 s poll of the hardware, so it only owns the value once the panel
+        // has caught up). Armed on every change, not on a poll's worth of
+        // change: the gauge eases, so a slider drag tracks the pointer instead
+        // of stepping at the poll's cadence.
+        let bright = crate::services::brightness::cached();
+        if bright != view.bright_pct {
+            view.bright_pct = bright;
+            redraw = true;
+        }
+        if let Some(b) = bright {
+            let changed = match last_brightness.replace(b) {
+                Some(prev) => prev != b,
+                None => false,
+            };
+            if changed {
+                hud.arm(hud::Hud::Brightness(b), now);
+                view.hud = hud.current();
+                view.hud_alpha = hud.fade;
+                view.hud_pct = hud.display_pct();
+                dbg_reason(26);
                 redraw = true;
             }
         }
@@ -1108,13 +2429,18 @@ pub fn run() -> std::process::ExitCode {
         }
         if volume_hud(&a, &mut last_audio_state, now, &mut hud) {
             view.hud = hud.current();
+            view.hud_alpha = hud.fade;
+            view.hud_pct = hud.display_pct();
             dbg_reason(27);
             redraw = true;
         }
 
         // The countdown runs on its own clock: while one is up the pill shows
         // it, so the frame is dirty every second regardless of hover or media.
-        if timer.view.remaining != view.timer.remaining || timer.view.preset != view.timer.preset {
+        if timer.view.remaining != view.timer.remaining
+            || timer.view.preset != view.timer.preset
+            || timer.view.editing != view.timer.editing
+        {
             view.timer = timer.view;
             dbg_reason(28);
             redraw = true;
@@ -1130,6 +2456,8 @@ pub fn run() -> std::process::ExitCode {
                 now,
             );
             view.hud = hud.current();
+            view.hud_alpha = hud.fade;
+            view.hud_pct = hud.display_pct();
             dbg_reason(29);
             redraw = true;
         } else if timer.running {
@@ -1141,7 +2469,35 @@ pub fn run() -> std::process::ExitCode {
                 now,
             );
             view.hud = hud.current();
+            view.hud_alpha = hud.fade;
+            view.hud_pct = hud.display_pct();
             dbg_reason(30);
+            redraw = true;
+        }
+        // The water reminder runs on its own clock; hitting zero fires the
+        // tray balloon and the day's count is persisted, so the drink the
+        // notification asks for is recorded.
+        let wdt = now.duration_since(water_clock);
+        water_clock = now;
+        water_acc += wdt.as_secs_f32();
+        let whole = water_acc.floor();
+        water_acc -= whole;
+        if whole >= 1.0 && water.tick(now) {
+            crate::platform::tray::notify("Water", "Time to drink water");
+        }
+        if view.water != water.state() {
+            view.water = water.state();
+            dbg_reason(28);
+            redraw = true;
+        }
+
+        // The crossfade runs last, after every arm/expiry of this iteration,
+        // so the alpha it paints with already reflects this frame's HUD.
+        if hud.advance(dt.as_secs_f32()) {
+            view.hud = hud.last_shown();
+            view.hud_alpha = hud.fade;
+            view.hud_pct = hud.display_pct();
+            dbg_reason(32);
             redraw = true;
         }
 
@@ -1154,33 +2510,113 @@ pub fn run() -> std::process::ExitCode {
         // decides folding — a hand resting on the pill's edge holds the
         // current mode instead of entering/leaving every jitter step.
         let stay_margin = overlay.dpi().snap(8.0) as i32;
-        let po = overlay.pointer_over(0);
+        // Dock Mode "Fixed": hover never peeks the island (clicks still open
+        // the panel), so the enter signal is suppressed at the source.
+        let po = if view.dock_fixed {
+            false
+        } else {
+            overlay.pointer_over(0)
+        };
         let po_stay = overlay.pointer_over(stay_margin);
         let hover_changed = state.hover_step(po, po_stay);
         // The tab swap runs its own springs; while either is live the island
         // repaints so the crossfade/rise plays out.
         let swap_busy = view.tab_swap.step(dt.as_secs_f32());
-        // Visualizer bars chase the output meter (or idle-shimmer when paused).
-        // One peak feeds all four bars with a slight per-bar slant so the
-        // row reads as a spectrum rather than a solid block.
-        let p = audio.snapshot().peak.unwrap_or(0.0);
-        let lvl = |i: usize| (p * (1.0 - 0.12 * i as f32)).max(0.0);
-        let viz_busy = view.viz.step(
-            dt.as_secs_f32(),
-            [lvl(0), lvl(1), lvl(2), lvl(3)],
-            view.media.playing,
-        );
+        // Visualizer bars chase the loopback spectrum. When capture is
+        // unavailable (no endpoint, non-float mix format) the meter peak feeds
+        STAGE.store(16, std::sync::atomic::Ordering::Relaxed);
+        // all four with a per-bar slant so the row still reads as motion.
+        let a = audio.snapshot();
+        // ARC_SPECTRUM_ALWAYS opens loopback with no player attached — the only
+        // way to test the capture path in isolation.
+        audio.set_spectrum(view.media.playing || std::env::var_os("ARC_SPECTRUM_ALWAYS").is_some());
+        let levels = a.bands.unwrap_or_else(|| {
+            let p = a.peak.unwrap_or(0.0);
+            let lvl = |i: usize| (p * (1.0 - 0.12 * i as f32)).max(0.0);
+            [lvl(0), lvl(1), lvl(2), lvl(3)]
+        });
+        let viz_busy = view.viz.step(dt.as_secs_f32(), levels, view.media.playing);
+        // ARC_DBG_VIZ: sample peak/playing/busy so a stuck rest state is
+        // distinguishable from a paused player (~4 lines/s on stderr).
+        if std::env::var_os("ARC_DBG_VIZ").is_some() {
+            use std::io::Write as _;
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) % 15 == 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "VIZ p={:.3} bands={:?} playing={} busy={viz_busy} t=[{:.2},{:.2},{:.2},{:.2}]",
+                    a.peak.unwrap_or(0.0),
+                    a.bands,
+                    view.media.playing,
+                    levels[0],
+                    levels[1],
+                    levels[2],
+                    levels[3],
+                );
+            }
+        }
         // A morph that starts on this iteration must not integrate the gap
         // since the last painted frame: after a park that gap is the whole poll
         // interval (clamped to 100 ms), which threw the drop spring 43 % of the
         // way to its target in a single step — the pill popped, then crawled.
         // Starting from a zero step lets the spring ramp from rest on the next
         // frame's normal dt.
+        // Settings-sheet knobs and the cover crossfade ride the same frame:
+        // the knob springs retarget to each toggle's state, the art spring
+        // blends a track's new cover over the old one (started when the
+        // snapshot swaps it).
+        let mut knob_busy = false;
+        for (i, target) in [pet_on, clip.enabled(), view.accent_progress]
+            .into_iter()
+            .enumerate()
+        {
+            knob_springs[i].set_target(if target { 1.0 } else { 0.0 });
+            knob_busy |= knob_springs[i].step(dt.as_secs_f32());
+            view.knob_t[i] = knob_springs[i].value().clamp(0.0, 1.0);
+        }
+        // A tile that just landed bubbles in: its spring rides the frame
+        // until it settles, and the island keeps repainting until then.
+        let mut pop_busy = false;
+        for s in &mut view.shelf_pop {
+            pop_busy |= s.step(dt.as_secs_f32());
+        }
+        let art_busy = view.art_prev.is_some() && art_fade.step(dt.as_secs_f32());
+        if view.art_prev.is_some() && !art_busy {
+            view.art_prev = None;
+        }
+        view.art_t = art_fade.value().clamp(0.0, 1.0);
+        // Usage columns ease toward their wheel targets instead of jumping:
+        // exponential ease-out over ~60 ms, snapped when within half a pixel
+        // so the island can go idle.
+        let scroll_tau = (-dt.as_secs_f32() / 0.06).exp();
+        let mut scroll_busy = false;
+        for (cur, target) in view.usage_scroll.iter_mut().zip(view.usage_target) {
+            let d = target - *cur;
+            if d.abs() > 0.5 {
+                *cur += d * (1.0 - scroll_tau);
+                scroll_busy = true;
+            } else {
+                *cur = target;
+            }
+        }
+        STAGE.store(17, std::sync::atomic::Ordering::Relaxed);
         let morph_dt = if hover_changed { 0.0 } else { dt.as_secs_f32() };
-        let animating = state.step_dt(morph_dt) || swap_busy || viz_busy;
+        let animating = state.step_dt(morph_dt)
+            || swap_busy
+            || viz_busy
+            || pop_busy
+            || hud.in_flight()
+            || art_busy
+            || scroll_busy
+            || (knob_busy && settings_win.as_ref().is_some_and(|w| w.visible()));
 
-
-        if std::env::var("ARC_DBG_SKIP").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0) == 5 {
+        if std::env::var("ARC_DBG_SKIP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+            == 5
+        {
             last = Instant::now();
             std::thread::sleep(IDLE_POLL);
             continue;
@@ -1197,6 +2633,7 @@ pub fn run() -> std::process::ExitCode {
         // The tray's "Settings…" lands here: the callback only raises a flag, so
         // the window is created on the app thread. Kept alive for the process —
         // closing it hides it, and reopening is instant.
+        STAGE.store(19, std::sync::atomic::Ordering::Relaxed);
         if settings_window::open_requested() {
             settings_win = match settings_win.take() {
                 Some(mut existing) => {
@@ -1235,7 +2672,7 @@ pub fn run() -> std::process::ExitCode {
                 // having to click Equipped after downloading.
                 if !pet_slug.is_empty()
                     && pet_slugs.iter().any(|s| s == &pet_slug)
-                    && pet.slug().is_none_or(|s| s != pet_slug)
+                    && pet.slug().map_or(true, |s| s != pet_slug)
                 {
                     pet.reload(&pet_slug);
                 }
@@ -1253,7 +2690,6 @@ pub fn run() -> std::process::ExitCode {
                         let model = settings_model(
                             pet_on,
                             &pet_slugs,
-                            clip.enabled(),
                             pet.name().map(str::to_string),
                             &view,
                             gallery.clone(),
@@ -1266,9 +2702,13 @@ pub fn run() -> std::process::ExitCode {
                             x as f32 / scale,
                             y as f32 / scale,
                         ) {
-                            if let Some(slug) =
-                                apply_settings_action(&action, &mut pet, &mut pet_on, &clip, &mut view)
-                            {
+                            if let Some(slug) = apply_settings_action(
+                                &action,
+                                &mut pet,
+                                &mut pet_on,
+                                &clip,
+                                &mut view,
+                            ) {
                                 pet_slug = slug;
                             }
                         }
@@ -1278,7 +2718,6 @@ pub fn run() -> std::process::ExitCode {
                         let model = settings_model(
                             pet_on,
                             &pet_slugs,
-                            clip.enabled(),
                             pet.name().map(str::to_string),
                             &view,
                             gallery.clone(),
@@ -1294,12 +2733,15 @@ pub fn run() -> std::process::ExitCode {
                 }
                 settings_dirty = true;
             }
+            // A knob spring in flight repaints the sheet until it settles.
+            if knob_busy {
+                settings_dirty = true;
+            }
             if settings_dirty && win.visible() {
                 settings_dirty = false;
                 let model = settings_model(
                     pet_on,
                     &pet_slugs,
-                    clip.enabled(),
                     pet.name().map(str::to_string),
                     &view,
                     gallery.clone(),
@@ -1309,13 +2751,14 @@ pub fn run() -> std::process::ExitCode {
                 win.present(&frame);
             }
         }
+        STAGE.store(18, std::sync::atomic::Ordering::Relaxed);
         if let Some(f) = dbg_log.as_mut() {
             {
                 use std::io::Write as _;
                 let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
                 let _ = writeln!(
                     f,
-                    "{} at={} park={} raw={} mv={} lv={} dt={} lw={} lh={} loy={} staym={} poS={} hx={} hy={} l={} r={} b={} ev={} polls={} slp={} want={} pre={} post={} poll={} svc={} tid={} anim={} swap={} viz={} hover={} redraw={} po={} mode={} hw={} bh={} draw={} build={} present={} why={} acq={} enddraw={} rpresent={} nodes={} tus={} tn={} tlen={}",
+                    "{} at={} park={} raw={} mv={} lv={} dt={} lw={} lh={} loy={} staym={} poS={} hx={} hy={} l={} r={} b={} ev={} polls={} slp={} want={} pre={} post={} poll={} svc={} tid={} anim={} swap={} viz={} hover={} redraw={} po={} mode={:?} hw={} bh={} draw={} build={} present={} why={} acq={} enddraw={} rpresent={} nodes={} tus={} tn={} tlen={} vp={} av={:?} sl={:?}",
                     now.elapsed().as_micros(),
                     DBG_AT_US.load(std::sync::atomic::Ordering::Relaxed),
                     DBG_PARK_US.load(std::sync::atomic::Ordering::Relaxed),
@@ -1351,7 +2794,7 @@ pub fn run() -> std::process::ExitCode {
                     hover_changed,
                     redraw,
                     po,
-                    format!("{:?}", state.mode()),
+                    state.mode(),
                     overlay.hover_width_px(),
                     overlay.body_height(),
                     DBG_DRAW_US.load(std::sync::atomic::Ordering::Relaxed),
@@ -1366,6 +2809,9 @@ pub fn run() -> std::process::ExitCode {
                     crate::platform::render::DBG_TEXT_US.load(std::sync::atomic::Ordering::Relaxed),
                     crate::platform::render::DBG_TEXT_N.load(std::sync::atomic::Ordering::Relaxed),
                     crate::platform::render::DBG_TEXT_LEN.load(std::sync::atomic::Ordering::Relaxed),
+                    view.volume_pct,
+                    a.volume,
+                    sliding,
                 );
                 // Flush every 16 lines, not per line: a per-line flush is a
                 // synchronous disk round-trip inside the frame loop and it
@@ -1379,7 +2825,13 @@ pub fn run() -> std::process::ExitCode {
             }
         }
 
-        if std::env::var("ARC_DBG_SKIP").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0) == 6 {
+        STAGE.store(20, std::sync::atomic::Ordering::Relaxed);
+        if std::env::var("ARC_DBG_SKIP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+            == 6
+        {
             last = Instant::now();
             std::thread::sleep(IDLE_POLL);
             continue;
@@ -1406,23 +2858,14 @@ pub fn run() -> std::process::ExitCode {
             // the log says 8 ms a frame. Sleeping to a 60 Hz deadline costs
             // nothing when a frame already overran it.
             let dbg_draw_t0 = Instant::now();
-            DBG_POLLS_US.store(dbg_draw_t0.duration_since(dbg_loop0).as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
+            DBG_POLLS_US.store(
+                dbg_draw_t0.duration_since(dbg_loop0).as_micros() as usize,
+                std::sync::atomic::Ordering::Relaxed,
+            );
 
             // Fixed frame: these calls early-out unless mode/DPI/monitor
             // changed, so the morph costs no SetWindowPos and no ResizeBuffers.
             overlay.resize(state.frame_width(), state.frame_height());
-            // Keyboard focus follows the Terminal tab: the island is
-            // NOACTIVATE, so without this `WM_CHAR` goes to whatever app the
-            // user is actually typing in — the wrong target for a shell.
-            let wants_keys = state.expanded() && view.active_tab == ui::TERMINAL_TAB;
-            if wants_keys != had_keys {
-                had_keys = wants_keys;
-                if wants_keys {
-                    overlay.take_focus();
-                } else {
-                    overlay.release_focus();
-                }
-            }
             renderer.resize(
                 overlay.dpi().snap(state.frame_width()),
                 overlay.dpi().snap(state.frame_height()),
@@ -1430,7 +2873,9 @@ pub fn run() -> std::process::ExitCode {
             view.island_width = state.logical_width();
             view.island_height = state.logical_height();
             let dbg_t1 = Instant::now();
+            STAGE.store(4, std::sync::atomic::Ordering::Relaxed);
             let frame = ui::build(&view);
+            STAGE.store(5, std::sync::atomic::Ordering::Relaxed);
             let dbg_t2 = Instant::now();
             renderer.present(
                 &frame,
@@ -1456,13 +2901,25 @@ pub fn run() -> std::process::ExitCode {
                 dbg_t3.duration_since(dbg_t2).as_micros() as usize,
                 std::sync::atomic::Ordering::Relaxed,
             );
-            DBG_PRE_US.store(dbg_t3.duration_since(dbg_loop0).as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
+            DBG_PRE_US.store(
+                dbg_t3.duration_since(dbg_loop0).as_micros() as usize,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let dbg_sl0 = Instant::now();
             let dbg_want = frame_clock.saturating_duration_since(dbg_sl0);
             std::thread::sleep(dbg_want);
-            DBG_POST_US.store(dbg_sl0.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
-            DBG_SLEEP_US.store(dbg_sl0.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
-            DBG_WANT_US.store(dbg_want.as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
+            DBG_POST_US.store(
+                dbg_sl0.elapsed().as_micros() as usize,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            DBG_SLEEP_US.store(
+                dbg_sl0.elapsed().as_micros() as usize,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            DBG_WANT_US.store(
+                dbg_want.as_micros() as usize,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         } else {
             // Park: no presents, no spring integration. The clock is re-armed
             // *after* the sleep, not before: otherwise the first frame of the
@@ -1475,13 +2932,39 @@ pub fn run() -> std::process::ExitCode {
             // should start a hover morph, and `sleep` made it wait out the
             // whole poll interval first.
             let dbg_p0 = Instant::now();
+            STAGE.store(6, std::sync::atomic::Ordering::Relaxed);
             overlay.wait_for_input(IDLE_POLL);
-            DBG_PARK_US.store(dbg_p0.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
+            STAGE.store(7, std::sync::atomic::Ordering::Relaxed);
+            DBG_PARK_US.store(
+                dbg_p0.elapsed().as_micros() as usize,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             last = Instant::now();
         }
 
         // No manual frame pacing: `present(sync = animating)` already blocks on
         // vblank while a spring is live, so a sleep here would stack a second
         // 16 ms wait on top of vsync and halve the morph's frame rate.
+    }
+}
+
+#[cfg(test)]
+mod countdown_tests {
+    use super::*;
+
+    #[test]
+    fn typed_digits_read_as_mm_ss_and_escape_restores_the_old_run() {
+        let t0 = Instant::now();
+        let mut c = Countdown::new(t0);
+        c.edit(t0);
+        for vk in [0x31, 0x32, 0x33, 0x34] {
+            assert!(c.key(vk, t0));
+        }
+        assert_eq!(c.view.remaining, 12 * 60 + 34);
+        assert_eq!(c.view.label(), "12:34");
+        assert!(c.view.editing);
+        c.key(0x1B, t0);
+        assert_eq!(c.view.remaining, 0);
+        assert!(!c.view.editing);
     }
 }

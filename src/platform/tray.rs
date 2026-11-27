@@ -88,7 +88,7 @@ pub(crate) fn load_icon() -> Option<HICON> {
     // DestroyIcon and stays valid for the process lifetime.
     match unsafe {
         LoadImageW(
-            Some(HINSTANCE(module.0 as *mut core::ffi::c_void)),
+            Some(HINSTANCE(module.0)),
             name,
             IMAGE_ICON,
             size,

@@ -20,8 +20,11 @@ const SPARK_H: f32 = 18.0;
 const ROW_PAD: f32 = 8.0;
 /// Gap between the label column and the sparkline.
 const COL_GAP: f32 = 10.0;
-/// Width of the right-aligned value column.
-const VALUE_W: f32 = 62.0;
+/// Width of the right-aligned value column. Sized for the widest value the
+/// rows emit (`12.3 / 4.5 MB/s` ≈ 80 px at `numeric(12)`): an exact-fit box
+/// ellipsizes its own text, which is how `17.5 GiB / 19.6 GiB` first showed
+/// up as `17.5 GiB…` in a 62 px column.
+const VALUE_W: f32 = 96.0;
 /// Radius of the sparkline baseline.
 const SPARK_RADIUS: f32 = 1.5;
 /// Baseline colour under the sparkline fill.
@@ -198,11 +201,14 @@ fn rows(stats: &Stats) -> Vec<Row<'_>> {
         },
         Row {
             label: "Memory",
+            // One shared unit (`17.5 / 20 GiB`): two full `17.5 GiB`-style
+            // strings overflow the value column and the renderer trims with
+            // an ellipsis instead of shrinking the font.
             value: m.memory_fraction().map_or("n/a".to_string(), |_| {
                 format!(
-                    "{} / {}",
-                    gib(m.memory_used.unwrap_or(0)),
-                    gib(m.memory_total.unwrap_or(0))
+                    "{:.1} / {:.0} GiB",
+                    gib_bytes(m.memory_used.unwrap_or(0)),
+                    gib_bytes(m.memory_total.unwrap_or(0))
                 )
             }),
             history: stats.memory_history.samples(),
@@ -211,9 +217,13 @@ fn rows(stats: &Stats) -> Vec<Row<'_>> {
         },
         Row {
             label: "Network",
+            // Paired rates share one unit (`1.2 / 0.8 MB/s`); two independent
+            // `rate()` strings can pick different units and overflow the column.
             value: match (m.net_down_bps, m.net_up_bps) {
-                (Some(d), Some(u)) => format!("{} {}", rate(d), rate(u)),
-                _ => "n/a".to_string(),
+                (Some(d), Some(u)) => rate_pair(d, u),
+                (Some(d), None) => rate(d),
+                (None, Some(u)) => rate(u),
+                (None, None) => "n/a".to_string(),
             },
             history: stats.net_history.samples(),
             // Auto-scaled: a NIC's absolute rate means nothing across machines,
@@ -285,9 +295,28 @@ fn pct(v: Option<f32>) -> String {
     v.map_or("n/a".to_string(), |v| format!("{v:.0} %"))
 }
 
+/// Bytes as GiB, unrounded, for the rows that compose their own strings.
+fn gib_bytes(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
 /// Bytes as GiB with one decimal.
 fn gib(bytes: u64) -> String {
-    format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    format!("{:.1} GiB", gib_bytes(bytes))
+}
+
+/// A down/up pair as one string with a single unit chosen from the larger
+/// side: `12 / 3 MB/s`, `900 / 40 kB/s`, `12 / 9 B/s`.
+fn rate_pair(down: f64, up: f64) -> String {
+    const KB: f64 = 1024.0;
+    let larger = down.max(up);
+    if larger >= KB * KB {
+        format!("{:.1} / {:.1} MB/s", down / (KB * KB), up / (KB * KB))
+    } else if larger >= KB {
+        format!("{:.0} / {:.0} kB/s", down / KB, up / KB)
+    } else {
+        format!("{:.0} / {:.0} B/s", down, up)
+    }
 }
 
 /// Bytes/sec as a short rate: `1.2 MB/s`, `900 kB/s`, or `0 B/s`.
@@ -304,6 +333,14 @@ fn rate(bps: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_pair_shares_one_unit_across_both_sides() {
+        const KB: f64 = 1024.0;
+        assert_eq!(rate_pair(12.0, 9.0), "12 / 9 B/s");
+        assert_eq!(rate_pair(900.0 * KB, 400.0 * KB), "900 / 400 kB/s");
+        assert_eq!(rate_pair(1.5 * KB * KB, 0.25 * KB * KB), "1.5 / 0.2 MB/s");
+    }
 
     #[test]
     fn rate_switches_units_at_binary_prefixes() {

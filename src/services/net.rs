@@ -16,6 +16,8 @@
 //! `INTERNET_CONNECTION_*` flags live in `Win32::Networking::WinInet` and the
 //! interface table in `Win32::NetworkManagement::IpHelper`.
 
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
+
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::Networking::WinInet::{
     InternetGetConnectedState, INTERNET_CONNECTION_LAN, INTERNET_CONNECTION_MODEM,
@@ -30,16 +32,157 @@ pub struct NetState {
     pub vpn: Option<String>,
     /// The WiFi network we are joined to, when it can be named at all.
     pub ssid: Option<String>,
+    /// Whether the Bluetooth radio is on, when it can be queried.
+    pub bluetooth: Option<bool>,
 }
 
 /// Read all three now. At the HUD's 2 Hz this is a handful of syscall-cheap
 /// queries; the WiFi one no-ops on machines without a wireless radio.
-pub fn sample() -> NetState {
+///
+/// `want_bt` gates the Bluetooth probe: WinRT's `Radio::GetRadiosAsync` spins
+/// an async worker and a thread to await, so it is only worth running while
+/// the Home tab (the one place the value is drawn) is on screen. Every other
+/// tab reads `bluetooth: None` and the tile stays blank.
+pub fn sample(want_bt: bool) -> NetState {
     NetState {
-        online: online(),
-        vpn: vpn_tunnel(),
-        ssid: wifi_ssid(),
+        online: {
+            crate::app::STAGE.store(30, std::sync::atomic::Ordering::Relaxed);
+            online()
+        },
+        vpn: {
+            crate::app::STAGE.store(31, std::sync::atomic::Ordering::Relaxed);
+            vpn_tunnel()
+        },
+        ssid: {
+            crate::app::STAGE.store(32, std::sync::atomic::Ordering::Relaxed);
+            wifi_ssid()
+        },
+        bluetooth: {
+            crate::app::STAGE.store(33, std::sync::atomic::Ordering::Relaxed);
+            want_bt.then(bluetooth_on).flatten()
+        },
     }
+}
+
+/// Last Bluetooth answer published by the worker: 1 on, 0 off, 2 unknown.
+static BT: AtomicU8 = AtomicU8::new(2);
+/// Guard so a wedged probe is never started twice.
+static BT_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// The first Bluetooth radio's `State == On`, or `None` if there is no radio
+/// or the query fails. The kind filter matters on machines that report an
+/// "Unknown" or "Cellular" radio first.
+///
+/// `GetRadiosAsync(..).join()` blocks its *calling* thread until the Radio
+/// manager answers. When that stack is wedged it never answers, and on the
+/// app thread that was an AppHang, so the join runs on a worker and this only
+/// ever reads the cache. A wedged probe leaves `BT_BUSY` set: the tile shows
+/// nothing from then on, which beats freezing the window.
+pub fn bluetooth_on() -> Option<bool> {
+    if !BT_BUSY.swap(true, AtomicOrdering::Relaxed) {
+        std::thread::spawn(|| {
+            BT.store(
+                bluetooth_probe().map_or(2, u8::from),
+                AtomicOrdering::Relaxed,
+            );
+            BT_BUSY.store(false, AtomicOrdering::Relaxed);
+        });
+    }
+    match BT.load(AtomicOrdering::Relaxed) {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+fn bluetooth_probe() -> Option<bool> {
+    use windows::Devices::Radios::{Radio, RadioKind};
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+    // A worker thread is not a COM-initialised STA; WinRT needs the init or
+    // every call below fails with CO_E_NOTINITIALIZED.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok()?;
+    let radios = Radio::GetRadiosAsync().ok()?.join().ok()?;
+    for i in 0..radios.Size().ok()? {
+        let radio = radios.GetAt(i).ok()?;
+        if radio.Kind().ok()? != RadioKind::Bluetooth {
+            continue;
+        }
+        let state = radio.State().ok()?;
+        return Some(state == windows::Devices::Radios::RadioState::On);
+    }
+    None
+}
+
+/// Set the first Bluetooth radio's state, optimistically.
+///
+/// Both WinRT joins here block their caller, so the request runs on a worker
+/// and this reports the requested state at once; the next probe publishes
+/// what actually happened.
+pub fn set_bluetooth(on: bool) -> Option<bool> {
+    std::thread::spawn(move || set_bluetooth_now(on));
+    Some(on)
+}
+
+/// Last WiFi answer published by a setter: 1 on, 0 off, 2 unknown.
+static WIFI: AtomicU8 = AtomicU8::new(2);
+
+/// Turn the WiFi radio on/off, optimistically — the WinRT joins block, so they
+/// run on a worker and the caller gets the requested state at once.
+pub fn set_wifi(on: bool) -> Option<bool> {
+    WIFI.store(u8::from(on), AtomicOrdering::Relaxed);
+    let _ = std::thread::Builder::new()
+        .name("wifi-set".into())
+        .spawn(move || {
+            set_radio_now(windows::Devices::Radios::RadioKind::WiFi, on);
+        });
+    Some(on)
+}
+
+/// The last state a setter asked for, or `None` before the first toggle. The
+/// SSID is the honest "is it up" answer; this only says what we requested.
+pub fn wifi_requested() -> Option<bool> {
+    match WIFI.load(AtomicOrdering::Relaxed) {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+fn set_bluetooth_now(on: bool) -> Option<bool> {
+    set_radio_now(windows::Devices::Radios::RadioKind::Bluetooth, on)
+}
+
+/// Flip the first radio of `kind`. Both WinRT joins block the caller.
+fn set_radio_now(kind: windows::Devices::Radios::RadioKind, on: bool) -> Option<bool> {
+    use windows::Devices::Radios::{Radio, RadioState};
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok()?;
+    let radios = Radio::GetRadiosAsync().ok()?.join().ok()?;
+    for i in 0..radios.Size().ok()? {
+        let radio = radios.GetAt(i).ok()?;
+        if radio.Kind().ok()? != kind {
+            continue;
+        }
+        radio
+            .SetStateAsync(if on {
+                RadioState::On
+            } else {
+                RadioState::Disabled
+            })
+            .ok()?
+            .join()
+            .ok()?;
+        let cache = if kind == windows::Devices::Radios::RadioKind::Bluetooth {
+            &BT
+        } else {
+            &WIFI
+        };
+        cache.store(u8::from(on), AtomicOrdering::Relaxed);
+        return Some(on);
+    }
+    None
 }
 
 /// Whether the machine currently reports a network connection.
@@ -210,7 +353,13 @@ pub fn get_bytes(url: &str, cap: usize) -> Option<Vec<u8>> {
     wide.push(0);
     // SAFETY: WinINet calls are well-formed; handles are guarded.
     unsafe {
-        let h = InternetOpenW(PCWSTR(agent.as_ptr()), INTERNET_OPEN_TYPE_PRECONFIG.0, None, None, 0);
+        let h = InternetOpenW(
+            PCWSTR(agent.as_ptr()),
+            INTERNET_OPEN_TYPE_PRECONFIG.0,
+            None,
+            None,
+            0,
+        );
         if h.is_null() {
             return None;
         }
@@ -233,7 +382,9 @@ pub fn get_bytes(url: &str, cap: usize) -> Option<Vec<u8>> {
         let mut buf = [0u8; 8192];
         loop {
             let mut n = 0u32;
-            if InternetReadFile(file, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n).is_err() || n == 0 {
+            if InternetReadFile(file, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n).is_err()
+                || n == 0
+            {
                 break;
             }
             body.extend_from_slice(&buf[..n as usize]);
@@ -241,7 +392,11 @@ pub fn get_bytes(url: &str, cap: usize) -> Option<Vec<u8>> {
                 break;
             }
         }
-        if body.is_empty() { None } else { Some(body) }
+        if body.is_empty() {
+            None
+        } else {
+            Some(body)
+        }
     }
 }
 
@@ -264,7 +419,7 @@ mod tests {
 
     #[test]
     fn sampling_never_panics_and_is_consistent_with_its_parts() {
-        let s = sample();
+        let s = sample(true);
         assert_eq!(s.online, online());
         // VPN name, when present, actually looks like one.
         if let Some(v) = &s.vpn {

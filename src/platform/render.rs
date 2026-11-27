@@ -13,24 +13,28 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
+/// Frame-draw probe counter (temporary): every 30th frame logs its pixels.
 use std::os::windows::ffi::OsStrExt;
 use windows::core::{Error, Interface, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING, D2D1_PIXEL_FORMAT,
-    D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
+    D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1Geometry, ID2D1Layer, ID2D1RenderTarget,
-    ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_BITMAP_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_OPTIONS_TARGET, ID2D1Bitmap1,
-    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DEVICE_CONTEXT_OPTIONS, D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1DeviceContext,
+    ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1Layer, ID2D1PathGeometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
+    D2D1_DEVICE_CONTEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PROPERTY_TYPE_FLOAT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
@@ -61,10 +65,10 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
-    IDXGISwapChain3, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3,
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows_numerics::Matrix3x2;
@@ -85,10 +89,6 @@ pub struct PerfProbe {
     pub avg_frame_ms: Option<f32>,
 }
 
-
-
-
-
 pub static DBG_WALK_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static DBG_TEXT_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static DBG_TEXT_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -98,7 +98,8 @@ pub static DBG_TEXT_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 pub static DBG_NODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static DBG_ACQ_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static DBG_ENDDRAW_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-pub static DBG_RS_PRESENT_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static DBG_RS_PRESENT_US: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Cache key for a DirectWrite text format. Sizes are stored as bits so two sizes
 /// 12 and 12.0000001 do not collide through float equality.
@@ -108,13 +109,19 @@ struct FormatKey {
     weight: i32,
     tabular: bool,
     mono: bool,
+    align: u8,
 }
 
 /// D2D renders onto a premultiplied surface, so a brush colour must be
 /// premultiplied by its own alpha against black — which is exactly
 /// `(r*a, g*a, b*a, a)`.
 fn color_key(color: &D2D1_COLOR_F) -> [u32; 4] {
-    [color.r.to_bits(), color.g.to_bits(), color.b.to_bits(), color.a.to_bits()]
+    [
+        color.r.to_bits(),
+        color.g.to_bits(),
+        color.b.to_bits(),
+        color.a.to_bits(),
+    ]
 }
 
 /// Identity of a filled outline: rect bits, radius bits, and a tag so a glyph
@@ -171,6 +178,14 @@ fn format_key(style: &TextStyle) -> FormatKey {
         weight,
         tabular: style.tabular,
         mono: style.mono,
+        // Alignment is baked into the IDWriteTextFormat at creation time, so a
+        // centred run that hits a cached leading format silently renders flush
+        // left — the key has to carry it or the cache returns the wrong one.
+        align: match style.align {
+            Align::Start => 0,
+            Align::Center => 1,
+            Align::End => 2,
+        },
     }
 }
 
@@ -425,11 +440,7 @@ impl Renderer {
                 Some(&mut context),
             )
         };
-        crate::app::dbg_spawn_log(&format!(
-            "D3D hw_ok={} level={}",
-            attempt.is_ok(),
-            level.0
-        ));
+        crate::app::dbg_spawn_log(&format!("D3D hw_ok={} level={}", attempt.is_ok(), level.0));
         if attempt.is_err() {
             device = None;
             unsafe {
@@ -519,7 +530,11 @@ impl Renderer {
             .cast::<ID2D1Factory1>()
             .ok()
             .and_then(|factory| unsafe { factory.CreateDevice(&dxgi).ok() })
-            .and_then(|device| unsafe { device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS(0)).ok() });
+            .and_then(|device| unsafe {
+                device
+                    .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS(0))
+                    .ok()
+            });
         self.bitmaps.clear();
         self.frame_bitmap = None;
         let dwrite: IDWriteFactory = step!("DWriteCreateFactory", unsafe {
@@ -540,18 +555,20 @@ impl Renderer {
         self.dcomp = Some(dcomp);
         self.dcomp_target = Some(dcomp_target);
         self.visual = Some(visual);
-        let stroke_style = unsafe { d2d.CreateStrokeStyle(
-            &D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                dashCap: D2D1_CAP_STYLE_ROUND,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                miterLimit: 2.0,
-                dashStyle: D2D1_DASH_STYLE_SOLID,
-                dashOffset: 0.0,
-            },
-            None,
-        ) };
+        let stroke_style = unsafe {
+            d2d.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 2.0,
+                    dashStyle: D2D1_DASH_STYLE_SOLID,
+                    dashOffset: 0.0,
+                },
+                None,
+            )
+        };
         self.stroke_style = stroke_style.ok();
         self.d2d_factory = Some(d2d);
         self.dwrite = Some(dwrite);
@@ -620,12 +637,12 @@ impl Renderer {
             colorContext: std::mem::ManuallyDrop::new(None),
         };
         let bitmap = unsafe { dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) }.ok()?;
-        let _ = unsafe { dc.SetTarget(&bitmap) };
+        unsafe { dc.SetTarget(&bitmap) };
         // The context keeps its own DPI (96 by default) and does NOT adopt the
         // target bitmap's: without this the whole scene renders at 96 DPI in a
         // buffer sized for 96*scale, so the island comes out 0.8x too small and
         // pinned toward the top-left instead of centred.
-        let _ = unsafe { dc.SetDpi(96.0 * scale, 96.0 * scale) };
+        unsafe { dc.SetDpi(96.0 * scale, 96.0 * scale) };
         self.frame_bitmap = Some(bitmap);
         dc.cast::<ID2D1RenderTarget>().ok()
     }
@@ -633,7 +650,7 @@ impl Renderer {
     /// Release the back buffer before the chain rotates or resizes.
     fn unbind_frame(&mut self) {
         if let Some(dc) = &self.dc {
-            let _ = unsafe { dc.SetTarget(None) };
+            unsafe { dc.SetTarget(None) };
         }
         self.frame_bitmap = None;
     }
@@ -644,7 +661,15 @@ impl Renderer {
     /// a fixed frame (see `app::run`), so the morphing island is *centred* by
     /// translating the scene instead of resizing the HWND — a `SetWindowPos` +
     /// `ResizeBuffers` every animating frame is what made the expand stutter.
-    pub fn present(&mut self, frame: &Frame, scale: f32, dt: f32, offset_x: f32, offset_y: f32, sync: bool) {
+    pub fn present(
+        &mut self,
+        frame: &Frame,
+        scale: f32,
+        dt: f32,
+        offset_x: f32,
+        offset_y: f32,
+        sync: bool,
+    ) {
         let _ = (
             DBG_ACQ_US.load(std::sync::atomic::Ordering::Relaxed),
             DBG_ENDDRAW_US.load(std::sync::atomic::Ordering::Relaxed),
@@ -652,7 +677,10 @@ impl Renderer {
         );
         self.probe.presents = self.probe.presents.saturating_add(1);
         self.probe.last_node_count = frame.scene.count();
-        DBG_NODES.store(self.probe.last_node_count, std::sync::atomic::Ordering::Relaxed);
+        DBG_NODES.store(
+            self.probe.last_node_count,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let ms = dt.max(0.0) * 1000.0;
         self.probe.avg_frame_ms = Some(match self.probe.avg_frame_ms {
             Some(prev) => prev * 0.9 + ms * 0.1,
@@ -718,7 +746,7 @@ impl Renderer {
         // DrawText cost ~190 us. Grayscale is both legal and the fast path.
         unsafe { target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE) };
         if offset_x != 0.0 || offset_y != 0.0 {
-            let _ = unsafe { target.SetTransform(&Matrix3x2::translation(offset_x, offset_y)) };
+            unsafe { target.SetTransform(&Matrix3x2::translation(offset_x, offset_y)) };
         }
         unsafe {
             // Transparent clear every frame: the body is drawn at alpha 1 and
@@ -735,7 +763,10 @@ impl Renderer {
         if std::env::var("ARC_DBG_EMPTY").is_err() {
             frame.scene.walk(&mut |node| self.draw_node(&target, node));
         }
-        DBG_WALK_US.store(dbg_w0.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
+        DBG_WALK_US.store(
+            dbg_w0.elapsed().as_micros() as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let drawn = unsafe { target.EndDraw(None, None) };
         // Release the back buffer before presenting; see `acquire_target`.
         drop(target);
@@ -782,9 +813,10 @@ impl Renderer {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let class = match node {
-            Node::RoundRect { .. } | Node::Bar { .. } => 1,
+            Node::RoundRect { .. } | Node::Bar { .. } | Node::EdgeGradient { .. } => 1,
             Node::Text { .. } => 2,
             Node::Image { .. } => 4,
+            Node::Frame { .. } => 4,
             Node::Sprite { .. } => 8,
             Node::Arc { .. } => 32,
             Node::Glyph { .. } => 64,
@@ -797,12 +829,27 @@ impl Renderer {
             Node::RoundRect { rect, radii, fill } => {
                 self.fill_squircle(target, *rect, *radii, *fill)
             }
+            Node::EdgeGradient {
+                rect,
+                radii,
+                thickness,
+                angle,
+                colors,
+            } => self.fill_edge_gradient(target, *rect, *radii, *thickness, *angle, colors),
             Node::Text { rect, text, style } => self.draw_text(target, *rect, text, style),
             Node::Image {
                 rect,
                 handle,
                 radii,
-            } => self.draw_image(target, *rect, *handle, *radii),
+                opacity,
+                blur,
+            } => self.draw_image(target, *rect, *handle, *radii, *opacity, *blur),
+            Node::Frame {
+                rect,
+                radii,
+                bytes,
+                opacity,
+            } => self.draw_frame(target, *rect, *radii, bytes, *opacity),
             Node::Bar {
                 rect,
                 progress,
@@ -871,9 +918,7 @@ impl Renderer {
             unsafe { target.FillGeometry(&path, &brush, None) };
         }
         if let Some(path) = stroke {
-            unsafe {
-                target.DrawGeometry(&path, &brush, stroke_w, self.stroke_style.as_ref())
-            };
+            unsafe { target.DrawGeometry(&path, &brush, stroke_w, self.stroke_style.as_ref()) };
         }
     }
 
@@ -968,7 +1013,9 @@ impl Renderer {
                 sink.SetFillMode(D2D1_FILL_MODE_WINDING);
                 for step in outline_steps(&rect, radii) {
                     match step {
-                        OutlineStep::Begin(p) => sink.BeginFigure(point(p), D2D1_FIGURE_BEGIN_FILLED),
+                        OutlineStep::Begin(p) => {
+                            sink.BeginFigure(point(p), D2D1_FIGURE_BEGIN_FILLED)
+                        }
                         OutlineStep::Line(p) => sink.AddLine(point(p)),
                         OutlineStep::Bezier(c1, c2, to) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
                             point1: point(c1),
@@ -986,6 +1033,92 @@ impl Renderer {
             path
         };
         unsafe { target.FillGeometry(&path, &brush, None) };
+    }
+
+    /// Hue-cycling edge band. Stops come from the UI each frame; the ring path
+    /// is cached by rect/radii/tag (tag 1 = ring, 0 = filled squircle).
+    fn fill_edge_gradient(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        rect: Rect,
+        radii: CornerRadii,
+        thickness: f32,
+        angle: f32,
+        colors: &[Rgba],
+    ) {
+        if colors.len() < 2 || thickness <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let stops: Vec<D2D1_GRADIENT_STOP> = colors
+            .iter()
+            .enumerate()
+            .map(|(i, color)| D2D1_GRADIENT_STOP {
+                position: i as f32 / (colors.len() - 1) as f32,
+                color: premultiply(*color),
+            })
+            .collect();
+        let collection = unsafe {
+            target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+        };
+        let Ok(collection) = collection else {
+            return;
+        };
+        let (cx, cy) = rect.center();
+        let (dx, dy) = (angle.cos(), angle.sin());
+        let reach = (rect.w * rect.w + rect.h * rect.h).sqrt() * 0.5;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: point((cx - dx * reach, cy - dy * reach)),
+            endPoint: point((cx + dx * reach, cy + dy * reach)),
+        };
+        let Ok(brush) = (unsafe { target.CreateLinearGradientBrush(&props, None, &collection) })
+        else {
+            return;
+        };
+        let key = geometry_key(&rect, &radii, 1);
+        let path = if let Some(path) = self.cached_geometry(&key) {
+            path
+        } else {
+            let Some(path) = self.new_geometry() else {
+                return;
+            };
+            let Ok(sink) = (unsafe { path.Open() }) else {
+                return;
+            };
+            unsafe {
+                for step in outline_steps(&rect, radii.clamped(rect.w, rect.h)) {
+                    match step {
+                        OutlineStep::Begin(p) => {
+                            sink.BeginFigure(point(p), D2D1_FIGURE_BEGIN_FILLED)
+                        }
+                        OutlineStep::Line(p) => sink.AddLine(point(p)),
+                        OutlineStep::Bezier(c1, c2, to) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                            point1: point(c1),
+                            point2: point(c2),
+                            point3: point(to),
+                        }),
+                        OutlineStep::End => sink.EndFigure(D2D1_FIGURE_END_CLOSED),
+                    }
+                }
+                if sink.Close().is_err() {
+                    return;
+                }
+            }
+            self.cache_geometry(key, &path);
+            path
+        };
+        // Stepped strokes fake a bloom: wide+faint outside, solid on the edge.
+        // Cheap vs a bitmap blur pass, and the edge stays crisp.
+        for (width, alpha) in [
+            (thickness * 4.0, 0.06),
+            (thickness * 2.5, 0.12),
+            (thickness * 1.5, 0.22),
+            (thickness, 1.0),
+        ] {
+            unsafe {
+                brush.SetOpacity(alpha);
+                target.DrawGeometry(&path, &brush, width, self.stroke_style.as_ref());
+            }
+        }
     }
 
     /// Paint a progress ring: an elliptical band hugging `rect`, with a dark
@@ -1021,15 +1154,24 @@ impl Renderer {
                             // outer clockwise 0..2π
                             sink.BeginFigure(point((cx + outer_rx, cy)), D2D1_FIGURE_BEGIN_FILLED);
                             for i in 1..=SEGS {
-                                let _a = (i as f32 / SEGS as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                                let _a = (i as f32 / SEGS as f32) * std::f32::consts::TAU
+                                    - std::f32::consts::FRAC_PI_2;
                                 // start at top (-π/2), go clockwise => increasing angle
-                                let th = -std::f32::consts::FRAC_PI_2 + (i as f32 / SEGS as f32) * std::f32::consts::TAU;
-                                sink.AddLine(point((cx + outer_rx * th.cos(), cy + outer_ry * th.sin())));
+                                let th = -std::f32::consts::FRAC_PI_2
+                                    + (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+                                sink.AddLine(point((
+                                    cx + outer_rx * th.cos(),
+                                    cy + outer_ry * th.sin(),
+                                )));
                             }
                             // inner clockwise-back 2π..0
                             for i in (0..=SEGS).rev() {
-                                let th = -std::f32::consts::FRAC_PI_2 + (i as f32 / SEGS as f32) * std::f32::consts::TAU;
-                                sink.AddLine(point((cx + inner_rx * th.cos(), cy + inner_ry * th.sin())));
+                                let th = -std::f32::consts::FRAC_PI_2
+                                    + (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+                                sink.AddLine(point((
+                                    cx + inner_rx * th.cos(),
+                                    cy + inner_ry * th.sin(),
+                                )));
                             }
                             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                             let _ = sink.Close();
@@ -1050,15 +1192,29 @@ impl Renderer {
                     unsafe {
                         sink.SetFillMode(D2D1_FILL_MODE_WINDING);
                         let n = ((progress * SEGS as f32).round() as usize).clamp(1, SEGS);
-                        sink.BeginFigure(point((cx + outer_rx * (-std::f32::consts::FRAC_PI_2).cos(), cy + outer_ry * (-std::f32::consts::FRAC_PI_2).sin())), D2D1_FIGURE_BEGIN_FILLED);
+                        sink.BeginFigure(
+                            point((
+                                cx + outer_rx * (-std::f32::consts::FRAC_PI_2).cos(),
+                                cy + outer_ry * (-std::f32::consts::FRAC_PI_2).sin(),
+                            )),
+                            D2D1_FIGURE_BEGIN_FILLED,
+                        );
                         for i in 1..=n {
-                            let th = -std::f32::consts::FRAC_PI_2 + (i as f32 / SEGS as f32) * std::f32::consts::TAU;
-                            sink.AddLine(point((cx + outer_rx * th.cos(), cy + outer_ry * th.sin())));
+                            let th = -std::f32::consts::FRAC_PI_2
+                                + (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+                            sink.AddLine(point((
+                                cx + outer_rx * th.cos(),
+                                cy + outer_ry * th.sin(),
+                            )));
                         }
                         // inner back along the same span
                         for i in (0..=n).rev() {
-                            let th = -std::f32::consts::FRAC_PI_2 + (i as f32 / SEGS as f32) * std::f32::consts::TAU;
-                            sink.AddLine(point((cx + inner_rx * th.cos(), cy + inner_ry * th.sin())));
+                            let th = -std::f32::consts::FRAC_PI_2
+                                + (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+                            sink.AddLine(point((
+                                cx + inner_rx * th.cos(),
+                                cy + inner_ry * th.sin(),
+                            )));
                         }
                         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                         let _ = sink.Close();
@@ -1126,16 +1282,26 @@ impl Renderer {
         rect: Rect,
         handle: ImageHandle,
         radii: CornerRadii,
+        opacity: f32,
+        blur: f32,
     ) {
         if rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
-        let Some(source) = self.decoded(handle) else {
-            self.fill_squircle(target, rect, radii, Rgba::rgb(0.16, 0.16, 0.18));
+        // The placeholder must honour `opacity` like the bitmap path does:
+        // `DrawBitmap` fades real art, but the failed/absent-cover rect here
+        // used to paint at full strength, so a gray cover sat opaque through
+        // the whole tab swap while everything around it dissolved.
+        if opacity <= 0.0 {
+            return;
+        }
+        let placeholder = Rgba::rgba(0.16, 0.16, 0.18, opacity.clamp(0.0, 1.0));
+        let Some(_source) = self.decoded(handle) else {
+            self.fill_squircle(target, rect, radii, placeholder);
             return;
         };
         let Some(bitmap) = self.bitmap_for(target, handle) else {
-            self.fill_squircle(target, rect, radii, Rgba::rgb(0.16, 0.16, 0.18));
+            self.fill_squircle(target, rect, radii, placeholder);
             return;
         };
 
@@ -1174,7 +1340,7 @@ impl Renderer {
                 target.DrawBitmap(
                     &bitmap,
                     Some(&to_rect(rect)),
-                    1.0,
+                    opacity.clamp(0.0, 1.0),
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     None,
                 )
@@ -1186,18 +1352,198 @@ impl Renderer {
             geometricMask: std::mem::ManuallyDrop::new(path.cast::<ID2D1Geometry>().ok()),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Matrix3x2::identity(),
-            opacity: 1.0,
+            opacity: opacity.clamp(0.0, 1.0),
             opacityBrush: std::mem::ManuallyDrop::new(None),
             layerOptions: D2D1_LAYER_OPTIONS_NONE,
         };
         unsafe {
             target.PushLayer(&parameters, &layer);
+            if blur > 0.5 {
+                if self.draw_blurred(target, &bitmap, &rect, blur) {
+                    target.PopLayer();
+                    return;
+                }
+                log::warn!("blur fallback: effect path unavailable");
+            }
             target.DrawBitmap(
                 &bitmap,
                 Some(&to_rect(rect)),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
+            );
+            target.PopLayer();
+        }
+    }
+
+    /// Draw `bitmap` into `rect` through a Gaussian blur. Returns `false` when
+    /// the render target cannot be a device context or the effect graph cannot
+    /// be built, so the caller falls back to the plain bitmap.
+    ///
+    /// The effect samples in source pixels while `rect` is in DIPs, so the
+    /// device-context transform carries the stretch, and the sigma is scaled
+    /// back into source pixels to keep the blur the same optical size.
+    ///
+    /// # Safety
+    /// `target` must be a valid Direct2D render target for this draw.
+    unsafe fn draw_blurred(
+        &self,
+        target: &ID2D1RenderTarget,
+        bitmap: &ID2D1Bitmap,
+        rect: &Rect,
+        blur: f32,
+    ) -> bool {
+        unsafe {
+            let Ok(dc) = target.cast::<ID2D1DeviceContext>() else {
+                return false;
+            };
+            let Ok(effect) = dc.CreateEffect(&CLSID_D2D1GaussianBlur) else {
+                return false;
+            };
+            let Ok(image) = bitmap.cast::<ID2D1Image>() else {
+                return false;
+            };
+            let px = bitmap.GetPixelSize();
+            let scale = rect.w / px.width.max(1) as f32;
+            let sigma = (blur * scale).max(0.1);
+            effect.SetInput(0, &image, true);
+            if effect
+                .SetValue(
+                    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                    D2D1_PROPERTY_TYPE_FLOAT,
+                    &sigma.to_le_bytes(),
+                )
+                .is_err()
+            {
+                return false;
+            }
+            let matrix = Matrix3x2 {
+                M11: scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: rect.h / px.height.max(1) as f32,
+                M31: rect.x,
+                M32: rect.y,
+            };
+            let Ok(output) = effect.cast::<ID2D1Image>() else {
+                return false;
+            };
+            let _ = dc.SetTransform(&matrix);
+            let _ = dc.DrawImage(
+                &output,
+                None,
+                None,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            );
+            let _ = dc.SetTransform(&Matrix3x2::identity());
+            true
+        }
+    }
+
+    /// Draw one camera frame: a BGRA buffer straight into a device bitmap,
+    /// clipped to the squircle outline like [`Self::draw_image`]. No image
+    /// cache entry — every frame is a new key; the bitmap lives one draw.
+    fn draw_frame(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        rect: Rect,
+        radii: CornerRadii,
+        bytes: &[u8],
+        opacity: f32,
+    ) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || bytes.len() < 12 || &bytes[..4] != b"ARCF" {
+            return;
+        }
+        let w = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let h = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let bgra = &bytes[12..];
+        if w == 0 || h == 0 || bgra.len() != (w * h * 4) as usize {
+            return;
+        }
+        let Some(factory) = self.d2d_factory.clone() else {
+            return;
+        };
+        let Ok(path) = (unsafe { factory.CreatePathGeometry() }) else {
+            return;
+        };
+        if let Ok(sink) = unsafe { path.Open() } {
+            unsafe {
+                sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+                for step in outline_steps(&rect, radii) {
+                    match step {
+                        OutlineStep::Begin(p) => {
+                            sink.BeginFigure(point(p), D2D1_FIGURE_BEGIN_FILLED)
+                        }
+                        OutlineStep::Line(p) => sink.AddLine(point(p)),
+                        OutlineStep::Bezier(c1, c2, to) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                            point1: point(c1),
+                            point2: point(c2),
+                            point3: point(to),
+                        }),
+                        OutlineStep::End => sink.EndFigure(D2D1_FIGURE_END_CLOSED),
+                    }
+                }
+                let _ = sink.Close();
+            }
+        }
+        let layer: Option<ID2D1Layer> = unsafe { target.CreateLayer(None).ok() };
+        let Some(layer) = layer else {
+            return;
+        };
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 0.0,
+            dpiY: 0.0,
+        };
+        let Some(bitmap) = (unsafe {
+            target.CreateBitmap(
+                windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                Some(bgra.as_ptr().cast()),
+                w * 4,
+                &props,
+            )
+        })
+        .ok() else {
+            return;
+        };
+        let parameters = D2D1_LAYER_PARAMETERS {
+            contentBounds: to_rect(rect),
+            geometricMask: std::mem::ManuallyDrop::new(path.cast::<ID2D1Geometry>().ok()),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        // Cover: crop the source to the tile's aspect so the frame keeps its
+        // shape and fills the tile instead of stretching into it.
+        let dest = rect.w / rect.h;
+        let (sw, sh) = if w as f32 / h as f32 > dest {
+            (h as f32 * dest, h as f32)
+        } else {
+            (w as f32, w as f32 / dest)
+        };
+        let crop = D2D_RECT_F {
+            left: (w as f32 - sw) * 0.5,
+            top: (h as f32 - sh) * 0.5,
+            right: (w as f32 + sw) * 0.5,
+            bottom: (h as f32 + sh) * 0.5,
+        };
+        unsafe {
+            target.PushLayer(&parameters, &layer);
+            target.DrawBitmap(
+                &bitmap,
+                Some(&to_rect(rect)),
+                opacity.clamp(0.0, 1.0),
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&crop),
             );
             target.PopLayer();
         }
@@ -1228,17 +1574,18 @@ impl Renderer {
         };
         let bitmap = match &self.dc {
             Some(owner) => unsafe {
-                owner.CreateBitmapFromWicBitmap(
-                    &source,
-                    Some(&D2D1_BITMAP_PROPERTIES1 {
-                        pixelFormat: properties.pixelFormat,
-                        dpiX: properties.dpiX,
-                        dpiY: properties.dpiY,
-                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                        colorContext: std::mem::ManuallyDrop::new(None),
-                    }),
-                )
-                .and_then(|bitmap| bitmap.cast::<ID2D1Bitmap>())
+                owner
+                    .CreateBitmapFromWicBitmap(
+                        &source,
+                        Some(&D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: properties.pixelFormat,
+                            dpiX: properties.dpiX,
+                            dpiY: properties.dpiY,
+                            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                            colorContext: std::mem::ManuallyDrop::new(None),
+                        }),
+                    )
+                    .and_then(|bitmap| bitmap.cast::<ID2D1Bitmap>())
             },
             None => unsafe { target.CreateBitmapFromWicBitmap(&source, Some(&properties)) },
         }
@@ -1312,11 +1659,11 @@ impl Renderer {
             right: rect.max_x(),
             bottom: rect.max_y(),
         };
-        // DrawText with a fixed rect would wrap or overflow silently, so any
-        // caller that hands us more text than the box holds gets an ellipsis.
-        // This is what stops a long album title or host name from bleeding
-        // outside its row. Trimming lives on the cached format (set once in
-        // `text_format`), so a frame pays nothing for it.
+        // DrawText with a fixed rect would wrap silently, so NO_WRAP keeps every
+        // run on one line and lets long text overflow its box whole — nothing is
+        // ever shortened to an ellipsis here. Trimming used to live on the cached
+        // format; it is gone by design (only the media title truncates, and only
+        // app-side via `fit_one_line`).
         // DrawText takes a slice, so it gets the length the text actually has --
         // the NUL that wide() appends for PCWSTR is not part of it.
         self.scratch_utf16.clear();
@@ -1333,7 +1680,10 @@ impl Renderer {
                 DWRITE_MEASURING_MODE_NATURAL,
             )
         };
-        DBG_TEXT_US.fetch_add(dbg_t.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
+        DBG_TEXT_US.fetch_add(
+            dbg_t.elapsed().as_micros() as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         DBG_TEXT_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         DBG_TEXT_LEN.fetch_add(dbg_len, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1428,33 +1778,12 @@ impl Renderer {
             });
             // Vertically centred: the UI hands out boxes, not baselines.
             let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            // Tab labels must never wrap mid-word: the UI measures with an
-            // approximation while DirectWrite advances the real glyphs, so the
-            // layout box can come out a hair too narrow (see "Clipboard").
+            // NO_WRAP (never ellipsis): text overflows its box whole instead of
+            // being shortened to "...". Trimming was removed by design — only the
+            // media title truncates, app-side via `fit_one_line`.
             let _ = format.SetWordWrapping(
                 windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_NO_WRAP,
             );
-            // Word-ellipsis trimming, once per cached format: DrawText with a
-            // fixed rect would wrap or bleed for any caller that hands us more
-            // text than the box holds. The sign belongs to the factory.
-            // CHARACTER, not WORD: word trimming only cuts at word boundaries, so
-            // a single long token with no spaces (`GhatleAmd[PianoVersion]`, a
-            // hash, a path) finds no boundary inside the box, is left untrimmed,
-            // and runs past the panel edge. Character granularity always fits the
-            // box, which is the invariant the UI relies on (`fit` clamps the rect,
-            // so an untrimmed run escapes the visible body).
-            if let Some(dwrite) = self.dwrite.as_ref() {
-                if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(&format) {
-                    let _ = format.SetTrimming(
-                        &windows::Win32::Graphics::DirectWrite::DWRITE_TRIMMING {
-                            granularity: windows::Win32::Graphics::DirectWrite::DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                            delimiter: 0,
-                            delimiterCount: 0,
-                        },
-                        &sign,
-                    );
-                }
-            }
         }
         self.formats.insert(key, format.clone());
         Some(format)
@@ -1537,7 +1866,6 @@ pub(super) enum GlyphShape {
     Stroke(Vec<[f32; 2]>, bool /*closed*/, f32 /*width*/),
 }
 
-
 /// Transport glyph outlines as triangles inside `rect`. Each glyph is centered
 /// with a slight optical shift right (play/next lean forward, like SF Symbols).
 /// `pause` is a degenerate quad drawn as two skinny triangles.
@@ -1552,343 +1880,27 @@ fn glyph_tag(name: &str) -> u32 {
     64 + (h & 0x3f)
 }
 
-
 fn glyph_shapes(name: &str, rect: &Rect) -> Option<Vec<GlyphShape>> {
+    // Outlines are Lucide's, vendored under `assets/lucide` and flattened into
+    // `platform::glyphs`; points live on a 0..1 box. Per frame this only
+    // scales them into the rect and picks the stroke weight.
+    let shapes = crate::platform::glyphs::find(name)?;
     let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
-    let (cx, cy) = (x + w * 0.5, y + h * 0.5);
-    let s = w.min(h) * 0.5; // half-size of the glyph box
-    // Tab icons are defined on a 0..1 box.
-    let px = |nx: f32| x + w * nx;
-    let py = |ny: f32| y + h * ny;
-    // Monoline pen. A dock icon is a STROKE, not a pile of quads: D2D strokes
-    // one polyline figure with round caps and joins for the same pixels that
-    // used to cost ~120 overlapping winding triangles. Nine icons at 17 px were
-    // 3600 figures per frame, and the tessellator billed every one of them at
-    // EndDraw — the 70 ms that made the pill and expanded morphs stutter.
-    let pen = |v: &mut Vec<GlyphShape>, pts: &[[f32; 2]], closed: bool, sw: f32| {
-        let mut px_pts: Vec<[f32; 2]> = Vec::with_capacity(pts.len());
-        for p in pts {
-            px_pts.push([px(p[0]), py(p[1])]);
-        }
-        v.push(GlyphShape::Stroke(px_pts, closed, sw));
-    };
-    let circle = |v: &mut Vec<GlyphShape>, cxn: f32, cyn: f32, r: f32, sw: f32| {
-        let n = 20;
-        let pts: Vec<[f32; 2]> = (0..n)
-            .map(|i| {
-                let a = (i as f32) * std::f32::consts::TAU / n as f32;
-                [cxn + r * a.cos(), cyn + r * a.sin()]
+    let sw = w.min(h) * crate::platform::glyphs::STROKE;
+    let at = |p: &[f32; 2]| [x + w * p[0], y + h * p[1]];
+    Some(
+        shapes
+            .iter()
+            .map(|s| match s {
+                crate::platform::glyphs::Shape::Fill(pts) => {
+                    GlyphShape::Fill(pts.iter().map(at).collect())
+                }
+                crate::platform::glyphs::Shape::Stroke(pts, closed) => {
+                    GlyphShape::Stroke(pts.iter().map(at).collect(), *closed, sw)
+                }
             })
-            .collect();
-        pen(v, &pts, true, sw);
-    };
-    let tris: Vec<GlyphShape> = match name {
-        "play" => vec![GlyphShape::Fill(vec![
-            [cx - s * 0.35, cy - s * 0.72],
-            [cx + s * 0.72, cy],
-            [cx - s * 0.35, cy + s * 0.72],
-        ])],
-        "pause" => vec![
-            GlyphShape::Fill(vec![
-                [cx - s * 0.38, cy - s * 0.72],
-                [cx - s * 0.38, cy + s * 0.72],
-                [cx - s * 0.10, cy + s * 0.72],
-                [cx - s * 0.10, cy - s * 0.72],
-            ]),
-            GlyphShape::Fill(vec![
-                [cx + s * 0.10, cy - s * 0.72],
-                [cx + s * 0.10, cy + s * 0.72],
-                [cx + s * 0.38, cy + s * 0.72],
-                [cx + s * 0.38, cy - s * 0.72],
-            ]),
-        ],
-        "prev" => vec![
-            // bar at left, then left-pointing triangle
-            GlyphShape::Fill(vec![
-                [cx - s * 0.62, cy - s * 0.72],
-                [cx - s * 0.62, cy + s * 0.72],
-                [cx - s * 0.36, cy + s * 0.72],
-                [cx - s * 0.36, cy - s * 0.72],
-            ]),
-            GlyphShape::Fill(vec![
-                [cx + s * 0.62, cy - s * 0.72],
-                [cx - s * 0.36, cy],
-                [cx + s * 0.62, cy + s * 0.72],
-            ]),
-        ],
-        "next" => vec![
-            GlyphShape::Fill(vec![
-                [cx + s * 0.36, cy - s * 0.72],
-                [cx + s * 0.36, cy + s * 0.72],
-                [cx + s * 0.62, cy + s * 0.72],
-                [cx + s * 0.62, cy - s * 0.72],
-            ]),
-            GlyphShape::Fill(vec![
-                [cx - s * 0.62, cy - s * 0.72],
-                [cx + s * 0.36, cy],
-                [cx - s * 0.62, cy + s * 0.72],
-            ]),
-        ],
-        // Tab + corner icons. One stroke weight, round caps, geometry on the
-        // 24 px grid taken from Lucide's paths (music, bar-chart-3, hourglass,
-        // clipboard, droplet, zap, calendar, library, terminal, cog) — shapes
-        // already proven legible at 16-24 px, which the previous
-        // hand-approximated segments were not.
-        "note" => {
-            let sw = 1.15;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            circle(&mut v, 0.25, 0.75, 0.125, sw);
-            circle(&mut v, 0.75, 0.667, 0.125, sw);
-            pen(
-                &mut v,
-                &[[0.375, 0.75], [0.375, 0.208], [0.875, 0.125], [0.875, 0.667]],
-                false,
-                sw,
-            );
-            v
-        }
-        "chart" => {
-            let sw = 1.15;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            pen(&mut v, &[[0.125, 0.125], [0.125, 0.875], [0.875, 0.875]], false, sw);
-            pen(&mut v, &[[0.333, 0.708], [0.333, 0.583]], false, sw);
-            pen(&mut v, &[[0.542, 0.708], [0.542, 0.208]], false, sw);
-            pen(&mut v, &[[0.75, 0.708], [0.75, 0.375]], false, sw);
-            v
-        }
-        "hourglass" => {
-            let sw = 1.15;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            pen(&mut v, &[[0.167, 0.083], [0.833, 0.083]], false, sw);
-            pen(&mut v, &[[0.167, 0.917], [0.833, 0.917]], false, sw);
-            // The walls pinch toward a waist but do NOT meet: one shared vertex
-            // there round-joins into a blob at 17 px.
-            pen(&mut v, &[[0.208, 0.083], [0.5, 0.44], [0.208, 0.917]], false, sw);
-            pen(&mut v, &[[0.792, 0.083], [0.5, 0.56], [0.792, 0.917]], false, sw);
-            v
-        }
-        "clipboard" => {
-            let sw = 1.15;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            pen(
-                &mut v,
-                &[
-                    [0.333, 0.167],
-                    [0.167, 0.167],
-                    [0.167, 0.833],
-                    [0.25, 0.917],
-                    [0.75, 0.917],
-                    [0.833, 0.833],
-                    [0.833, 0.167],
-                    [0.667, 0.167],
-                ],
-                false,
-                sw,
-            );
-            pen(
-                &mut v,
-                &[
-                    [0.375, 0.083],
-                    [0.625, 0.083],
-                    [0.667, 0.125],
-                    [0.667, 0.25],
-                    [0.333, 0.25],
-                    [0.333, 0.125],
-                    [0.375, 0.083],
-                ],
-                false,
-                sw,
-            );
-            pen(&mut v, &[[0.333, 0.5], [0.667, 0.5]], false, sw);
-            pen(&mut v, &[[0.333, 0.708], [0.667, 0.708]], false, sw);
-            v
-        }
-        "drop" => {
-            let sw = 1.15;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            // A point on top, a round belly below: ONE closed pen path, not a
-            // triangle roof glued onto a full circle.
-            let mut pts = vec![[0.5, 0.083]];
-            for i in 0..=8 {
-                let a = (0.5 - (i as f32) / 8.0) * std::f32::consts::PI;
-                pts.push([0.5 + 0.29 * a.sin(), 0.583 + 0.29 * a.cos()]);
-            }
-            pen(&mut v, &pts, true, sw);
-            v
-        }
-        "bolt" => {
-            let sw = 1.2;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            // Lucide's zap outline.
-            pen(
-                &mut v,
-                &[
-                    [0.542, 0.083],
-                    [0.125, 0.583],
-                    [0.5, 0.583],
-                    [0.458, 0.917],
-                    [0.875, 0.417],
-                    [0.5, 0.417],
-                ],
-                true,
-                sw,
-            );
-            v
-        }
-        "calendar" => {
-            let sw = 1.15;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            pen(
-                &mut v,
-                &[[0.125, 0.208], [0.875, 0.208], [0.875, 0.875], [0.125, 0.875]],
-                true,
-                sw,
-            );
-            pen(&mut v, &[[0.125, 0.375], [0.875, 0.375]], false, sw);
-            pen(&mut v, &[[0.333, 0.125], [0.333, 0.292]], false, sw);
-            pen(&mut v, &[[0.667, 0.125], [0.667, 0.292]], false, sw);
-            v
-        }
-        "tray" => {
-            let sw = 1.15;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            // Lucide's library: one leaning volume plus three upright ones.
-            // Two outlined boxes on a rail were unreadable at 17 px.
-            pen(&mut v, &[[0.667, 0.25], [0.833, 0.833]], false, sw);
-            pen(&mut v, &[[0.5, 0.25], [0.5, 0.833]], false, sw);
-            pen(&mut v, &[[0.333, 0.333], [0.333, 0.833]], false, sw);
-            pen(&mut v, &[[0.167, 0.167], [0.167, 0.833]], false, sw);
-            v
-        }
-        "terminal" => {
-            let sw = 1.15;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            // Lucide's terminal: a prompt and a rule. The old boxed version
-            // read as a window.
-            pen(&mut v, &[[0.167, 0.708], [0.417, 0.5], [0.167, 0.292]], false, sw);
-            pen(&mut v, &[[0.5, 0.792], [0.833, 0.792]], false, sw);
-            v
-        }
-        "settings" => {
-            let sw = 1.15;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            // A cog is an OUTLINE whose teeth break the rim. Spokes on a ring
-            // read as a sun; a stroked 6-tooth polygon reads as a gear.
-            let teeth = 6;
-            let mut pts = Vec::new();
-            for i in 0..teeth * 2 {
-                let r = if i % 2 == 0 { 0.42 } else { 0.30 };
-                let a = (i as f32) * std::f32::consts::TAU / (teeth * 2) as f32;
-                pts.push([0.5 + r * a.cos(), 0.5 + r * a.sin()]);
-            }
-            pen(&mut v, &pts, true, sw);
-            circle(&mut v, 0.5, 0.5, 0.10, sw);
-            v
-        }
-        "pin" => {
-            let sw = 1.2;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            // Thumbtack seen from the side: cap, shoulders, then the taper to a
-            // point. One closed outline so every join stays round.
-            pen(
-                &mut v,
-                &[
-                    [0.5, 0.92],
-                    [0.17, 0.46],
-                    [0.33, 0.30],
-                    [0.33, 0.10],
-                    [0.67, 0.10],
-                    [0.67, 0.30],
-                    [0.83, 0.46],
-                ],
-                true,
-                sw,
-            );
-            v
-        }
-        "cloud" => {
-            let sw = 1.2;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            pen(
-                &mut v,
-                &[
-                    [0.18, 0.62], [0.18, 0.48], [0.28, 0.38], [0.40, 0.32],
-                    [0.55, 0.30], [0.72, 0.36], [0.84, 0.46], [0.84, 0.62],
-                ],
-                true,
-                sw,
-            );
-            v
-        }
-        "battery" => {
-            let sw = 1.2;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            // Body outline.
-            pen(
-                &mut v,
-                &[
-                    [0.12, 0.22], [0.78, 0.22], [0.78, 0.78], [0.12, 0.78],
-                ],
-                true,
-                sw,
-            );
-            // Terminal nub on the right.
-            pen(
-                &mut v,
-                &[[0.78, 0.42], [0.90, 0.42], [0.90, 0.58], [0.78, 0.58]],
-                true,
-                sw,
-            );
-            v
-        }
-        "wifi" => {
-            let sw = 1.2;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            // Three arcs + dot. Approximated as strokes.
-            circle(&mut v, 0.5, 0.82, 0.06, sw);
-            // arc 1 (small)
-            pen(&mut v, &[[0.32, 0.62], [0.5, 0.48], [0.68, 0.62]], false, sw);
-            // arc 2
-            pen(&mut v, &[[0.20, 0.48], [0.5, 0.26], [0.80, 0.48]], false, sw);
-            // arc 3
-            pen(&mut v, &[[0.10, 0.34], [0.5, 0.10], [0.90, 0.34]], false, sw);
-            v
-        }
-        "bluetooth" => {
-            let sw = 1.2;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            pen(&mut v, &[[0.42, 0.12], [0.62, 0.32], [0.42, 0.52], [0.62, 0.72], [0.42, 0.90]], false, sw);
-            pen(&mut v, &[[0.42, 0.12], [0.42, 0.90]], false, sw);
-            v
-        }
-        "sun" => {
-            let sw = 1.2;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            circle(&mut v, 0.5, 0.5, 0.16, sw);
-            // 8 rays
-            for i in 0..8 {
-                let a = (i as f32) * std::f32::consts::TAU / 8.0;
-                let (x0, y0) = (0.5 + 0.26 * a.cos(), 0.5 + 0.26 * a.sin());
-                let (x1, y1) = (0.5 + 0.38 * a.cos(), 0.5 + 0.38 * a.sin());
-                pen(&mut v, &[[x0, y0], [x1, y1]], false, sw);
-            }
-            v
-        }
-        "chevron-right" => {
-            let sw = 1.5;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            pen(&mut v, &[[0.35, 0.18], [0.68, 0.5], [0.35, 0.82]], false, sw);
-            v
-        }
-        "chevron-left" => {
-            let sw = 1.5;
-            let mut v: Vec<GlyphShape> = Vec::new();
-            pen(&mut v, &[[0.65, 0.18], [0.32, 0.5], [0.65, 0.82]], false, sw);
-            v
-        }
-        _ => return None,
-        };
-    Some(tris)
+            .collect(),
+    )
 }
 
 impl Drop for Renderer {
@@ -1923,8 +1935,21 @@ mod tests {
     fn glyphs_fit_their_rect() {
         let rect = Rect::new(100.0, 50.0, 22.0, 22.0);
         for name in [
-            "play", "pause", "prev", "next", "note", "chart", "hourglass", "clipboard", "drop",
-            "bolt", "calendar", "tray", "terminal", "settings", "pin",
+            "play",
+            "pause",
+            "prev",
+            "next",
+            "note",
+            "chart",
+            "hourglass",
+            "clipboard",
+            "drop",
+            "bolt",
+            "calendar",
+            "tray",
+            "terminal",
+            "settings",
+            "pin",
         ] {
             let pts = glyph_points(name, &rect);
             assert!(!pts.is_empty(), "{name} draws nothing");
@@ -1970,17 +1995,30 @@ mod tests {
     fn line_art_tab_icons_have_ink() {
         let rect = Rect::new(0.0, 0.0, 14.0, 14.0);
         for name in [
-            "note", "chart", "hourglass", "clipboard", "drop", "bolt", "calendar", "tray",
-            "terminal", "settings", "pin",
+            "note",
+            "chart",
+            "hourglass",
+            "clipboard",
+            "drop",
+            "bolt",
+            "calendar",
+            "tray",
+            "terminal",
+            "settings",
+            "pin",
         ] {
-            let shapes = glyph_shapes(name, &rect).unwrap_or_else(|| panic!("{name} has no geometry"));
+            let shapes =
+                glyph_shapes(name, &rect).unwrap_or_else(|| panic!("{name} has no geometry"));
             let ink: f32 = shapes
                 .iter()
                 .map(|s| match s {
                     GlyphShape::Stroke(p, closed, w) => {
-                        let mut len: f32 = p.windows(2).map(|w| {
-                            ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt()
-                        }).sum();
+                        let mut len: f32 = p
+                            .windows(2)
+                            .map(|w| {
+                                ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt()
+                            })
+                            .sum();
                         if *closed && p.len() > 2 {
                             let (a, b) = (p[p.len() - 1], p[0]);
                             len += ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
@@ -2098,6 +2136,15 @@ mod tests {
         let mut proportional = numeric.clone();
         proportional.tabular = false;
         assert_ne!(format_key(&numeric), format_key(&proportional));
+        // Alignment is baked into the cached IDWriteTextFormat, so two styles
+        // that differ only in alignment must not share a cache entry: a centred
+        // run that reused a leading format rendered flush left.
+        let mut centred = numeric.clone();
+        centred.align = crate::core::scene::Align::Center;
+        assert_ne!(format_key(&numeric), format_key(&centred));
+        let mut trailing = numeric.clone();
+        trailing.align = crate::core::scene::Align::End;
+        assert_ne!(format_key(&centred), format_key(&trailing));
     }
 
     #[test]

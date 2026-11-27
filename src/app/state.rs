@@ -13,6 +13,18 @@ pub const PILL_H: f32 = 32.0;
 /// hangs from the screen edge), so the bottom pair carries the whole shape:
 /// `h / 2` gives a true semicircular bottom, the iOS hanging-pill look.
 pub const PILL_RADIUS: f32 = 16.0;
+
+/// The listening pill. A wake-word run stays in the resting pill's height and
+/// only widens it — the notch must never balloon into a slab for four words.
+pub const LISTEN_W: f32 = PILL_W;
+
+/// Widest a run's pill may get before the transcript is cut. Pinned to the
+/// resting pill: the notch answers a wake word by lighting up where it already
+/// sits, it does not grow sideways into a slab.
+pub const LISTEN_MAX_W: f32 = PILL_W;
+/// The listening pill wears the hover pill's shape, so waking the notch reads
+/// as "the pill woke up" instead of "a second pill appeared".
+pub const LISTEN_H: f32 = crate::ui::layout::PEEK_H_REF;
 pub const PANEL_RADIUS: f32 = 36.0;
 pub const PANEL_H: f32 = 248.0;
 
@@ -71,6 +83,15 @@ pub struct IslandState {
     /// Opened automatically by a playback start; survives cursor-leave and
     /// collapses again when playback stops. Cleared on any explicit user action.
     auto_expanded: bool,
+    /// A file drag is hanging over the island. The shell's drag loop sends no
+    /// cursor moves, so the hover ladder would fold the panel back into the
+    /// pill mid-drag; this holds it open until the drag leaves or drops.
+    drag_hover: bool,
+    /// A wake-word run owns the pill: widened to fit the words, never taller.
+    listen: bool,
+    /// Width target; the latest phrase sets it, and the run's end snaps it back
+    /// to the resting [`LISTEN_W`].
+    listen_w: f32,
 }
 
 impl IslandState {
@@ -85,6 +106,9 @@ impl IslandState {
             drop: Spring::new(0.0, SpringConfig::GENERIC),
             pop: Spring::new(1.0, SpringConfig::POP),
             auto_expanded: false,
+            drag_hover: false,
+            listen: false,
+            listen_w: LISTEN_W,
         }
     }
 
@@ -146,6 +170,64 @@ impl IslandState {
     /// `auto_expanded`: a drop is a one-shot action, and the normal
     /// cursor-leave rule should close it once the user moves away — parking a
     /// file must not pin a panel over their desktop.
+    /// A file drag entered: open onto the Shelf and hold it there.
+    pub fn drag_enter(&mut self) -> bool {
+        self.drag_hover = true;
+        self.open_for_drop()
+    }
+
+    /// The drag left without a drop: fold back to the pill.
+    pub fn drag_leave(&mut self) -> bool {
+        if !self.drag_hover {
+            return false;
+        }
+        self.drag_hover = false;
+        if self.mode != WindowMode::Expanded {
+            return false;
+        }
+        self.mode = WindowMode::Collapsed;
+        self.retarget();
+        true
+    }
+
+    /// A wake-word run started (`true`) or ended (`false`). Widens the pill to
+    /// the listening size while the recognizer is live.
+    pub fn set_listen(&mut self, on: bool) -> bool {
+        if self.listen == on {
+            return false;
+        }
+        self.listen = on;
+        if !on {
+            self.listen_w = LISTEN_W;
+        }
+        self.retarget();
+        true
+    }
+
+    /// Fit the pill to the latest phrase instead of wrapping it: the words stay
+    /// on one line and the pill grows sideways, up to [`LISTEN_MAX_W`].
+    pub fn set_listen_w(&mut self, w: f32) {
+        let w = w.clamp(LISTEN_W, LISTEN_MAX_W);
+        if (self.listen_w - w).abs() < 0.5 {
+            return;
+        }
+        self.listen_w = w;
+        if self.listen {
+            self.retarget();
+        }
+    }
+
+    /// True while the pill is the listening capsule.
+    pub fn listening(&self) -> bool {
+        self.listen
+    }
+
+    /// The drop landed: the panel stays open on the Shelf, but hover owns the
+    /// fold again from now on.
+    pub fn drag_end(&mut self) {
+        self.drag_hover = false;
+    }
+
     pub fn open_for_drop(&mut self) -> bool {
         if self.mode == WindowMode::Hidden || self.expanded() {
             return false;
@@ -187,6 +269,12 @@ impl IslandState {
             ),
             // `Hidden` keeps the pill's target: the window is hidden while the
             // springs settle, so when it comes back there is no jump.
+            // A wake run is the HOVER pill, lit: same box, same detachment
+            // from the screen edge, so waking reads as the pill the cursor
+            // already grows into instead of a second surface appearing.
+            WindowMode::Collapsed | WindowMode::Hidden if self.listen => {
+                (self.listen_w, LISTEN_H, LISTEN_H * 0.5, PEEK_DROP)
+            }
             WindowMode::Collapsed | WindowMode::Hidden => (PILL_W, PILL_H, PILL_RADIUS, 0.0),
         };
         match self.mode {
@@ -211,11 +299,20 @@ impl IslandState {
                 // notch down into the floating pill. The reference's hover
                 // reads as the body detaching and the top corners rounding
                 // off, never as a spring ringing past its rest spot.
-                self.width.set_config(SpringConfig::new(0.26, 1.0));
-                self.height.set_config(SpringConfig::new(0.30, 1.0));
+                self.width.set_config(SpringConfig::new(0.18, 1.0));
+                self.height.set_config(SpringConfig::new(0.22, 1.0));
                 // Tied to width so the capsule forms with the glide.
-                self.radius.set_config(SpringConfig::new(0.26, 1.0));
-                self.drop.set_config(SpringConfig::new(0.34, 1.0));
+                self.radius.set_config(SpringConfig::new(0.18, 1.0));
+                self.drop.set_config(SpringConfig::new(0.26, 1.0));
+            }
+            // The listening pill wears the peek morph verbatim (monotonic
+            // glide, no ring) so a wake word lights the pill the cursor
+            // grows into rather than resizing into something else.
+            WindowMode::Collapsed | WindowMode::Hidden if self.listen => {
+                self.width.set_config(SpringConfig::new(0.18, 1.0));
+                self.height.set_config(SpringConfig::new(0.22, 1.0));
+                self.radius.set_config(SpringConfig::new(0.18, 1.0));
+                self.drop.set_config(SpringConfig::new(0.26, 1.0));
             }
             // Collapse into the smaller state including a peek release:
             // critically damped, so the body glides straight back into the pill
@@ -290,12 +387,36 @@ impl IslandState {
         }
     }
 
+    /// Direct pin toggle: on → Pinned (always visible, even over fullscreen),
+    /// off → Auto (hides over fullscreen apps). Used by the Home tile so the
+    /// user does not cycle through Hidden on the way.
+    pub fn set_pinned(&mut self, on: bool) {
+        if on {
+            if self.user_vis != UserVis::Pinned {
+                self.user_vis = UserVis::Pinned;
+                self.restore();
+            }
+        } else if self.user_vis == UserVis::Pinned {
+            self.user_vis = UserVis::Auto;
+            // Auto re-evaluates fullscreen state on the next fullscreen poll;
+            // do not force a hide here, so an unpinned island stays put on a
+            // normal desktop.
+        }
+    }
+
     /// A fullscreen app appeared on our monitor. Only the automatic policy
     /// may hide for it; a user-hidden or pinned island is left alone.
     pub fn fullscreen_enter(&mut self) {
         if self.user_vis == UserVis::Auto {
             self.hide();
         }
+    }
+
+    /// Bounce the pill on its own: the pop spring is kicked from rest, which
+    /// inflates the collapsed pill once and rings back (a clipboard copy).
+    pub fn kick_pop(&mut self) {
+        self.pop.set_config(SpringConfig::POP);
+        self.pop.set_velocity(POP_VELOCITY);
     }
 
     /// The fullscreen app went away. Restores only what the automatic policy
@@ -324,6 +445,18 @@ impl IslandState {
         // Hidden for a fullscreen app: hover must not pull the island back
         // over the video the user is watching.
         if self.mode == WindowMode::Hidden {
+            return false;
+        }
+
+        // A file is being dragged over the island: the shell owns the pointer,
+        // so hover reports nothing until the drag ends.
+        if self.drag_hover {
+            return false;
+        }
+
+        // A wake run already wears the hover pill's geometry, so hovering it
+        // has nothing left to animate — leave the run in charge of its size.
+        if self.listen {
             return false;
         }
 
@@ -395,7 +528,6 @@ impl IslandState {
     }
 
     /// Window frame width: body + ear wings on both sides.
-
     pub fn logical_height(&self) -> f32 {
         self.height.value() * self.pop_scale()
     }
@@ -440,7 +572,6 @@ impl IslandState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
 
     #[test]
     fn starts_collapsed_at_pill_geometry() {
@@ -671,7 +802,10 @@ mod tests {
     #[test]
     fn starting_playback_opens_the_island_and_ending_it_closes_it() {
         let mut s = IslandState::collapsed();
-        assert!(s.open_for_playback(), "a track starting must expand the pill");
+        assert!(
+            s.open_for_playback(),
+            "a track starting must expand the pill"
+        );
         assert!(s.expanded());
         assert!(s.auto_expanded());
         // While auto-expanded, the cursor leaving the body must not collapse it.
@@ -679,7 +813,10 @@ mod tests {
             s.hover_step(false, false);
         }
         assert!(s.expanded(), "an auto-opened panel survives a cursor-leave");
-        assert!(s.close_after_playback(), "playback ending must close it again");
+        assert!(
+            s.close_after_playback(),
+            "playback ending must close it again"
+        );
         assert!(!s.expanded());
     }
 
@@ -762,7 +899,10 @@ mod tests {
     #[test]
     fn hovering_never_bounces_the_pill_past_its_rest_width() {
         let mut s = IslandState::collapsed();
-        assert!(s.hover_step(true, true), "cursor over the pill must peek it");
+        assert!(
+            s.hover_step(true, true),
+            "cursor over the pill must peek it"
+        );
         let (mut peak, mut trough) = (s.logical_width(), s.logical_width());
         let mut t = 0.0;
         while s.step_dt(1.0 / 240.0) && t < 2.0 {
@@ -783,6 +923,28 @@ mod tests {
         assert!(
             (s.logical_width() - crate::ui::layout::PEEK_W_REF).abs() < 0.06,
             "must settle on exactly 185: {}",
+            s.logical_width()
+        );
+    }
+
+    /// A clipboard copy bounces the pill: `kick_pop` inflates the collapsed
+    /// pill past its rest width once, rings back, and settles on the exact
+    /// rest width. While a panel is open the pop must not touch it (the pop
+    /// scale fades out with `openness`).
+    #[test]
+    fn kick_pop_bounces_the_pill_and_settles_back() {
+        let mut s = IslandState::collapsed();
+        let rest = s.logical_width();
+        s.kick_pop();
+        s.step_dt(1.0 / 60.0);
+        assert!(s.logical_width() > rest, "must inflate immediately");
+        let mut t = 0.0_f32;
+        while s.step_dt(1.0 / 240.0) && t < 2.0 {
+            t += 1.0 / 240.0;
+        }
+        assert!(
+            (s.logical_width() - rest).abs() < 0.06,
+            "must settle back on the rest width: {} vs {rest}",
             s.logical_width()
         );
     }

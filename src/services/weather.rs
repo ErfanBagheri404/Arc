@@ -1,6 +1,6 @@
-//! Weather: Open-Meteo current temperature for a city, refreshed every 10
-//! minutes. No crates: HTTPS via WinINet, JSON parsed by hand (the one flat
-//! response shape is smaller than serde's derive tree).
+//! Weather: Open-Meteo current temperature plus today's low for a city,
+//! refreshed every 10 minutes. HTTPS via WinINet; the small flat response is
+//! deserialized with serde (already a dependency), not by hand.
 
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,12 +18,34 @@ pub struct Now {
 pub struct Snapshot {
     pub city: String,
     pub now: Now,
+    /// Today's forecast low; answers "is it going to be cold today".
+    #[serde(default)]
+    pub low: f32,
 }
 
 impl Snapshot {
     /// A pill label like `Tehran 24°`.
     pub fn label(&self) -> String {
         format!("{} {:.0}°", self.city, self.now.temperature_2m)
+    }
+
+    /// Spoken answer for a weather question: current, today's low, condition.
+    pub fn answer(&self) -> String {
+        let cond = match self.now.weather_code {
+            0 => "clear",
+            1..=3 => "partly cloudy",
+            45 | 48 => "foggy",
+            51..=57 => "drizzle",
+            61..=67 => "rain",
+            71..=77 => "snow",
+            80..=82 => "showers",
+            95..=99 => "stormy",
+            _ => "mixed",
+        };
+        format!(
+            "{} {:.0}° now, low {:.0}° today, {}",
+            self.city, self.now.temperature_2m, self.low, cond
+        )
     }
 }
 
@@ -75,28 +97,68 @@ impl Drop for Weather {
 /// Geolocate by IP, then fetch the current block. Any failure returns `None`
 /// and the pill keeps its last value.
 fn fetch() -> Option<Snapshot> {
-    let loc = http("https://ipapi.co/json/")?;
+    // Geolocate with ipwho.is — ipapi.co sits behind a Cloudflare challenge
+    // (HTML with cookie JS), so its "200" body never parses and the pill went
+    // permanently dark. ipwho.is is plain JSON, ipapi.co kept as fallback.
     #[derive(Deserialize)]
     struct Loc {
         city: String,
         latitude: f64,
         longitude: f64,
     }
-    let loc: Loc = serde_json::from_str(&loc).ok()?;
+    let loc = {
+        #[derive(Deserialize)]
+        struct Who {
+            city: String,
+            latitude: f64,
+            longitude: f64,
+        }
+        let ok = || {
+            serde_json::from_str::<Who>(&http("https://ipwho.is/")?)
+                .ok()
+                .map(|w| Loc {
+                    city: w.city,
+                    latitude: w.latitude,
+                    longitude: w.longitude,
+                })
+        };
+        ok().or_else(|| serde_json::from_str::<Loc>(&http("https://ipapi.co/json/")?).ok())?
+    };
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,weather_code",
+        "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,weather_code&daily=temperature_2m_min&timezone=auto&forecast_days=1",
         loc.latitude, loc.longitude
     );
-    let raw = http(&url)?;
+    let (now, low) = decode(&http(&url)?)?;
+    Some(Snapshot {
+        city: loc.city,
+        now,
+        low,
+    })
+}
+
+/// Decode one Open-Meteo forecast body into the current block and today's low.
+/// A missing `daily` (the `forecast_days` param dropped, say) falls back to the
+/// current temperature rather than losing the pill.
+fn decode(raw: &str) -> Option<(Now, f32)> {
+    #[derive(Deserialize, Default)]
+    struct Daily {
+        #[serde(default)]
+        temperature_2m_min: Vec<f32>,
+    }
     #[derive(Deserialize)]
     struct Resp {
         current: Now,
+        #[serde(default)]
+        daily: Daily,
     }
-    let resp: Resp = serde_json::from_str(&raw).ok()?;
-    Some(Snapshot {
-        city: loc.city,
-        now: resp.current,
-    })
+    let resp: Resp = serde_json::from_str(raw).ok()?;
+    let low = resp
+        .daily
+        .temperature_2m_min
+        .first()
+        .copied()
+        .unwrap_or(resp.current.temperature_2m);
+    Some((resp.current, low))
 }
 
 /// One HTTPS GET via WinINet, body capped at 64 KiB. Returns `None` on any
@@ -173,8 +235,25 @@ mod tests {
                 temperature_2m: 23.6,
                 weather_code: 0,
             },
+            low: 11.4,
         };
         assert_eq!(s.label(), "Tehran 24°");
+        assert_eq!(s.answer(), "Tehran 24° now, low 11° today, clear");
+    }
+
+    #[test]
+    fn the_forecast_body_yields_today_s_low() {
+        // Trimmed real response (Tehran) with the daily block the pill needs.
+        let raw = r#"{"latitude":35.667652,"longitude":51.403595,"timezone":"Asia/Tehran",
+            "current":{"time":"2026-11-17T16:00","interval":900,"temperature_2m":15.4,"weather_code":0},
+            "daily":{"time":["2026-11-17"],"temperature_2m_min":[7.9]}}"#;
+        let (now, low) = decode(raw).expect("parses");
+        assert_eq!(now.temperature_2m, 15.4);
+        assert_eq!(low, 7.9);
+        // No daily block: the pill keeps the current temperature, never dies.
+        let bare =
+            r#"{"current":{"time":"t","interval":900,"temperature_2m":15.4,"weather_code":0}}"#;
+        assert_eq!(decode(bare).map(|(_, low)| low), Some(15.4));
     }
 
     #[test]
@@ -182,4 +261,11 @@ mod tests {
         // The sandbox may have no network; fetch() must fail soft.
         let _ = fetch();
     }
+}
+
+/// The day a spoken phrase names, if any: "weather tomorrow" is the same
+/// command as "weather", with the day carried as its parameter.
+pub fn day_of_phrase(phrase: &str) -> Option<&'static str> {
+    const DAYS: &[&str] = &["today", "tonight", "tomorrow", "yesterday"];
+    DAYS.iter().copied().find(|d| phrase.contains(d))
 }

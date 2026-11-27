@@ -37,6 +37,12 @@ const TEXT_LEAD: f32 = 18.0;
 const TRANSPORT_LEAD: f32 = 16.0;
 /// Gap between a clock label and the bar on the shared progress row.
 const BAR_SIDE_GAP: f32 = 10.0;
+/// Opacity of the blurred cover behind the tab body.
+const BACKDROP_ART_ALPHA: f32 = 0.65;
+/// Gaussian blur radius of that backdrop, logical px.
+const BACKDROP_BLUR: f32 = 36.0;
+/// Black scrim over the backdrop so the text column keeps its contrast.
+const BACKDROP_SCRIM: f32 = 0.45;
 /// Dim colour for disabled transport buttons (shuffle/repeat).
 const DIM: Rgba = Rgba {
     r: 0.42,
@@ -62,7 +68,15 @@ fn fmt(d: std::time::Duration) -> String {
 }
 
 /// The media content block, laid out under `top` (the tab strip's bottom).
-pub fn content(fw: f32, fh: f32, top: f32, state: &MediaState, accent_progress: bool) -> Vec<Node> {
+pub fn content(
+    fw: f32,
+    fh: f32,
+    top: f32,
+    state: &MediaState,
+    accent_progress: bool,
+    art_prev: Option<u64>,
+    art_t: f32,
+) -> Vec<Node> {
     if !state.has_session() {
         return empty(fw, fh);
     }
@@ -73,9 +87,56 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &MediaState, accent_progress: 
 
     // 1. Album art. When the handle is `None` the renderer draws a placeholder
     //    fill, so the square is always present and the layout never jumps.
+    //    A track swap crossfades: the outgoing cover stays full-strength
+    //    underneath while the incoming one dissolves in over it, so the blend
+    //    never dips to the background.
     let art = Rect::new(crate::ui::PANEL_PAD, y0, ART, ART);
+    let art_out = put(fw, fh, art);
+    let fading = art_prev.filter(|&p| Some(p) != state.art);
+
+    // Backdrop: the cover itself, stretched over the body and blurred, under a
+    // dark scrim — the art tints the panel, the scrim keeps the text column
+    // readable. Gated on artwork existing: the placeholder is a flat tile, so
+    // blurring it would just smear grey over the body for nothing.
+    if state.art.is_some() {
+        let bd = Rect::new(0.0, top, fw, fh - top);
+        let bd_r = CornerRadii {
+            top_left: 0.0,
+            top_right: 0.0,
+            bottom_left: crate::ui::layout::PANEL_RADIUS_REF,
+            bottom_right: crate::ui::layout::PANEL_RADIUS_REF,
+        };
+        out.push(Node::Image {
+            opacity: BACKDROP_ART_ALPHA,
+            blur: BACKDROP_BLUR,
+            rect: bd,
+            handle: crate::core::scene::ImageHandle(state.art.unwrap_or_default()),
+            radii: bd_r,
+        });
+        out.push(Node::RoundRect {
+            rect: bd,
+            radii: bd_r,
+            fill: Rgba::rgba(0.0, 0.0, 0.0, BACKDROP_SCRIM),
+        });
+    }
+
+    if let Some(prev) = fading {
+        out.push(Node::Image {
+            opacity: 1.0,
+            blur: 0.0,
+            rect: art_out,
+            handle: crate::core::scene::ImageHandle(prev),
+            radii: CornerRadii::uniform(8.0),
+        });
+    }
     out.push(Node::Image {
-        rect: put(fw, fh, art),
+        opacity: if fading.is_some() {
+            art_t.clamp(0.0, 1.0)
+        } else {
+            1.0
+        },
+        blur: 0.0,
+        rect: art_out,
         handle: state
             .art
             .map(crate::core::scene::ImageHandle)
@@ -92,7 +153,9 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &MediaState, accent_progress: 
     let title_h = line_height(&title_style);
     out.push(Node::Text {
         rect: put(fw, fh, Rect::new(tx, ty, tw, title_h)),
-        text: state.title.clone(),
+        // Silent cut to the column: the app's only sanctioned truncation spot
+        // (media title), and it must not draw "…".
+        text: crate::ui::fit_one_line(&state.title, &title_style, tw),
         style: title_style,
     });
 
@@ -103,16 +166,17 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &MediaState, accent_progress: 
         color: Rgba::rgba(1.0, 1.0, 1.0, 0.62),
         ..TextStyle::subtitle(accent)
     };
-    // Leading is half a line box, not 2 px: a title on its line box leaves glyph
-    // ink a couple of px past the box bottom, so a 2 px gap stacked the
-    // subtitle's ascenders straight onto the title's descenders.
     let sy = ty + title_h + TEXT_LEAD;
     let sub_h = line_height(&sub_style);
-    out.push(Node::Text {
-        rect: put(fw, fh, Rect::new(tx, sy, tw, sub_h)),
-        text: state.artist.clone(),
-        style: sub_style,
-    });
+    if state.lyrics.is_empty() {
+        out.push(Node::Text {
+            rect: put(fw, fh, Rect::new(tx, sy, tw, sub_h)),
+            text: crate::ui::fit_one_line(&state.artist, &sub_style, tw),
+            style: sub_style.clone(),
+        });
+    }
+
+    // Lyrics are drawn by `lyrics`, on top of this block.
 
     // 3. Progress on ONE row: elapsed clock, bar, remaining clock. Stacking the
     //    clocks on their own row above a full-width bar needed 124 px of
@@ -177,6 +241,75 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &MediaState, accent_progress: 
         });
     }
 
+    out
+}
+
+/// Visible lyric lines in the scrolling list. The column between the title
+/// and the progress row only fits a handful at 12 px; the list pans so the
+/// active line stays centred instead of squeezing the type.
+const LYRIC_ROWS: usize = 3;
+
+/// One rect per visible lyric row, paired with the lyric index. Shared by
+/// drawing, hover and click, so all three agree on where a line sits.
+fn lyric_rows(fw: f32, fh: f32, top: f32, state: &MediaState) -> Vec<(Rect, usize)> {
+    let n = state.lyrics.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let y0 = body_top(fh, top);
+    let x = crate::ui::PANEL_PAD + ART + ART_GAP;
+    let w = (fw - x - crate::ui::PANEL_PAD).max(0.0);
+    let y = y0 + line_height(&TextStyle::title()) + TEXT_LEAD;
+    let bottom = progress_row(fw, y0).1.y - 4.0;
+    let rows = LYRIC_ROWS.min(n).max(1);
+    let row_h = ((bottom - y) / rows as f32).max(1.0);
+    let first = state
+        .current_lyric()
+        .unwrap_or(0)
+        .saturating_sub(rows / 2)
+        .min(n - rows);
+    (0..rows)
+        .map(|i| (Rect::new(x, y + i as f32 * row_h, w, row_h), first + i))
+        .collect()
+}
+
+/// Lyric under the cursor, in the same frame as the drawn rows.
+pub fn lyric_at(fw: f32, fh: f32, top: f32, state: &MediaState, x: f32, y: f32) -> Option<usize> {
+    lyric_rows(fw, fh, top, state)
+        .into_iter()
+        .find_map(|(rect, i)| rect.contains(x, y).then_some(i))
+}
+
+/// Synced lyrics: a scrolling list in the column beside the art, the line in
+/// effect near-white, its neighbours receding. Drawn on top of `content` so
+/// the block itself stays unchanged. The row under the cursor lifts and seeks
+/// to its timestamp on click (`media_command`).
+pub fn lyrics(fw: f32, fh: f32, top: f32, state: &MediaState, hover: Option<usize>) -> Vec<Node> {
+    let cur = state.current_lyric();
+    let mut out = Vec::new();
+    for (rect, i) in lyric_rows(fw, fh, top, state) {
+        let Some(line) = state.lyrics.get(i) else {
+            continue;
+        };
+        let active = cur == Some(i);
+        if hover == Some(i) {
+            out.push(Node::RoundRect {
+                rect: put(fw, fh, rect),
+                radii: CornerRadii::uniform(6.0),
+                fill: Rgba::rgba(1.0, 1.0, 1.0, 0.1),
+            });
+        }
+        let style = TextStyle {
+            size: 12.0,
+            color: Rgba::rgba(1.0, 1.0, 1.0, if active { 0.92 } else { 0.4 }),
+            ..Default::default()
+        };
+        out.push(Node::Text {
+            rect: put(fw, fh, rect),
+            text: crate::ui::fit_one_line(&line.text, &style, rect.w),
+            style,
+        });
+    }
     out
 }
 
@@ -323,7 +456,7 @@ mod tests {
             + crate::ui::HEADER_GAP
             + crate::ui::TAB_H;
         let st = playing();
-        let nodes = content(PANEL_W_REF, PANEL_H_REF, top, &st, false);
+        let nodes = content(PANEL_W_REF, PANEL_H_REF, top, &st, false, None, 0.0);
         let text = |want: &str| {
             nodes
                 .iter()
@@ -355,7 +488,10 @@ mod tests {
         );
         // Bar between the clocks, on the clock line.
         let bar = crate::ui::media::bar_rect(PANEL_W_REF, PANEL_H_REF, top);
-        assert!(bar.x >= elapsed.x + elapsed.w, "bar crowds elapsed: {bar:?}");
+        assert!(
+            bar.x >= elapsed.x + elapsed.w,
+            "bar crowds elapsed: {bar:?}"
+        );
         assert!(
             bar.x + bar.w <= remain.x + 0.5,
             "bar crowds remaining: {bar:?}"
@@ -387,7 +523,7 @@ mod tests {
             + crate::ui::HEADER_GAP
             + crate::ui::TAB_H;
         let pad = crate::ui::PANEL_PAD;
-        for n in content(PANEL_W_REF, PANEL_H_REF, top, &playing(), false) {
+        for n in content(PANEL_W_REF, PANEL_H_REF, top, &playing(), false, None, 0.0) {
             let r = n.rect();
             assert!(r.x >= pad - 0.5, "node escapes left pad: {r:?}");
             assert!(
@@ -403,13 +539,82 @@ mod tests {
             + line_height(&TextStyle::title())
             + crate::ui::HEADER_GAP
             + crate::ui::TAB_H;
-        let nodes = content(PANEL_W_REF, PANEL_H_REF, top, &playing(), false);
-        let max_y = nodes.iter().map(|n| n.rect().max_y()).fold(0.0f32, f32::max);
+        let nodes = content(PANEL_W_REF, PANEL_H_REF, top, &playing(), false, None, 0.0);
+        let max_y = nodes
+            .iter()
+            .map(|n| n.rect().max_y())
+            .fold(0.0f32, f32::max);
         let footer_top = PANEL_H_REF - crate::ui::FOOTER_BOTTOM_PAD;
         assert!(
             max_y <= footer_top + 0.5,
             "media content overflows the footer band: max_y={max_y} footer_top={footer_top}"
         );
+    }
+
+    /// Synced lyrics replace the artist column: the line in effect at the play
+    /// position, its dimmed neighbour under it, and no artist line at all.
+    #[test]
+    fn lyrics_take_the_artist_column_when_the_track_has_them() {
+        let top = crate::ui::HEADER_Y
+            + line_height(&TextStyle::title())
+            + crate::ui::HEADER_GAP
+            + crate::ui::TAB_H;
+        let mut st = playing();
+        st.lyrics = crate::services::media::parse_lrc(
+            "[00:10.00] first line\n[00:30.00] second line\n[01:00.00] third line",
+        );
+        st.position = std::time::Duration::from_secs(20);
+        let mut nodes = content(PANEL_W_REF, PANEL_H_REF, top, &st, false, None, 0.0);
+        nodes.extend(lyrics(PANEL_W_REF, PANEL_H_REF, top, &st, None));
+        let texts: Vec<&str> = nodes
+            .iter()
+            .filter_map(|n| match n {
+                Node::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.contains(&"first line"),
+            "current lyric drawn: {texts:?}"
+        );
+        assert!(
+            texts.contains(&"second line"),
+            "next lyric drawn: {texts:?}"
+        );
+        assert!(
+            !texts.contains(&st.artist.as_str()),
+            "artist line still drawn beside lyrics"
+        );
+        let rect = |want: &str| {
+            nodes
+                .iter()
+                .find_map(|n| match n {
+                    Node::Text { rect, text, .. } if text == want => Some(*rect),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no text node {want:?}"))
+        };
+        let cur = rect("first line");
+        let next = rect("second line");
+        assert!(cur.y < next.y, "lyrics out of order: {cur:?} {next:?}");
+        assert!(
+            next.y < crate::ui::media::bar_rect(PANEL_W_REF, PANEL_H_REF, top).y,
+            "lyrics spill onto the progress row: {next:?}"
+        );
+        // Every row is a hit target: clicking a line seeks to its timestamp.
+        assert_eq!(
+            lyric_at(
+                PANEL_W_REF,
+                PANEL_H_REF,
+                top,
+                &st,
+                cur.x + 1.0,
+                cur.y + cur.h * 0.5
+            ),
+            Some(0),
+            "first line not clickable"
+        );
+        assert_eq!(st.lyrics[0].t_ms, 10_000);
     }
 
     /// The Spotify skin is opt-in: default is NotchStar's monochrome white
@@ -422,7 +627,7 @@ mod tests {
             + crate::ui::TAB_H;
         let st = playing();
         let fill = |on: bool| {
-            content(PANEL_W_REF, PANEL_H_REF, top, &st, on)
+            content(PANEL_W_REF, PANEL_H_REF, top, &st, on, None, 0.0)
                 .iter()
                 .find_map(|n| match n {
                     Node::Bar { fill, .. } => Some(*fill),
@@ -435,6 +640,43 @@ mod tests {
             fill(true),
             st.accent.unwrap_or(FALLBACK_ACCENT),
             "enabled fill is the album-art accent"
+        );
+    }
+
+    /// A track swap dissolves the new cover in over the old one: the outgoing
+    /// art stays full-strength underneath, the incoming one fades with `t`.
+    #[test]
+    fn cover_crossfades_over_the_previous_art() {
+        let st = playing();
+        let images = |prev: Option<u64>, t: f32| -> Vec<(f32, crate::core::scene::ImageHandle)> {
+            content(
+                PANEL_W_REF,
+                PANEL_H_REF,
+                crate::ui::HEADER_Y,
+                &st,
+                false,
+                prev,
+                t,
+            )
+            .into_iter()
+            .filter_map(|n| match n {
+                Node::Image {
+                    opacity, handle, ..
+                } => Some((opacity, handle)),
+                _ => None,
+            })
+            .collect()
+        };
+        let rest = images(None, 0.0);
+        assert_eq!(rest.len(), 1, "no fade: one cover");
+        assert_eq!(rest[0].0, 1.0);
+        let fading = images(Some(3), 0.4);
+        assert_eq!(fading.len(), 2, "old cover under, new over");
+        assert_eq!(fading[0].1, crate::core::scene::ImageHandle(3));
+        assert_eq!(fading[0].0, 1.0, "outgoing cover stays full-strength");
+        assert!(
+            (fading[1].0 - 0.4).abs() < 1e-6,
+            "incoming cover fades with t"
         );
     }
 }

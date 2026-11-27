@@ -38,6 +38,15 @@ pub struct MediaState {
     pub art: Option<u64>,
     /// Accent extracted from the art, when art exists.
     pub accent: Option<crate::core::geom::Rgba>,
+    /// Time-synced lyrics for the current track (empty when none/unknown).
+    pub lyrics: Vec<LyricLine>,
+}
+
+/// One line of synced lyrics, keyed by its start time.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LyricLine {
+    pub t_ms: u64,
+    pub text: String,
 }
 
 impl MediaState {
@@ -53,6 +62,21 @@ impl MediaState {
     /// True when there is a session worth showing.
     pub fn has_session(&self) -> bool {
         !self.title.is_empty() || !self.source.is_empty()
+    }
+
+    /// The lyric line in effect at the current position: the last line whose
+    /// start time has passed. `None` before the first timestamp or with no
+    /// lyrics for this track.
+    pub fn current_lyric(&self) -> Option<usize> {
+        let pos_ms = self.position.as_millis() as u64;
+        let mut found = None;
+        for (i, line) in self.lyrics.iter().enumerate() {
+            if line.t_ms > pos_ms {
+                break;
+            }
+            found = Some(i);
+        }
+        found
     }
 }
 
@@ -127,6 +151,9 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
     let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
     let mut last_art_key: Option<String> = None;
     let mut last_art: Option<(crate::core::scene::ImageHandle, crate::core::geom::Rgba)> = None;
+    // `None` = not looked up yet for this track; `Some(empty)` = looked, nothing
+    // found. One network attempt per track, never a retry loop.
+    let mut last_lyrics: Option<Vec<LyricLine>> = None;
     let mut next_poll = Instant::now();
 
     loop {
@@ -156,18 +183,20 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
             next_poll = Instant::now() + POLL_INTERVAL;
             if let Some(session) = current_session(&mut manager) {
                 let mut snapshot = read(&session);
+                // Cover + lyrics both key off the track, so one key drives both
+                // caches. `read()` never produces artwork itself, so the art
+                // block always runs; the guard stays for clarity.
+                let key = format!(
+                    "{}\u{1}{}\u{1}{}\u{1}{}",
+                    snapshot.source, snapshot.title, snapshot.artist, snapshot.album
+                );
+                if last_art_key.as_deref() != Some(key.as_str()) {
+                    // New track: forget any cover and lyrics from the previous one.
+                    last_art_key = Some(key.clone());
+                    last_art = None;
+                    last_lyrics = None;
+                }
                 if snapshot.art.is_none() {
-                    // Cover fetch is the expensive part; only when the track key
-                    // changed, and only for the current session.
-                    let key = format!(
-                        "{}\u{1}{}\u{1}{}",
-                        snapshot.source, snapshot.title, snapshot.album
-                    );
-                    if last_art_key.as_deref() != Some(key.as_str()) {
-                        // New track: forget any cover we had for the previous one.
-                        last_art_key = Some(key.clone());
-                        last_art = None;
-                    }
                     // Retry until the cover actually arrives; a session that
                     // publishes its title before its thumbnail stream must not be
                     // locked out until the track changes.
@@ -183,6 +212,14 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                         snapshot.accent = Some(accent);
                     }
                 }
+                // Lyrics: ONE attempt per track; an empty result is remembered
+                // as "no lyrics" so an instrumental never re-hits the network.
+                if last_lyrics.is_none() && !snapshot.title.is_empty() {
+                    last_lyrics = Some(fetch_lyrics(&snapshot.title, &snapshot.artist));
+                }
+                if let Some(lyrics) = &last_lyrics {
+                    snapshot.lyrics = lyrics.clone();
+                }
                 if let Ok(mut guard) = state.lock() {
                     *guard = snapshot;
                 }
@@ -192,6 +229,7 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                 *guard = MediaState::default();
                 last_art_key = None;
                 last_art = None;
+                last_lyrics = None;
             }
         }
 
@@ -388,6 +426,93 @@ fn decode_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     }
 }
 
+// ------------------------------------------------------------------ lyrics
+
+/// Fetch synced lyrics for a track from LRCLIB (free, no auth). Empty when
+/// nothing is found or the network fails — a status feature, not a critical path.
+fn fetch_lyrics(title: &str, artist: &str) -> Vec<LyricLine> {
+    #[derive(serde::Deserialize)]
+    struct Resp {
+        #[serde(default)]
+        #[serde(rename = "syncedLyrics")]
+        synced_lyrics: Option<String>,
+    }
+    let url = format!(
+        "https://lrclib.net/api/get?artist_name={}&track_name={}",
+        urlencode(artist),
+        urlencode(title)
+    );
+    // Status feature, not a critical path: any failure is just "no lyrics".
+    let Some(raw) = crate::services::weather::http(&url) else {
+        return Vec::new();
+    };
+    let Ok(resp) = serde_json::from_str::<Resp>(&raw) else {
+        return Vec::new();
+    };
+    parse_lrc(resp.synced_lyrics.as_deref().unwrap_or(""))
+}
+
+/// LRC text → timed lines: `[mm:ss.xx] line`. Timestamps inside a line are
+/// `m:ss` + optional fraction; anything unparsable is skipped.
+pub(crate) fn parse_lrc(src: &str) -> Vec<LyricLine> {
+    let mut out: Vec<LyricLine> = Vec::new();
+    for raw in src.lines() {
+        let text = match raw.rfind(']') {
+            Some(end) => raw[end + 1..].trim(),
+            None => continue,
+        };
+        if text.is_empty() || text == "♪" {
+            continue;
+        }
+        // First `[m:s.f]` before the text is the line's start time.
+        let stamp = match raw.strip_prefix('[').and_then(|r| r.find(']')) {
+            Some(end) => &raw[1..1 + end],
+            None => continue,
+        };
+        let (min, rest) = match stamp.split_once(':') {
+            Some(p) => p,
+            None => continue,
+        };
+        let (sec, frac) = match rest.split_once('.') {
+            Some(p) => p,
+            None => (rest, "0"),
+        };
+        let (min, sec, frac) = match (min.parse::<u64>(), sec.parse::<u64>(), frac.parse::<u64>()) {
+            (Ok(m), Ok(s), Ok(f)) => (m, s, f),
+            _ => continue,
+        };
+        // Fraction digits vary by provider: `.5` = tenths, `.34` =
+        // centiseconds, `.345` = milliseconds.
+        let ms = match frac {
+            f if f < 10 => f * 100,
+            f if f < 100 => f * 10,
+            f => f,
+        };
+        out.push(LyricLine {
+            t_ms: min * 60_000 + sec * 1_000 + ms,
+            text: text.to_string(),
+        });
+    }
+    // Timestamps must be ascending for `current_lyric`'s linear scan.
+    out.sort_by_key(|l| l.t_ms);
+    out
+}
+
+/// Percent-encode a query value: unreserved bytes pass, everything else
+/// becomes `%XX` over its UTF-8 bytes.
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +554,36 @@ mod tests {
     }
 
     #[test]
+    fn lrc_parses_timestamps_and_skips_junk() {
+        let src = "[00:12.34] First line\n[00:20.00] Second\n\nnot a line\n[01:05.5] Third";
+        let lines = parse_lrc(src);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].t_ms, 12_340);
+        assert_eq!(lines[0].text, "First line");
+        assert_eq!(lines[2].t_ms, 65_500, "a one-digit fraction is tenths");
+    }
+
+    #[test]
+    fn current_lyric_follows_position() {
+        let mut state = MediaState {
+            lyrics: parse_lrc("[00:10.00] a\n[00:20.00] b"),
+            ..Default::default()
+        };
+        state.position = Duration::from_secs(5);
+        assert_eq!(state.current_lyric(), None, "before the first line");
+        state.position = Duration::from_secs(15);
+        assert_eq!(state.current_lyric(), Some(0));
+        state.position = Duration::from_secs(25);
+        assert_eq!(state.current_lyric(), Some(1));
+    }
+
+    #[test]
+    fn urlencode_escapes_spaces_and_non_ascii() {
+        assert_eq!(urlencode("a b&c"), "a%20b%26c");
+        assert_eq!(urlencode("é"), "%C3%A9");
+    }
+
+    #[test]
     fn snapshot_is_default_before_first_poll() {
         // `start` must not block on WinRT, so this returns immediately.
         let media = Media::start();
@@ -461,7 +616,6 @@ mod tests {
         let thumb = props.Thumbnail().expect("no thumbnail object");
         let stream = thumb
             .OpenReadAsync()
-            .ok()
             .expect("OpenReadAsync() returned Err")
             .join()
             .expect("OpenReadAsync() join failed");

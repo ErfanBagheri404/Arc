@@ -41,6 +41,10 @@ impl SpringConfig {
     /// the damped frequency -- gives response 0.38 s, damping 0.33.
     pub const POP: Self = Self::new(0.38, 0.33);
 
+    /// A tile landing on the shelf: a small bubble, about a tenth past full
+    /// size before it settles. Softer than `POP`, which rings hard.
+    pub const TILE: Self = Self::new(0.28, 0.6);
+
     fn w0(self) -> f32 {
         std::f32::consts::TAU / self.response.max(f32::MIN_POSITIVE)
     }

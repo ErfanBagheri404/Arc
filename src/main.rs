@@ -14,14 +14,27 @@ mod ui;
 /// filter — swap in `env_logger` if Arc ever needs a log file.`
 struct Stderr;
 
+/// `%TEMP%\arc.log`, opened once. `None` when the path is unwritable, which
+/// only costs the file copy, never the run.
+static FILE: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> = std::sync::OnceLock::new();
+
+use std::io::Write;
+
 impl log::Log for Stderr {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::Level::Warn
+        metadata.level() <= log::Level::Info
     }
 
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) {
             eprintln!("arc {}: {}", record.level(), record.args());
+            // Mirror to %TEMP%\arc.log: a detached launch has no console to
+            // read, and a lost console is exactly when the trace matters.
+            if let Some(f) = FILE.get() {
+                if let Ok(mut f) = f.lock() {
+                    let _ = writeln!(f, "arc {}: {}", record.level(), record.args());
+                }
+            }
         }
     }
 
@@ -31,8 +44,11 @@ impl log::Log for Stderr {
 static LOGGER: Stderr = Stderr;
 
 fn main() -> std::process::ExitCode {
+    if let Ok(f) = std::fs::File::create(std::env::temp_dir().join("arc.log")) {
+        let _ = FILE.set(std::sync::Mutex::new(f));
+    }
     // Fails only if something else already claimed the global logger.
-    let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Warn));
+    let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Info));
     // Release aborts on panic, so without a hook a panic in any service thread
     // kills the overlay with no trace. This hook runs before the abort.
     std::panic::set_hook(Box::new(|info| {

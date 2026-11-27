@@ -184,7 +184,10 @@ mod tests {
         for (_, w) in &items {
             assert!(*w < 60.0, "boxes must shrink, not grow: {items:?}");
         }
-        let gaps: Vec<f32> = items.windows(2).map(|p| p[1].0 - (p[0].0 + p[0].1)).collect();
+        let gaps: Vec<f32> = items
+            .windows(2)
+            .map(|p| p[1].0 - (p[0].0 + p[0].1))
+            .collect();
         for g in &gaps {
             assert!((g - MIN_ITEM_GAP).abs() < 1e-3, "gap floor: {gaps:?}");
         }

@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn missing_folder_reads_as_zero() {
-        assert_eq!(total_bytes(&std::path::Path::new("Q:/no/such/folder")), 0);
+        assert_eq!(total_bytes(std::path::Path::new("Q:/no/such/folder")), 0);
     }
 
     #[test]

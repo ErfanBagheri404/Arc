@@ -22,13 +22,15 @@ use std::ptr::NonNull;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use super::drop;
 use windows::Win32::Foundation::{
     GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, GetMonitorInfoW, MonitorFromWindow, SetWindowRgn, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    CreateRectRgn, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, SetWindowRgn, HMONITOR,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -36,25 +38,24 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
     HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VK_A,
-    VK_Z,
+    VK_BACK, VK_ESCAPE, VK_RETURN, VK_V, VK_Z,
 };
 use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK};
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, IsWindowVisible,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetWindowLongPtrW,
-    GetClassNameW,
-    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE,
-    HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE, SET_WINDOW_POS_FLAGS, WM_APP,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE,
-    MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT, SW_SHOWNOACTIVATE, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
-    WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND,    WM_HOTKEY, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_QUIT, WM_SIZE,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_MAXIMIZE, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowLongW,
+    GetWindowRect, IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE, HTTRANSPARENT,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_QUIT, WM_SIZE, WM_SYSKEYDOWN, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE, WS_POPUP,
 };
-
 /// TEMP hover-diag: WM_MOUSEMOVE hits on this thread's window.
 pub static DBG_MOUSEMOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// TEMP hover-diag: WM_MOUSELEAVE hits.
@@ -62,6 +63,7 @@ pub static DBG_MOUSELEAVE: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 /// TEMP hover-diag: WM_INPUT (raw mouse) hits.
 pub static DBG_RAWINPUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// TEMP hover-diag: WM_NCHITTEST hits.
+#[allow(dead_code)]
 pub static DBG_HITTEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// TEMP hover-diag: cursor x/y packed (low16=x, high16=y).
@@ -98,6 +100,8 @@ const WAKE_MARGIN_PX: i32 = 48;
 const HOTKEY_TOGGLE: i32 = 0xA1;
 /// Hotkey id for Ctrl+Shift+Z: hide the island, or force it visible everywhere.
 const HOTKEY_VISIBILITY: i32 = 0xA2;
+/// Ctrl+Shift+V: ask the VLM about the clipboard text.
+const HOTKEY_VLM: i32 = 0xA3;
 
 /// Logical pixels of breathing room kept across the monitor, so an expanded
 /// panel never touches the bezel (docs/05 §6: `clamp(…, 0, monitor_w − 60)`).
@@ -258,6 +262,65 @@ fn push_event(hwnd: HWND, event: Event) {
     }
 }
 
+/// True while the timer's digits are in edit mode: the low-level hook then
+/// swallows the keys it relays, so typed digits never leak into the app below.
+static TYPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// HWND the hook posts into; 0 until the overlay exists.
+static HOOK_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Arm/disarm the keyboard relay. Called by `app` when the digit edit opens or
+/// closes; every other key keeps flowing to whatever has focus.
+pub fn set_typing(on: bool) {
+    if std::env::var("ARC_DBG_KEY").is_ok() {
+        eprintln!("arc-set-typing {on}");
+    }
+    TYPING.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `WH_KEYBOARD_LL` proc. The island is `WS_EX_NOACTIVATE`, so it never owns
+/// focus and `WM_CHAR` can never arrive; a low-level hook is the only way to
+/// see keys without stealing focus. Only digits, backspace, Enter and Escape
+/// are swallowed while editing — everything else passes straight through.
+unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use std::sync::atomic::Ordering::SeqCst;
+    if std::env::var("ARC_DBG_KEY").is_ok() {
+        eprintln!(
+            "arc-hook entry code={code} typing={} hwnd_null={}",
+            TYPING.load(SeqCst),
+            HOOK_HWND.load(SeqCst) == 0
+        );
+    }
+    let hwnd = HWND(HOOK_HWND.load(SeqCst) as *mut std::ffi::c_void);
+    // A low bit count (`code < 0`) means "call the next hook" by contract.
+    if code < 0 || !TYPING.load(SeqCst) || hwnd.0.is_null() {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    let msg = wparam.0 as u32;
+    if msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    // SAFETY: for `WH_KEYBOARD_LL` Windows always passes a KBDLLHOOKSTRUCT.
+    let vk = unsafe {
+        (*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::KBDLLHOOKSTRUCT)).vkCode
+    };
+    let digit = (0x30..=0x39).contains(&vk) || (0x60..=0x69).contains(&vk);
+    if std::env::var("ARC_DBG_KEY").is_ok() {
+        eprintln!(
+            "arc-key hook vk={vk:#x} typing={}",
+            TYPING.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+    if !(digit || vk == VK_BACK.0 as u32 || vk == VK_RETURN.0 as u32 || vk == VK_ESCAPE.0 as u32) {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    push_event(hwnd, Event::Key { vk });
+    // Wake the parked loop: the queue push alone signals nothing.
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_MOUSE_WAKE, WPARAM(0), LPARAM(0));
+    }
+    LRESULT(1)
+}
+
 fn click_body_inset(hwnd: HWND) -> i32 {
     unsafe { userdata(hwnd) }.map(|s| s.body_inset).unwrap_or(0)
 }
@@ -394,13 +457,17 @@ fn strips_chrome(style: i32) -> bool {
     style & (WS_CAPTION.0 as i32) == 0 && style & (WS_MAXIMIZE.0 as i32) == 0
 }
 
-/// True for the shell's desktop windows (`Progman`, `WorkerW`). The
-/// desktop covers the whole monitor with its caption stripped — a
-/// textbook fullscreen match — but it is where the user *goes* when
-/// they show the desktop, not an app taking over the screen, so the
-/// probe must never hide the island for it.
+/// True for the shell's own chrome — the desktop (`Progman`, `WorkerW`) and the
+/// full-monitor task switcher (`XamlExplorerHostIslandWindow`, Alt+Tab / Task
+/// View). Both cover the monitor with their caption stripped, so both read as
+/// a textbook fullscreen match — and hiding the island for the Alt+Tab overlay
+/// is the "notch vanishes on Alt+Tab" bug: the switcher is not an app taking
+/// over the screen, it is the user navigating.
 fn is_shell_desktop(class: &str) -> bool {
-    matches!(class, "Progman" | "WorkerW")
+    matches!(
+        class,
+        "Progman" | "WorkerW" | "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame"
+    )
 }
 
 /// The window class of `hwnd`, for the desktop-window check. Empty on
@@ -470,27 +537,6 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
-        // Files dropped from Explorer. The list is queried into a buffer
-        // of the size Shell reports, then the drop handle is freed.
-        WM_DROPFILES => {
-            let hdrop = HDROP(lparam.0 as *mut core::ffi::c_void);
-            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
-            let mut paths = Vec::with_capacity(count as usize);
-            for i in 0..count {
-                // Query once for the length, then once into a buffer.
-                let n = unsafe { DragQueryFileW(hdrop, i, None) };
-                let mut buf = vec![0u16; n as usize + 1];
-                let got = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) };
-                if got > 0 {
-                    buf.truncate(got as usize);
-                    paths.push(String::from_utf16_lossy(&buf));
-                }
-            }
-            unsafe { DragFinish(hdrop) };
-            push_event(hwnd, Event::FilesDropped { paths });
-            LRESULT(0)
-        }
-
         // The DirectComposition surface owns every pixel; suppress the default
         // erase so there is no white flash before the renderer's first Present.
         WM_ERASEBKGND => LRESULT(1),
@@ -502,19 +548,12 @@ unsafe extern "system" fn wnd_proc(
             } else if wparam.0 == HOTKEY_VISIBILITY as usize {
                 push_event(hwnd, Event::ToggleVisibility);
                 LRESULT(0)
+            } else if wparam.0 == HOTKEY_VLM as usize {
+                push_event(hwnd, Event::AskVlm);
+                LRESULT(0)
             } else {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
-        }
-
-        // Printable keypresses. The island is a click-through overlay,
-        // so these only fire while the panel is interactive (not
-        // click-through); routed to the terminal grid in `app`.
-        WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                push_event(hwnd, Event::Key { ch });
-            }
-            LRESULT(0)
         }
 
         WM_INPUT => {
@@ -534,6 +573,30 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSE_WAKE => {
             // The relay itself carries no data: being in the queue is the
             // signal, `pointer_over` on the next loop pass is the decider.
+            LRESULT(0)
+        }
+
+        crate::services::camera::WM_CAMERA_FRAME => {
+            // The camera worker posts this once per frame; turning it into an
+            // event is what makes the run loop redraw instead of sitting on
+            // fresh pixels until the mouse twitches.
+            push_event(hwnd, Event::Redraw);
+            LRESULT(0)
+        }
+
+        WM_MOUSEWHEEL => {
+            // Wheel lparam is screen-space; the handler needs client x so the
+            // Usage tab can scroll only the column under the pointer.
+            let mut p = POINT { x: 0, y: 0 };
+            let _ = unsafe { GetCursorPos(&mut p) };
+            let _ = unsafe { ScreenToClient(hwnd, &mut p) };
+            push_event(
+                hwnd,
+                Event::Wheel {
+                    delta: (wparam.0 >> 16) as u16 as i16 as i32,
+                    x: p.x as f32,
+                },
+            );
             LRESULT(0)
         }
 
@@ -560,6 +623,14 @@ unsafe extern "system" fn wnd_proc(
             // Capture so the matching WM_LBUTTONUP still lands on us if the
             // cursor drifts outside during the press.
             SetCapture(hwnd);
+            let (x, y) = lparam_xy(lparam);
+            push_event(
+                hwnd,
+                Event::LeftDown {
+                    x: x as f32,
+                    y: y as f32,
+                },
+            );
             LRESULT(0)
         }
 
@@ -675,6 +746,15 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
+        // Clipboard changed sitewide. The notification itself carries no data:
+        // its job is only to publish `Event::ClipboardChange`, which is the
+        // notifier that wakes the clipboard service (and pokes `wait_for_input`,
+        // unlike raw input, so the app loop reacts on this frame).
+        WM_CLIPBOARDUPDATE => {
+            push_event(hwnd, Event::ClipboardChange);
+            LRESULT(0)
+        }
+
         _ => {
             let taskbar_created = *TASKBAR_CREATED.get_or_init(|| {
                 let name = wide("TaskbarCreated");
@@ -739,6 +819,9 @@ pub struct Overlay {
     /// False while a morph is running: the window region is only re-cut at rest.
     settled: bool,
     hotkey_registered: bool,
+    /// Kept alive for the window's lifetime: OLE hands the shell's drag loop
+    /// this interface, and revoking it (in `Drop`) is what unregisters us.
+    drop_target: Option<windows::Win32::System::Ole::IDropTarget>,
 }
 
 impl Overlay {
@@ -792,10 +875,20 @@ impl Overlay {
         // Overlay; cleared again in `Drop` before the Box is freed.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
 
-        // Accept file drops; they arrive as `WM_DROPFILES`. Registered after
-        // the HWND exists, so the message can never arrive before the handler.
+        // Receive `WM_CLIPBOARDUPDATE`: the clipboard tab's notifier. A failed
+        // registration only means we fall back to the 400 ms poll, not a crash.
         // SAFETY: valid HWND owned by this process.
-        unsafe { DragAcceptFiles(hwnd, true) };
+        let _ = unsafe { AddClipboardFormatListener(hwnd) };
+
+        // File drops: the shell drives our OLE target, which can answer while
+        // the cursor still holds the file (expand onto the Shelf) instead of
+        // only after the button comes up.
+        let drop_hwnd = hwnd;
+        let drop_target = drop::install(hwnd, move |event| match event {
+            drop::DropEvent::Enter => push_event(drop_hwnd, Event::DragEnter),
+            drop::DropEvent::Leave => push_event(drop_hwnd, Event::DragLeave),
+            drop::DropEvent::Drop(paths) => push_event(drop_hwnd, Event::FilesDropped { paths }),
+        });
 
         // Raw mouse input sink: while collapsed the window answers
         // `WM_NCHITTEST` with `HTTRANSPARENT` off the body, so it never
@@ -807,6 +900,7 @@ impl Overlay {
         // resolves enter/leave within the same frame. Failure is logged
         // inside and only degrades to the old poll cadence.
         register_raw_mouse(hwnd);
+        install_keyboard_hook(hwnd);
 
         let mut overlay = Self {
             hwnd,
@@ -821,6 +915,7 @@ impl Overlay {
             last_fullscreen_poll: Instant::now(),
             settled: true,
             hotkey_registered: false,
+            drop_target,
         };
 
         overlay.register_hotkey();
@@ -873,6 +968,23 @@ impl Overlay {
                  combination; visibility stays on the fullscreen policy"
             );
         }
+        // Ctrl+Shift+V: the VLM's text entry. Independent like Z — losing it
+        // costs only the ask, never the island.
+        // SAFETY: registering against our own HWND, once per process lifetime.
+        let vlm = unsafe {
+            RegisterHotKey(
+                Some(self.hwnd),
+                HOTKEY_VLM,
+                hotkey_modifiers(),
+                VK_V.0 as u32,
+            )
+        };
+        if let Err(err) = vlm {
+            log::error!(
+                "arc: could not register Ctrl+Shift+V ({err:?}) — another app owns the \
+                 combination; the VLM entry stays dead"
+            );
+        }
         match registered {
             Ok(()) => self.hotkey_registered = true,
             Err(err) => {
@@ -894,8 +1006,13 @@ impl Overlay {
     pub fn resize(&mut self, logical_w: f32, logical_h: f32) {
         // Cheap early-out: the app calls this every animating frame, but the
         // *frame* size only changes on mode/DPI/monitor changes. A SetWindowPos
-        // per frame was the expand-animation jank.
-        if self.logical_size == (logical_w, logical_h) {
+        // per frame was the expand-animation jank. Scale must key the early-out
+        // with the size: at a constant logical frame a scale change still
+        // re-sizes the HWND, and without it the window keeps the stale physical
+        // size while the scene draws at the live scale — the body overflows and
+        // the right/bottom edges clip (missing dock, cut-off pills).
+        let scale = Self::query_dpi(self.hwnd).scale;
+        if self.logical_size == (logical_w, logical_h) && self.dpi.scale == scale {
             return;
         }
         self.logical_size = (logical_w, logical_h);
@@ -945,6 +1062,7 @@ impl Overlay {
     /// the one case where focus is wanted, so it is explicit: the app calls
     /// this only while that tab is open, and [`Self::release_focus`] gives it
     /// back.
+    #[allow(dead_code)]
     pub fn take_focus(&mut self) {
         // SAFETY: our own HWND; SetFocus on a NOACTIVATE window is legal and
         // does not raise it to the foreground.
@@ -954,6 +1072,7 @@ impl Overlay {
     }
 
     /// Drop keyboard focus back to the foreground app.
+    #[allow(dead_code)]
     pub fn release_focus(&mut self) {
         // SAFETY: `None` drops focus to the desktop rather than to another
         // window, which is the documented way to leave nothing focused.
@@ -964,8 +1083,11 @@ impl Overlay {
 
     /// Drain queued window messages into platform events. Non-blocking.
     pub fn pump_events(&mut self) -> Vec<Event> {
+        crate::app::STAGE.store(8, std::sync::atomic::Ordering::Relaxed);
         self.pump_messages();
+        crate::app::STAGE.store(9, std::sync::atomic::Ordering::Relaxed);
         self.poll_fullscreen();
+        crate::app::STAGE.store(10, std::sync::atomic::Ordering::Relaxed);
         std::mem::take(&mut self.state.events)
     }
 
@@ -998,7 +1120,8 @@ impl Overlay {
         let inset = (rect.right - rect.left - tw.max(1)) / 2;
         let (l, r) = (rect.left + inset, rect.right - inset);
         let bottom = rect.top + toy.max(0) + th.max(1);
-        let inside = p.x >= l - margin && p.x < r + margin && p.y >= rect.top && p.y < bottom + margin;
+        let inside =
+            p.x >= l - margin && p.x < r + margin && p.y >= rect.top && p.y < bottom + margin;
         if std::env::var("ARC_DBG_LOOP").is_ok() {
             DBG_HOVER.store(
                 ((p.x as usize) & 0xffff) | (((p.y as usize) & 0xffff) << 16),
@@ -1086,7 +1209,10 @@ impl Overlay {
         let ear = self.dpi().snap(crate::ui::layout::EAR_W) as i32;
         let l = (self.state.body_inset - ear).max(0);
         let t = self.state.body_offset_y.max(0);
-        let (r, b) = (l + self.state.body_width + 2 * ear, t + self.state.body_height);
+        let (r, b) = (
+            l + self.state.body_width + 2 * ear,
+            t + self.state.body_height,
+        );
         // SetWindowRgn is a compositor round-trip (~30-60 ms on this box), so
         // it must not run per morph frame: that was the transition stall, not
         // the drawing.
@@ -1292,16 +1418,51 @@ impl Overlay {
     }
 }
 
+/// Key relay installation; a failure only costs "click digits then type", the
+/// island still works with the preset row and the Start pill.
+fn install_keyboard_hook(hwnd: HWND) {
+    use std::sync::atomic::Ordering::SeqCst;
+    HOOK_HWND.store(hwnd.0 as isize, SeqCst);
+    // SAFETY: plain module-handle read for this process.
+    let hmod = unsafe { GetModuleHandleW(None) }
+        .ok()
+        .map(|h| HINSTANCE(h.0));
+    // SAFETY: the proc lives in this module for the life of the process; a
+    // zero thread id means "every thread on the desktop", which is what a
+    // global typing relay needs.
+    let hook = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(keyboard_hook),
+            hmod,
+            0,
+        )
+    };
+    match hook {
+        Ok(_) => log::debug!("arc: keyboard relay installed"),
+        Err(err) => log::warn!("arc: keyboard relay failed: {err:?}"),
+    }
+}
+
 impl Drop for Overlay {
     fn drop(&mut self) {
+        set_typing(false);
+        // SAFETY: plain atomic store; the hook outlives us harmlessly because
+        // its proc checks `HOOK_HWND` before touching any window state.
+        HOOK_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
         // Before the HWND dies: the shell needs a live window to accept NIM_DELETE.
         tray::remove();
+        // Off the shell's drop list while the window still exists.
+        drop::uninstall(self.hwnd);
+        let _ = self.drop_target.take();
+
         // SAFETY: unregistering hotkeys we registered against our own HWND.
         // A failed registration means the id is ours to ignore, not to free.
         let _ = unsafe { UnregisterHotKey(Some(self.hwnd), HOTKEY_VISIBILITY) };
         if self.hotkey_registered {
             let _ = unsafe { UnregisterHotKey(Some(self.hwnd), HOTKEY_TOGGLE) };
         }
+        let _ = unsafe { UnregisterHotKey(Some(self.hwnd), HOTKEY_VLM) };
         // Clear the userdata slot *before* the Box dies so a message already in
         // flight cannot observe freed memory.
         // SAFETY: our own HWND.
@@ -1370,7 +1531,10 @@ mod tests {
         // A detached (peek) body sits `offset_y` below the screen top.
         assert!(hit_body(330, 8, 330, 231, 40, 8), "peek body top");
         assert!(hit_body(445, 47, 330, 231, 40, 8), "peek body bottom");
-        assert!(!hit_body(445, 0, 330, 231, 40, 8), "gap above detached pill");
+        assert!(
+            !hit_body(445, 0, 330, 231, 40, 8),
+            "gap above detached pill"
+        );
     }
 
     #[test]
@@ -1461,6 +1625,15 @@ mod tests {
         );
         // A genuinely fullscreen window still passes both.
         assert!(covers_monitor(&maximized, &mon) && strips_chrome(WS_POPUP.0 as i32));
+    }
+
+    #[test]
+    fn shell_chrome_is_never_a_fullscreen_app() {
+        // The Alt+Tab switcher covers the monitor with no caption, so it passes
+        // both fullscreen tests — only the class check keeps the island up.
+        assert!(is_shell_desktop("XamlExplorerHostIslandWindow"));
+        assert!(is_shell_desktop("Progman"));
+        assert!(!is_shell_desktop("Chrome_WidgetWin_1"));
     }
 
     #[test]

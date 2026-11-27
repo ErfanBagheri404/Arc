@@ -126,10 +126,9 @@ fn run(shared: Arc<Mutex<Snapshot>>) {
         // Refresh names only for rows we are about to show, so an idle machine
         // does no name I/O at all.
         for row in &rows {
-            if !names.contains_key(&row.pid) {
-                let n = process_name(row.pid);
-                names.insert(row.pid, n);
-            }
+            names
+                .entry(row.pid)
+                .or_insert_with(|| process_name(row.pid));
         }
 
         let snapshot = Snapshot {

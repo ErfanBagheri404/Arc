@@ -105,6 +105,16 @@ pub enum Node {
         radii: CornerRadii,
         fill: Rgba,
     },
+    /// Rounded band filled with a hue-cycling linear gradient. Used for the
+    /// listening pill's edge aura; `thickness` is the band width and `angle`
+    /// rotates the gradient axis each frame.
+    EdgeGradient {
+        rect: Rect,
+        radii: CornerRadii,
+        thickness: f32,
+        angle: f32,
+        colors: Vec<Rgba>,
+    },
     /// A text run. `text` is measured by the text engine; `rect` is the draw box.
     Text {
         rect: Rect,
@@ -118,6 +128,13 @@ pub enum Node {
         handle: ImageHandle,
         /// Corner radii applied by clipping the image geometry.
         radii: CornerRadii,
+        /// 0.0..=1.0. Like sprites, images have no fill colour, so a tab
+        /// crossfade rides this scalar — without it album art and shelf
+        /// thumbnails sit at full strength through the dissolve and pop.
+        opacity: f32,
+        /// Gaussian blur applied before the mask, in logical pixels. `0.0`
+        /// draws the plain bitmap (the renderer's fast path).
+        blur: f32,
     },
     /// Sprite: a frame of an image (a spritesheet cell), cropped to `src`.
     Sprite {
@@ -129,6 +146,16 @@ pub enum Node {
         /// 0.0..=1.0. Sprites have no fill colour to fade, so the morph's
         /// dissolve rides on this — without it a pet would sit at full
         /// opacity under a glyph that is fading away, and pop out.
+        opacity: f32,
+    },
+    /// Raw BGRA pixels (the camera tile) drawn into `rect`, clipped to `radii`.
+    Frame {
+        rect: Rect,
+        radii: CornerRadii,
+        bytes: std::sync::Arc<Vec<u8>>,
+        /// 0.0..=1.0. The camera pixels have no fill colour, so the tab
+        /// swap's dissolve rides here — without it the tile stays at full
+        /// strength while the rest of the old body fades.
         opacity: f32,
     },
     /// Horizontal progress bar with a filled portion.
@@ -166,12 +193,14 @@ impl Node {
     pub fn rect(&self) -> Rect {
         match self {
             Node::RoundRect { rect, .. }
+            | Node::EdgeGradient { rect, .. }
             | Node::Text { rect, .. }
             | Node::Image { rect, .. }
             | Node::Sprite { rect, .. }
             | Node::Bar { rect, .. }
             | Node::Arc { rect, .. }
             | Node::Glyph { rect, .. }
+            | Node::Frame { rect, .. }
             | Node::Group { rect, .. } => *rect,
         }
     }
@@ -194,23 +223,27 @@ impl Node {
     fn translate_self(&mut self, dx: f32, dy: f32) {
         let (x, y) = match self {
             Node::RoundRect { rect, .. }
+            | Node::EdgeGradient { rect, .. }
             | Node::Text { rect, .. }
             | Node::Image { rect, .. }
             | Node::Sprite { rect, .. }
             | Node::Bar { rect, .. }
             | Node::Arc { rect, .. }
             | Node::Glyph { rect, .. }
+            | Node::Frame { rect, .. }
             | Node::Group { rect, .. } => (rect.x, rect.y),
         };
         let new = Rect::new(x + dx, y + dy, self.rect().w, self.rect().h);
         match self {
             Node::RoundRect { rect, .. }
+            | Node::EdgeGradient { rect, .. }
             | Node::Text { rect, .. }
             | Node::Image { rect, .. }
             | Node::Sprite { rect, .. }
             | Node::Bar { rect, .. }
             | Node::Arc { rect, .. }
             | Node::Glyph { rect, .. }
+            | Node::Frame { rect, .. }
             | Node::Group { rect, .. } => *rect = new,
         }
     }

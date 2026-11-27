@@ -22,10 +22,58 @@ pub fn read() -> Option<Power> {
         255 => None,
         p => Some(p),
     };
-    Some(Power {
+    // 1 = AC online, 0 = on battery, 255 = unknown.
+    // BatteryFlag 255 = no battery; bit 3 (8) = charging (Atoll reads the
+    // same flag, so the bolt means real charging, not merely a plugged cord).
+    let charging = s.BatteryFlag != 255 && s.BatteryFlag & 8 != 0;
+    let real = Power {
         percent,
-        // 1 = AC online, 0 = on battery, 255 = unknown.
-        charging: s.ACLineStatus == 1,
+        plugged: s.ACLineStatus == 1,
+        charging,
+        saver: s.SystemStatusFlag == 1,
+    };
+    Some(forced().unwrap_or(real))
+}
+
+/// Dev-only override for the visual state gallery: `ARC_BATTERY=normal|
+/// charging|plugged|low|saver`. Unset in production; the capture harness sets
+/// it to drive the pill through every state on a desk-bound machine.
+/// ponytail: probed once per read (once a second) — delete after the gallery
+/// is approved.
+fn forced() -> Option<Power> {
+    let mode = std::env::var("ARC_BATTERY").ok()?;
+    Some(match mode.as_str() {
+        "charging" => Power {
+            percent: Some(64),
+            plugged: true,
+            charging: true,
+            saver: false,
+        },
+        "plugged" => Power {
+            percent: Some(90),
+            plugged: true,
+            charging: false,
+            saver: false,
+        },
+        "low" => Power {
+            percent: Some(15),
+            plugged: false,
+            charging: false,
+            saver: false,
+        },
+        "saver" => Power {
+            percent: Some(45),
+            plugged: false,
+            charging: false,
+            saver: false,
+        },
+        "normal" => Power {
+            percent: Some(80),
+            plugged: false,
+            charging: false,
+            saver: false,
+        },
+        _ => return None,
     })
 }
 

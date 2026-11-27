@@ -1,56 +1,74 @@
-//! The Usage tab: one row per LLM runner, a quota bar, and a token count.
+//! The Usage tab: quota rings + meters on the left, live sessions on the right.
 //!
-//! Pure builder, same contract as `ui::stats`: `content(fw, fh, top, snap)`
-//! arranges what `services::usage` parsed. The service owns every file
+//! Pure builder, same contract as `ui::stats`: `content(fw, fh, top, snap,
+//! now)` arranges what `services::usage` parsed. The service owns every file
 //! read; this module only draws.
 //!
-//! A runner that is not installed draws as a disabled row rather than
-//! disappearing, so the tab still explains itself on a machine with only
-//! one of the two.
+//! The panel body is short (~132 px), so the old 7-column chart — nearly all
+//! empty grid — is gone. A ring carries the first window's percentage; two
+//! meters carry the 5-hour / 7-day windows; colour is the alert (green →
+//! amber → red). The right column watches live sessions. One [`Layout`]
+//! drives drawing, so columns and rows can never overlap.
 
 use crate::core::geom::{CornerRadii, Rect, Rgba};
 use crate::core::scene::{Align, Node, TextStyle, Weight};
-use crate::services::usage::{fmt_age, fmt_countdown, Runner, Severity, Snapshot};
-use crate::ui::{line_height, put};
+use crate::services::usage::{
+    fmt_age, fmt_countdown, fmt_elapsed, Runner, Severity, Snapshot, Status, Window,
+};
+use crate::ui::layout::fade;
+use crate::ui::{line_height, measure, put, FOOTER_BOTTOM_PAD, PANEL_PAD};
 
-/// Height of one runner row before shrink-to-fit scaling.
-const ROW_H: f32 = 66.0;
-/// Gap between rows.
-const ROW_GAP: f32 = 8.0;
-/// Padding inside the row card.
-const ROW_PAD: f32 = 14.0;
-/// Width of the right-aligned token count.
-const VALUE_W: f32 = 72.0;
-/// Ring diameter and band thickness, from the reference (d38 / stroke 4).
-const RING_D: f32 = 38.0;
+/// Unscaled body height the sections are laid out against.
+const BODY_NAT: f32 = 122.0;
+/// Provider column width, unscaled.
+const LEFT_W: f32 = 356.0;
+/// Space between the provider and live columns, unscaled.
+const GAP: f32 = 16.0;
+/// Provider row height and gap, unscaled.
+const ROW_H: f32 = 56.0;
+const ROW_GAP: f32 = 10.0;
+/// Ring diameter and band thickness, unscaled.
+const RING: f32 = 46.0;
 const RING_T: f32 = 4.0;
-/// Height of the weekly meter bar under the text block.
-const METER_H: f32 = 4.0;
-
-/// Per-provider tint. Fixed so a row reads the same across refreshes.
-fn tint(name: &str) -> Rgba {
-    if name.starts_with("Claude") {
-        Rgba::rgb(0.851, 0.529, 0.349) // #d98759
-    } else {
-        Rgba::rgb(0.439, 0.722, 0.980) // #70b8fa
-    }
-}
+/// Live row pitch, unscaled.
+const LIVE_ROW: f32 = 30.0;
 
 /// Muted label colour for secondary text.
 fn muted() -> Rgba {
-    Rgba::rgba(1.0, 1.0, 1.0, 0.55)
+    Rgba::rgba(1.0, 1.0, 1.0, 0.5)
 }
 
-/// Bar/ring colour for a severity band.
+/// Bar colour for a severity band.
 fn bar_color(sev: Severity) -> Rgba {
     match sev {
-        Severity::Ok => Rgba::rgb(0.30, 0.85, 0.55),
+        Severity::Ok => Rgba::rgb(0.3, 0.85, 0.55),
         Severity::Warn => Rgba::rgb(0.95, 0.75, 0.25),
-        Severity::Danger => Rgba::rgb(0.95, 0.30, 0.30),
+        Severity::Danger => Rgba::rgb(0.95, 0.3, 0.3),
     }
 }
 
-/// Format a token count for the value column: `1.2M`, `340K`, `900`.
+/// Alert text stays legible on the dark panel: reds softened for type.
+fn sev_text(sev: Severity) -> Rgba {
+    match sev {
+        Severity::Danger => Rgba::rgb(1.0, 0.5, 0.5),
+        Severity::Warn => Rgba::rgb(1.0, 0.82, 0.4),
+        Severity::Ok => muted(),
+    }
+}
+
+/// Status colour: muted waiting, bright thinking, blue tools, green done,
+/// red stalled.
+fn status_color(s: &Status) -> Rgba {
+    match s {
+        Status::Waiting => muted(),
+        Status::Thinking | Status::Responding => Rgba::WHITE,
+        Status::Tool(_) => Rgba::rgb(0.44, 0.72, 0.98),
+        Status::Done => bar_color(Severity::Ok),
+        Status::Stalled => bar_color(Severity::Danger),
+    }
+}
+
+/// Format a token count the way the rows have always read it.
 fn fmt_tokens(t: u64) -> String {
     const M: u64 = 1_000_000;
     const K: u64 = 1_000;
@@ -63,350 +81,655 @@ fn fmt_tokens(t: u64) -> String {
     }
 }
 
-/// The line under the provider name: window span, reset countdown, or the
-/// reason there is no number.
-fn sub_line(r: &Runner, now: i64) -> String {
-    if !r.installed {
-        return "not installed".into();
+/// Rectangles drawn this frame. Kept in one struct so tests can assert the
+/// columns and rows never cross.
+#[derive(Debug, Clone, PartialEq)]
+struct Layout {
+    /// Shrink-to-fit scale; `0.0` when the frame has no room at all.
+    s: f32,
+    left: Rect,
+    live: Rect,
+    /// Provider rows, in `snapshot.rows()` order.
+    rows: Vec<Rect>,
+}
+
+fn layout(fw: f32, fh: f32, top: f32, rows: usize) -> Layout {
+    let empty = Layout {
+        s: 0.0,
+        left: Rect::new(0.0, 0.0, 0.0, 0.0),
+        live: Rect::new(0.0, 0.0, 0.0, 0.0),
+        rows: vec![],
+    };
+    if fw <= 0.0 || fh <= 0.0 {
+        return empty;
     }
-    let Some(w) = r.reported else {
-        return if r.tokens == 0 {
-            "no usage yet".into()
-        } else {
-            "no quota data".into()
-        };
-    };
-    let span = match w.window_minutes {
-        300 => "5h".to_string(),
-        10_080 => "7d".to_string(),
-        m if m > 0 && m % 1440 == 0 => format!("{}d", m / 1440),
-        m if m > 0 => format!("{}h", m / 60),
-        _ => "window".to_string(),
-    };
-    match w.secs_until_reset(now) {
-        Some(s) => format!("{span} · resets {}", fmt_countdown(s)),
-        None => format!(
-            "{span} · {}",
-            fmt_age(now - r.last_activity.unwrap_or(now))
-        ),
+    let avail = fh - FOOTER_BOTTOM_PAD - top - PANEL_PAD * 0.5;
+    if avail <= 20.0 {
+        return empty;
+    }
+    let s = (avail / BODY_NAT).clamp(0.5, 1.0);
+    let w = (fw - PANEL_PAD * 2.0).max(0.0);
+    let lw = LEFT_W.min(w - (GAP + 160.0) * s).max(140.0 * s);
+    let stack_h = (rows.max(1) as f32 * (ROW_H + ROW_GAP) - ROW_GAP) * s;
+    let y = top + PANEL_PAD * 0.5 * s;
+    let left = Rect::new(PANEL_PAD, y, lw, stack_h);
+    let live = Rect::new(
+        left.max_x() + GAP * s,
+        y,
+        (w - lw - GAP * s).max(0.0),
+        // Centring the provider stack moves `y` down, so the live column takes
+        // the height left above the footer instead of the whole `avail`.
+        (fh - FOOTER_BOTTOM_PAD - y).max(0.0),
+    );
+    let rows = (0..rows)
+        .map(|i| {
+            Rect::new(
+                left.x,
+                left.y + i as f32 * (ROW_H + ROW_GAP) * s,
+                left.w,
+                ROW_H * s,
+            )
+        })
+        .collect();
+    Layout {
+        s,
+        left,
+        live,
+        rows,
     }
 }
 
-/// The Usage content block, laid out under `top` (the tab strip's bottom).
-///
-/// `now` is UNIX seconds, passed in so the countdowns and the tests agree.
-pub fn content(fw: f32, fh: f32, top: f32, snap: &Snapshot, now: i64) -> Vec<Node> {
-    let rows: Vec<&Runner> = snap.rows();
-    let n = rows.len().max(1) as f32;
-    let avail = (fh - crate::ui::FOOTER_BOTTOM_PAD - top).max(0.0);
-    let full_h = n * ROW_H + (n - 1.0) * ROW_GAP;
-    if avail <= 0.0 || fw <= crate::ui::PANEL_PAD * 2.0 {
-        return Vec::new();
+/// One text node in frame-local coordinates.
+fn text(out: &mut Vec<Node>, fw: f32, fh: f32, r: Rect, s: String, style: TextStyle) {
+    out.push(Node::Text {
+        rect: put(fw, fh, r),
+        text: s,
+        style,
+    });
+}
+
+/// The two window slots a runner card shows: reported (5 h) first, weekly
+/// second. A runner with only weekly data uses the first slot and leaves the
+/// second empty.
+fn windows(r: &Runner) -> [(&'static str, Option<&Window>); 2] {
+    if r.reported.is_some() {
+        [("5h", r.reported.as_ref()), ("7d", r.weekly.as_ref())]
+    } else {
+        [("7d", r.weekly.as_ref()), ("", None)]
     }
-    let scale = (avail / full_h).min(1.0);
-    let h = ROW_H * scale;
-    let gap = ROW_GAP * scale;
-    let y0 = top + (avail - full_h * scale).max(0.0) * 0.5;
-    let pad = ROW_PAD * scale;
-    let d = (RING_D * scale).min(h - pad);
+}
 
-    let mut out = Vec::new();
-    for (i, r) in rows.iter().enumerate() {
-        let y = y0 + (h + gap) * i as f32;
-        let card = Rect::new(crate::ui::PANEL_PAD, y, fw - crate::ui::PANEL_PAD * 2.0, h);
-        out.push(Node::RoundRect {
-            rect: put(fw, fh, card),
-            radii: CornerRadii::uniform(crate::ui::ROW_RADIUS),
-            fill: Rgba::rgba(1.0, 1.0, 1.0, 0.04),
-        });
-
-        let accent = tint(r.name);
-        // Ring: the arc drains with the window, so remaining time is what
-        // you see at a glance — the number inside is the used percentage.
-        let frac = r.reported.map(|w| w.fraction()).unwrap_or(0.0);
-        let ring_y = card.y + (h - d) * 0.5;
-        let ring = Rect::new(card.x + pad, ring_y, d, d);
-        out.push(Node::Arc {
-            rect: put(fw, fh, ring),
-            progress: if r.installed { 1.0 - frac } else { 0.0 },
-            track: Rgba::rgba(1.0, 1.0, 1.0, 0.10),
-            fill: if r.installed {
-                bar_color(r.reported.map(|w| w.tone()).unwrap_or(Severity::Ok))
-            } else {
-                accent
-            },
-            thickness: (RING_T * scale).max(1.0),
-        });
-        if r.reported.is_some() && r.installed {
-            let pct = format!("{}", (frac * 100.0).round() as i32);
-            let st = TextStyle {
-                size: (d * 0.30).max(8.0),
-                weight: Weight::Semibold,
-                tabular: true,
-                align: Align::Center,
-                ..Default::default()
-            };
-            out.push(Node::Text {
-                rect: put(fw, fh, Rect::new(ring.x, ring.y, d, line_height(&st))),
-                text: pct,
-                style: st,
-            });
-        }
-
-        // Text block sits right of the ring; the value column is reserved.
-        let tx = ring.max_x() + pad * 0.9;
-        let tw = (card.max_x() - pad - VALUE_W) - tx;
-        let name_style = TextStyle {
-            size: 12.0 * scale.max(0.75),
-            weight: Weight::Semibold,
+/// One provider card: ring, identity, two meters, alert colour. `a` scales
+/// every colour so a card leaving the scroll fades out like a live row does.
+fn draw_runner(
+    out: &mut Vec<Node>,
+    fw: f32,
+    fh: f32,
+    rect: Rect,
+    r: &Runner,
+    now: i64,
+    s: f32,
+    a: f32,
+) {
+    if !r.installed {
+        let st = TextStyle {
+            size: (11.0 * s).max(7.0),
+            color: fade(muted(), a),
             ..Default::default()
         };
-        let name_lh = line_height(&name_style);
-        out.push(Node::Text {
-            rect: put(
-                fw,
-                fh,
-                Rect::new(tx, card.y + h * 0.18, tw.max(0.0), name_lh),
-            ),
-            text: r.name.to_string(),
-            style: name_style,
-        });
+        text(
+            out,
+            fw,
+            fh,
+            Rect::new(rect.x, rect.y + 14.0 * s, rect.w, line_height(&st)),
+            format!("{} not installed", r.name),
+            st,
+        );
+        return;
+    }
 
-        let sub_style = TextStyle {
-            size: 10.0 * scale.max(0.75),
-            color: muted(),
+    let wins = windows(r);
+    let primary = wins[0].1;
+    let pct = primary.map_or(0.0, |w| w.fraction());
+    let sev = primary.map_or(Severity::Ok, |w| w.tone());
+    // No reported window: a dim ring, never a green 0% — green reads as
+    // "all good", and unknown is not good news.
+    let color = primary.map_or_else(muted, |_| bar_color(sev));
+
+    // Ring: quiet track, used arc from twelve o'clock clockwise. The number
+    // inside is the used percent, in the alert colour.
+    let ring = Rect::new(
+        rect.x,
+        rect.y + (rect.h - RING * s) * 0.5,
+        RING * s,
+        RING * s,
+    );
+    out.push(Node::Arc {
+        rect: put(fw, fh, ring),
+        progress: pct,
+        track: fade(Rgba::rgba(1.0, 1.0, 1.0, 0.1), a),
+        fill: fade(color, a),
+        thickness: RING_T * s,
+    });
+    let num_st = TextStyle {
+        size: (13.0 * s).max(7.0),
+        weight: Weight::Semibold,
+        tabular: true,
+        align: Align::Center,
+        color: fade(color, a),
+        ..Default::default()
+    };
+    let nh = line_height(&num_st);
+    text(
+        out,
+        fw,
+        fh,
+        Rect::new(ring.x, ring.y + (ring.h - nh) * 0.5, ring.w, nh),
+        format!("{:.0}%", pct * 100.0),
+        num_st,
+    );
+
+    let tx = ring.max_x() + 11.0 * s;
+    let tw = (rect.max_x() - tx).max(0.0);
+    let name = r.name;
+    let name_st = TextStyle {
+        size: (12.0 * s).max(7.0),
+        weight: Weight::Semibold,
+        color: fade(Rgba::WHITE, a),
+        ..Default::default()
+    };
+    text(
+        out,
+        fw,
+        fh,
+        Rect::new(tx, rect.y + 1.0 * s, tw, line_height(&name_st)),
+        name.into(),
+        name_st.clone(),
+    );
+
+    // Meta follows the name: token total, or request count where the
+    // store carries no token columns, then estimate flag, staleness hint.
+    let mut meta = match r.requests {
+        Some(n) => format!("{n} requests"),
+        None => format!("{} tok", fmt_tokens(r.tokens)),
+    };
+    if r.estimated {
+        meta.push_str(" · est");
+    }
+    if let Some(last) = r.last_activity {
+        let age = now - last;
+        if age > 900 {
+            meta.push_str(" · ");
+            meta.push_str(&fmt_age(age));
+        }
+    }
+    let meta_st = TextStyle {
+        size: (9.5 * s).max(7.0),
+        color: fade(muted(), a),
+        ..Default::default()
+    };
+    let nx = tx + measure(name, &name_st) + 7.0 * s;
+    text(
+        out,
+        fw,
+        fh,
+        Rect::new(
+            nx,
+            rect.y + 3.0 * s,
+            (rect.max_x() - nx).max(0.0),
+            line_height(&meta_st),
+        ),
+        meta,
+        meta_st,
+    );
+
+    // Reset countdown, right-aligned on the identity line.
+    if let Some(secs) = primary.and_then(|w| w.secs_until_reset(now)) {
+        let cd_st = TextStyle {
+            size: (10.0 * s).max(7.0),
+            tabular: true,
+            align: Align::End,
+            color: fade(sev_text(sev), a),
             ..Default::default()
         };
-        out.push(Node::Text {
-            rect: put(
-                fw,
-                fh,
-                Rect::new(
-                    tx,
-                    card.y + h * 0.18 + name_lh + 1.0,
-                    tw.max(0.0),
-                    line_height(&sub_style),
-                ),
+        text(
+            out,
+            fw,
+            fh,
+            Rect::new(
+                rect.max_x() - 74.0 * s,
+                rect.y + 2.0 * s,
+                74.0 * s,
+                line_height(&cd_st),
             ),
-            text: sub_line(r, now),
-            style: sub_style,
-        });
+            fmt_countdown(secs),
+            cd_st,
+        );
+    }
 
-        // Weekly window: the thin capsule under the text block.
-        if let Some(w) = r.weekly.filter(|_| r.installed) {
-            let bar_y = card.max_y() - pad * 0.6 - METER_H;
-            let bar_w = tw.max(0.0);
-            out.push(Node::RoundRect {
-                rect: put(fw, fh, Rect::new(tx, bar_y, bar_w, METER_H)),
-                radii: CornerRadii::uniform(METER_H / 2.0),
-                fill: Rgba::rgba(1.0, 1.0, 1.0, 0.10),
-            });
-            let fw_w = bar_w * w.fraction();
-            if fw_w > 0.5 {
-                out.push(Node::RoundRect {
-                    rect: put(fw, fh, Rect::new(tx, bar_y, fw_w, METER_H)),
-                    radii: CornerRadii::uniform(METER_H / 2.0),
-                    fill: bar_color(w.tone()),
-                });
-            }
+    // Two short meters — no card chrome, no grid.
+    for (i, (label, win)) in wins.iter().enumerate() {
+        if label.is_empty() {
+            continue;
         }
-
-        let value_style = TextStyle {
-            size: 12.0 * scale.max(0.75),
+        let wy = rect.y + (20.0 + i as f32 * 16.0) * s;
+        let lab_st = TextStyle {
+            size: (9.5 * s).max(7.0),
+            color: fade(muted(), a),
+            ..Default::default()
+        };
+        text(
+            out,
+            fw,
+            fh,
+            Rect::new(tx, wy, 20.0 * s, line_height(&lab_st)),
+            (*label).into(),
+            lab_st,
+        );
+        let bar_x = tx + 24.0 * s;
+        let bar_w = (rect.max_x() - bar_x - 46.0 * s).max(8.0 * s);
+        let bar_h = 5.0 * s;
+        let (frac, tint) = win.map_or((0.0, Rgba::rgba(1.0, 1.0, 1.0, 0.08)), |w| {
+            (w.fraction(), bar_color(w.tone()))
+        });
+        out.push(Node::Bar {
+            rect: put(fw, fh, Rect::new(bar_x, wy + 4.0 * s, bar_w, bar_h)),
+            progress: frac,
+            track: fade(Rgba::rgba(1.0, 1.0, 1.0, 0.08), a),
+            fill: fade(tint, a),
+            radii: CornerRadii::uniform(bar_h * 0.5),
+        });
+        let pct_st = TextStyle {
+            size: (10.0 * s).max(7.0),
             weight: Weight::Semibold,
             tabular: true,
             align: Align::End,
-            color: if r.installed {
-                Rgba::WHITE
-            } else {
-                muted()
-            },
+            color: fade(sev_text(win.map_or(Severity::Ok, |w| w.tone())), a),
             ..Default::default()
         };
-        let value_lh = line_height(&value_style);
-        out.push(Node::Text {
-            rect: put(
-                fw,
-                fh,
-                Rect::new(
-                    card.max_x() - pad - VALUE_W,
-                    card.y + h * 0.18,
-                    VALUE_W,
-                    value_lh,
-                ),
+        text(
+            out,
+            fw,
+            fh,
+            Rect::new(
+                rect.max_x() - 42.0 * s,
+                wy - 1.0 * s,
+                42.0 * s,
+                line_height(&pct_st),
             ),
-            text: fmt_tokens(r.tokens),
-            style: value_style,
-        });
+            format!("{:.0}%", frac * 100.0),
+            pct_st,
+        );
+    }
+}
 
-        // The `est` badge: this number is our own block estimate, not a
-        // quota the runner reported, and it must not read as authoritative.
-        if r.estimated {
-            let bw = 24.0;
-            let bh = 14.0;
-            let by = card.y + h * 0.18 + value_lh + 1.0;
-            out.push(Node::RoundRect {
-                rect: put(
-                    fw,
-                    fh,
-                    Rect::new(card.max_x() - pad - bw, by, bw, bh),
-                ),
-                radii: CornerRadii::uniform(4.0),
-                fill: Rgba::rgba(1.0, 1.0, 1.0, 0.08),
-            });
-            let bs = TextStyle {
-                size: 8.0,
-                weight: Weight::Regular,
-                align: Align::Center,
-                color: muted(),
-                ..Default::default()
-            };
-            out.push(Node::Text {
-                rect: put(fw, fh, Rect::new(card.max_x() - pad - bw, by, bw, line_height(&bs))),
-                text: "est".into(),
-                style: bs,
-            });
+/// Live column: header, then a status dot, identity and elapsed per session.
+fn draw_live(
+    out: &mut Vec<Node>,
+    fw: f32,
+    fh: f32,
+    rect: Rect,
+    snap: &Snapshot,
+    s: f32,
+    off: f32,
+    bottom: f32,
+) {
+    let head_st = TextStyle {
+        size: (9.5 * s).max(7.0),
+        weight: Weight::Bold,
+        color: muted(),
+        ..Default::default()
+    };
+    text(
+        out,
+        fw,
+        fh,
+        Rect::new(rect.x, rect.y + 1.0 * s, rect.w, line_height(&head_st)),
+        "LIVE".into(),
+        head_st,
+    );
+    if !snap.sessions.is_empty() {
+        let count_st = TextStyle {
+            size: (9.5 * s).max(7.0),
+            tabular: true,
+            align: Align::End,
+            color: muted(),
+            ..Default::default()
+        };
+        text(
+            out,
+            fw,
+            fh,
+            Rect::new(
+                rect.max_x() - 30.0 * s,
+                rect.y + 1.0 * s,
+                30.0 * s,
+                line_height(&count_st),
+            ),
+            snap.sessions.len().to_string(),
+            count_st,
+        );
+    }
+
+    if snap.sessions.is_empty() {
+        let st = TextStyle {
+            size: (11.0 * s).max(7.0),
+            color: muted(),
+            ..Default::default()
+        };
+        text(
+            out,
+            fw,
+            fh,
+            Rect::new(rect.x, rect.y + 20.0 * s, rect.w, line_height(&st)),
+            "no live sessions".into(),
+            st,
+        );
+        return;
+    }
+
+    for (i, sess) in snap.sessions.iter().enumerate() {
+        let y = rect.y + (16.0 + i as f32 * LIVE_ROW) * s - off;
+        // A row leaving the viewport fades over its own height instead of
+        // popping in and out at the edge.
+        let row_h = 18.0 * s;
+        let top_edge = rect.y + 14.0 * s;
+        let vis = (y + row_h).min(bottom) - y.max(top_edge);
+        let a = (vis / row_h).clamp(0.0, 1.0);
+        if a <= 0.0 {
+            continue;
         }
+        let dot = 5.0 * s;
+        out.push(Node::RoundRect {
+            rect: put(fw, fh, Rect::new(rect.x, y + 5.0 * s, dot, dot)),
+            radii: CornerRadii::uniform(dot * 0.5),
+            fill: fade(status_color(&sess.status), a),
+        });
+        let tx = rect.x + 11.0 * s;
+        let el_st = TextStyle {
+            size: (9.0 * s).max(7.0),
+            tabular: true,
+            align: Align::End,
+            color: fade(muted(), a),
+            ..Default::default()
+        };
+        text(
+            out,
+            fw,
+            fh,
+            Rect::new(
+                rect.max_x() - 50.0 * s,
+                y + 1.0 * s,
+                50.0 * s,
+                line_height(&el_st),
+            ),
+            fmt_elapsed(sess.elapsed),
+            el_st,
+        );
+        let id_st = TextStyle {
+            size: (10.0 * s).max(7.0),
+            weight: Weight::Semibold,
+            color: fade(Rgba::WHITE, a),
+            ..Default::default()
+        };
+        text(
+            out,
+            fw,
+            fh,
+            Rect::new(tx, y, (rect.w - 63.0 * s).max(0.0), line_height(&id_st)),
+            format!("{} · {}", sess.agent, sess.project),
+            id_st,
+        );
+        let st_st = TextStyle {
+            size: (9.5 * s).max(7.0),
+            color: fade(status_color(&sess.status), a),
+            ..Default::default()
+        };
+        text(
+            out,
+            fw,
+            fh,
+            Rect::new(
+                tx,
+                y + 10.0 * s,
+                (rect.w - 63.0 * s).max(0.0),
+                line_height(&st_st),
+            ),
+            sess.status.label(),
+            st_st,
+        );
+    }
+}
+
+/// Build the Usage tab's nodes. Pure over the snapshot; `now` drives the
+/// reset countdowns and the staleness hint.
+#[must_use]
+pub fn build(fw: f32, fh: f32, top: f32, snap: &Snapshot, scroll: [f32; 2], now: i64) -> Vec<Node> {
+    let rows = snap.rows();
+    let l = layout(fw, fh, top, rows.len());
+    if l.s <= 0.0 {
+        return vec![];
+    }
+    let off = scroll[LEFT_COL]
+        .max(0.0)
+        .min(max_scroll(fw, fh, top, snap, LEFT_COL));
+    let live_off = scroll[LIVE_COL]
+        .max(0.0)
+        .min(max_scroll(fw, fh, top, snap, LIVE_COL));
+    let bottom = fh - FOOTER_BOTTOM_PAD;
+    let mut out = vec![];
+    for (r, rect) in rows.iter().zip(l.rows.iter()) {
+        let rect = Rect::new(rect.x, rect.y - off, rect.w, rect.h);
+        // Same edge treatment as the live column: a card fades over its own
+        // height near either edge instead of popping out at the clip test.
+        let zone = ROW_H * l.s;
+        let a = ((rect.y - l.left.y) / zone + 1.0)
+            .min((bottom - rect.max_y()) / zone + 1.0)
+            .clamp(0.0, 1.0);
+        if a <= 0.0 {
+            continue;
+        }
+        draw_runner(&mut out, fw, fh, rect, r, now, l.s, a);
+    }
+    if l.live.w > 0.0 {
+        draw_live(&mut out, fw, fh, l.live, snap, l.s, live_off, bottom);
     }
     out
+}
+
+/// The two scrollable columns: provider stack first, live list second.
+pub const LEFT_COL: usize = 0;
+/// See [`LEFT_COL`].
+pub const LIVE_COL: usize = 1;
+
+/// Which column a wheel event at window-space `x` belongs to.
+#[must_use]
+pub fn column_at(fw: f32, fh: f32, top: f32, snap: &Snapshot, x: f32) -> usize {
+    let l = layout(fw, fh, top, snap.rows().len());
+    if l.s > 0.0 && x >= l.live.x {
+        LIVE_COL
+    } else {
+        LEFT_COL
+    }
+}
+
+/// Largest useful wheel offset for one column, in logical px.
+#[must_use]
+pub fn max_scroll(fw: f32, fh: f32, top: f32, snap: &Snapshot, col: usize) -> f32 {
+    let l = layout(fw, fh, top, snap.rows().len());
+    if l.s <= 0.0 {
+        return 0.0;
+    }
+    let visible = (fh - FOOTER_BOTTOM_PAD - l.left.y).max(0.0);
+    if col == LIVE_COL {
+        // The LIVE header is pinned, so only the rows below it scroll.
+        let head = 16.0 * l.s;
+        let rows_h = snap.sessions.len() as f32 * LIVE_ROW * l.s;
+        return (rows_h - (visible - head).max(0.0)).max(0.0);
+    }
+    (l.left.h - visible).max(0.0)
+}
+
+/// The Usage tab content — pure builder over `services::usage::Snapshot`.
+#[must_use]
+pub fn content(
+    fw: f32,
+    fh: f32,
+    top: f32,
+    snap: &Snapshot,
+    scroll: [f32; 2],
+    now: i64,
+) -> Vec<Node> {
+    build(fw, fh, top, snap, scroll, now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::usage::{Window, DANGER, WARN};
+    use crate::services::usage::Session;
 
-    fn runner(name: &'static str, tokens: u64, limit: u64) -> Runner {
-        Runner {
-            name,
-            tokens,
-            limit: Some(limit),
-            installed: true,
-            files: 1,
-            reported: None,
-            weekly: None,
-            estimated: false,
-            last_activity: None,
-        }
-    }
-
-    fn window(used: f32, reset_in: i64, now: i64) -> Window {
+    fn win(used: f32) -> Window {
         Window {
             used_percent: used,
             window_minutes: 300,
-            resets_at: Some(now + reset_in),
+            resets_at: Some(2_000),
         }
     }
 
-    fn texts(nodes: &[Node]) -> Vec<String> {
-        nodes
-            .iter()
-            .filter_map(|n| match n {
-                Node::Text { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .collect()
+    fn snap() -> Snapshot {
+        let mut s = Snapshot::default();
+        s.claude = Runner {
+            name: "Claude Code",
+            installed: true,
+            tokens: 4_200_000,
+            reported: Some(win(66.0)),
+            weekly: Some(win(90.0)),
+            ..Default::default()
+        };
+        s.codex = Runner {
+            name: "Codex",
+            installed: true,
+            ..Default::default()
+        };
+        s.sessions.push(Session {
+            agent: "Claude",
+            project: "Arc".into(),
+            branch: "main".into(),
+            status: Status::Tool("Bash".into()),
+            elapsed: 73,
+        });
+        s
     }
 
     #[test]
-    fn rows_are_stacked_and_do_not_overlap() {
-        let snap = Snapshot {
-            claude: runner("Claude Code", 500_000, 1_000_000),
-            codex: runner("Codex", 950_000, 1_000_000),
-        };
-        let nodes = content(400.0, 600.0, 100.0, &snap, 0);
-        let cards: Vec<Rect> = nodes
+    fn columns_and_rows_never_overlap() {
+        let l = layout(640.0, 248.0, 56.0, 2);
+        assert!(l.left.max_x() < l.live.x);
+        assert!(l.rows[0].max_y() < l.rows[1].y);
+        assert!(l.live.max_y() <= 248.0 - FOOTER_BOTTOM_PAD);
+        assert!(l
+            .rows
             .iter()
-            .filter_map(|n| match n {
-                Node::RoundRect { rect, radii, .. } if radii.top_left == crate::ui::ROW_RADIUS => {
-                    Some(*rect)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(cards.len(), 2, "one card per runner");
-        assert!(cards[1].y > cards[0].max_y(), "rows must not overlap");
+            .all(|r| r.max_y() <= 248.0 - FOOTER_BOTTOM_PAD));
     }
 
     #[test]
-    fn ring_drains_with_the_window_and_shows_used_percent() {
-        let now = 1_700_000_000;
-        let mut r = runner("Codex", 1_000, 1_000);
-        r.reported = Some(window(75.0, 3600, now));
-        let snap = Snapshot {
-            claude: Runner::default(),
-            codex: r,
-        };
-        let nodes = content(400.0, 600.0, 100.0, &snap, now);
-        let arcs: Vec<f32> = nodes
+    fn ring_uses_reported_fraction_and_alert_color() {
+        let nodes = build(640.0, 248.0, 56.0, &snap(), [0.0; 2], 1_000);
+        let arcs: Vec<_> = nodes
             .iter()
-            .filter_map(|n| match n {
-                Node::Arc { progress, .. } => Some(*progress),
-                _ => None,
+            .filter(|n| matches!(n, Node::Arc { progress, .. } if *progress > 0.0))
+            .collect();
+        assert_eq!(arcs.len(), 1, "one runner reports a window");
+        match arcs[0] {
+            Node::Arc { progress, fill, .. } => {
+                assert!((*progress - 0.66).abs() < 0.001);
+                assert_eq!(*fill, bar_color(Severity::Warn));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn live_rows_scroll_inside_the_body() {
+        let mut s = snap();
+        s.sessions = (0..12)
+            .map(|i| Session {
+                agent: "Claude",
+                project: format!("p{i}"),
+                branch: "main".into(),
+                status: Status::Waiting,
+                elapsed: i,
             })
             .collect();
-        assert_eq!(arcs.len(), 1);
-        assert!((arcs[0] - 0.25).abs() < 1e-5, "ring shows remaining 25%");
-        let t = texts(&nodes);
-        assert!(t.iter().any(|s| s == "75"), "number is used percent: {t:?}");
+        let max = max_scroll(640.0, 248.0, 56.0, &s, LIVE_COL);
+        assert!(max > 0.0, "twelve sessions overflow the live column");
+        assert_eq!(
+            max_scroll(640.0, 248.0, 56.0, &s, LEFT_COL),
+            0.0,
+            "two runner rows fit: the left column has nothing to scroll"
+        );
+        let bottom = 248.0 - FOOTER_BOTTOM_PAD;
+        for scroll in [0.0, max] {
+            let nodes = build(640.0, 248.0, 56.0, &s, [0.0, scroll], 1_000);
+            for n in &nodes {
+                let r = match n {
+                    Node::Text { rect, .. } | Node::Bar { rect, .. } | Node::Arc { rect, .. } => {
+                        *rect
+                    }
+                    Node::RoundRect { rect, .. } => *rect,
+                    _ => continue,
+                };
+                // Edge rows fade out instead of popping, so a rect may
+                // graze the dock — but only at reduced alpha.
+                let faded = match n {
+                    Node::Text { style, .. } => style.color.a < 1.0,
+                    Node::RoundRect { fill, .. } => fill.a < 1.0,
+                    Node::Arc { fill, .. } => fill.a < 1.0,
+                    _ => false,
+                };
+                assert!(
+                    r.max_y() <= bottom + 0.01 || faded,
+                    "unfaded content ran into the dock"
+                );
+            }
+        }
+        let top = build(640.0, 248.0, 56.0, &s, [0.0; 2], 1_000);
         assert!(
-            t.iter().any(|s| s.contains("resets in 1h")),
-            "countdown present: {t:?}"
+            top.iter()
+                .any(|n| matches!(n, Node::Text { text, .. } if text == "Claude · p0")),
+            "first session visible at rest"
+        );
+        let nodes = build(640.0, 248.0, 56.0, &s, [0.0, max], 1_000);
+        assert!(
+            nodes
+                .iter()
+                .any(|n| matches!(n, Node::Text { text, .. } if text == "Claude · p11")),
+            "last session reachable by scrolling"
         );
     }
 
     #[test]
-    fn missing_quota_still_draws_the_row() {
-        let snap = Snapshot {
-            claude: runner("Claude Code", 10, 100),
-            codex: Runner::default(),
-        };
-        // rows() hides the absent Codex runner; Claude still draws its row.
-        let t = texts(&content(400.0, 600.0, 100.0, &snap, 0));
-        assert!(t.iter().any(|s| s == "Claude Code"));
-        assert!(t.iter().any(|s| s.contains("no quota data")));
-    }
-
-    #[test]
-    fn installed_runner_without_data_draws_a_full_ring() {
-        let snap = Snapshot {
-            claude: runner("Claude Code", 10, 100),
-            codex: Runner::default(),
-        };
-        let arcs: Vec<f32> = content(400.0, 600.0, 100.0, &snap, 0)
+    fn empty_snapshot_draws_no_chart_grid() {
+        let nodes = build(640.0, 248.0, 56.0, &Snapshot::default(), [0.0; 2], 1_000);
+        assert!(nodes.iter().all(|n| !matches!(n, Node::Bar { .. })));
+        assert!(nodes
             .iter()
-            .filter_map(|n| match n {
-                Node::Arc { progress, .. } => Some(*progress),
-                _ => None,
-            })
-            .collect();
-        // No reported window means 100% of the window remains.
-        assert_eq!(arcs, vec![1.0], "no data = full ring, not empty");
+            .any(|n| matches!(n, Node::Text { text, .. } if text == "no live sessions")));
     }
 
     #[test]
-    fn token_formatting_matches_the_reference() {
-        assert_eq!(fmt_tokens(900), "900");
-        assert_eq!(fmt_tokens(1_500), "1K");
-        assert_eq!(fmt_tokens(1_200_000), "1.2M");
-    }
-
-    #[test]
-    fn bar_bands_are_ordered() {
-        let snap = Snapshot {
-            claude: runner("Claude Code", (WARN as f64 * 100.0) as u64, 100),
-            codex: runner("Codex", (DANGER as f64 * 100.0) as u64, 100),
-        };
-        assert_eq!(snap.claude.severity(), Severity::Warn);
-        assert_eq!(snap.codex.severity(), Severity::Danger);
-    }
-
-    #[test]
-    fn zero_height_frame_draws_nothing() {
-        let snap = Snapshot {
-            claude: runner("Claude Code", 1, 100),
-            codex: runner("Codex", 1, 100),
-        };
-        assert!(content(400.0, 0.0, 0.0, &snap, 0).is_empty());
+    fn tiny_frames_degrade_to_nothing() {
+        assert!(build(0.0, 0.0, 56.0, &snap(), [0.0; 2], 1_000).is_empty());
+        let nodes = build(200.0, 150.0, 56.0, &snap(), [0.0; 2], 1_000);
+        assert!(!nodes.is_empty());
+        for n in &nodes {
+            let r = match n {
+                Node::Text { rect, .. } | Node::Bar { rect, .. } | Node::Arc { rect, .. } => *rect,
+                Node::RoundRect { rect, .. } => *rect,
+                _ => continue,
+            };
+            assert!(r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite());
+        }
     }
 }
