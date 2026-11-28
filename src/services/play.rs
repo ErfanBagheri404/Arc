@@ -39,18 +39,59 @@ fn spotify(q: &str) -> bool {
         log::warn!("play: Spotify UI did not load");
         return false;
     }
+    // From here on Spotify is up and owns the request: a failed search must
+    // not fall through to the Streamify handoff and open a second player.
     if !spotify_type_search(hwnd, q) {
         log::warn!("play: Spotify search box never took {q:?}");
-        return false;
+        return true;
     }
     if !spotify_results(hwnd, q, 5_000) {
         log::warn!("play: no Spotify result for {q:?}");
-        return false;
+        return true;
     }
     // Spotify's own shortcut: Shift+Enter plays the top result without
-    // leaving quick search.
-    input::chord(&[0x10], 0x0D);
+    // leaving quick search. A slow paint can drop the first one, so check the
+    // player bar and retry once instead of trusting the keystroke.
+    for attempt in 1..=2 {
+        input::chord(&[0x10], 0x0D);
+        if wait_until(2_500, || spotify_playing(hwnd) == Some(true)) {
+            return true;
+        }
+        log::warn!("play: Shift+Enter did not start {q:?} (attempt {attempt})");
+    }
     true
+}
+
+/// Whether Spotify's transport shows Pause (playing) or Play (paused). The
+/// quick-search overlay has neither, so this only answers once a track owns
+/// the bar.
+fn spotify_playing(hwnd: isize) -> Option<bool> {
+    use windows::Win32::UI::Accessibility::*;
+    with_root(hwnd, |automation, root| unsafe {
+        let all = root
+            .FindAll(TreeScope_Descendants, &automation.CreateTrueCondition().ok()?)
+            .ok()?;
+        let bottom = root.CurrentBoundingRectangle().ok()?.bottom - 120;
+        for i in 0..all.Length().unwrap_or(0) {
+            let Ok(element) = all.GetElement(i) else {
+                continue;
+            };
+            let Ok(name) = element.CurrentName() else {
+                continue;
+            };
+            let name = name.to_string();
+            if name != "Play" && name != "Pause" {
+                continue;
+            }
+            let Ok(rect) = element.CurrentBoundingRectangle() else {
+                continue;
+            };
+            if rect.top >= bottom {
+                return Some(name == "Pause");
+            }
+        }
+        None
+    })
 }
 
 /// Focus Spotify's quick search and replace the box's text with `q`. False
@@ -148,32 +189,51 @@ fn spotify_search_value(hwnd: isize) -> Option<String> {
 
 /// Names of the visible "Play …" row buttons. The left rail keeps the old
 /// page's cards, so anything there is skipped.
-fn spotify_play_names(hwnd: isize) -> Vec<String> {
+fn spotify_rows(hwnd: isize) -> Vec<String> {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
-        TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+        TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_ListItemControlTypeId,
     };
     let mut found = Vec::new();
     with_root(hwnd, |automation, root| unsafe {
         let condition = automation
             .CreatePropertyCondition(
                 UIA_ControlTypePropertyId,
-                &VARIANT::from(UIA_ButtonControlTypeId.0),
+                &VARIANT::from(UIA_ListItemControlTypeId.0),
             )
             .ok()?;
-        let buttons = root.FindAll(TreeScope_Descendants, &condition).ok()?;
-        for i in 0..buttons.Length().unwrap_or(0) {
-            let Ok(button) = buttons.GetElement(i) else {
+        let rows = root.FindAll(TreeScope_Descendants, &condition).ok()?;
+        let walker = automation.RawViewWalker().ok()?;
+        for i in 0..rows.Length().unwrap_or(0) {
+            let Ok(row) = rows.GetElement(i) else {
                 continue;
             };
-            let Ok(name) = button.CurrentName() else {
+            let Ok(name) = row.CurrentName() else {
                 continue;
             };
             let name = name.to_string();
-            let right = button
-                .CurrentBoundingRectangle()
-                .is_ok_and(|r| r.left > 240);
-            if name.starts_with("Play ") && right {
+            if name.is_empty() {
+                continue;
+            }
+            // Only rows inside the quick-search overlay count. The page under
+            // it keeps its own list items ("Recents", home cards) with names
+            // that can match the query before any result has arrived.
+            let mut node = row.clone();
+            let mut in_overlay = false;
+            for _ in 0..5 {
+                let Ok(parent) = walker.GetParentElement(&node) else {
+                    break;
+                };
+                if parent
+                    .CurrentName()
+                    .is_ok_and(|p| p.to_string().eq_ignore_ascii_case("Search"))
+                {
+                    in_overlay = true;
+                    break;
+                }
+                node = parent;
+            }
+            if in_overlay {
                 found.push(name);
             }
         }
@@ -182,23 +242,24 @@ fn spotify_play_names(hwnd: isize) -> Vec<String> {
     found
 }
 
-/// Wait for a play button matching every query word: Spotify only builds
+/// Wait for a quick-search row matching every query word: Spotify only builds
 /// result rows once the search lands.
 fn spotify_results(hwnd: isize, q: &str, max_ms: u64) -> bool {
     let tokens = query_tokens(q);
     if tokens.is_empty() {
         return false;
     }
+    // One shared word is enough: the planner may say "Queen Bohemian
+    // Rhapsody" while the row is just the track title. This only gates on the
+    // results being fresh — Shift+Enter always plays the top row.
     wait_until(max_ms, || {
-        spotify_play_names(hwnd)
+        spotify_rows(hwnd)
             .iter()
-            .any(|name| play_name_matches(name, &tokens))
+            .any(|name| {
+                let name = name.to_lowercase();
+                tokens.iter().any(|token| name.contains(token))
+            })
     })
-}
-
-fn play_name_matches(name: &str, tokens: &[String]) -> bool {
-    let rest = name.trim_start_matches("Play ").to_lowercase();
-    tokens.iter().all(|token| rest.contains(token))
 }
 
 fn query_tokens(q: &str) -> Vec<String> {
@@ -333,6 +394,103 @@ mod tests {
             link("Daft Punk & Pharrell"),
             "streamify-desktop://play?q=Daft%20Punk%20%26%20Pharrell"
         );
+    }
+
+
+    /// Text of Spotify's bottom bar, e.g. "No Surprises by Radiohead".
+    fn now_playing(hwnd: isize) -> String {
+        use windows::Win32::UI::Accessibility::*;
+        super::with_root(hwnd, |automation, root| unsafe {
+            let all = root
+                .FindAll(
+                    TreeScope_Descendants,
+                    &automation.CreateTrueCondition().ok()?,
+                )
+                .ok()?;
+            for i in 0..all.Length().unwrap_or(0) {
+                let Ok(element) = all.GetElement(i) else {
+                    continue;
+                };
+                let Ok(name) = element.CurrentName() else {
+                    continue;
+                };
+                if let Some(rest) = name.to_string().strip_prefix("Now playing: ") {
+                    return Some(rest.to_string());
+                }
+            }
+            None
+        })
+        .unwrap_or_default()
+    }
+
+    /// Live: different songs, each paused before the run so a leftover track
+    /// cannot satisfy the assertion. The last entry repeats the first one: a
+    /// warm search must still land. Run with
+    /// `cargo test spotify_plays_several_songs -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "launches Spotify and plays"]
+    fn spotify_plays_several_songs() {
+        let (hwnd, _) = super::spotify_window().expect("window");
+        for (q, key) in [
+            ("blinding lights", "blinding"),
+            ("no surprises radiohead", "surprises"),
+            ("queen bohemian rhapsody", "bohemian"),
+            ("blinding lights", "blinding"),
+        ] {
+            // Pause from the keyboard: no clicks, and the next assert cannot
+            // pass on the previous track.
+            crate::platform::input::focus(hwnd);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            crate::platform::input::chord(&[], 0x1B);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if super::spotify_playing(hwnd) == Some(true) {
+                crate::platform::input::chord(&[], 0x20);
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            }
+            assert_eq!(
+                super::spotify_playing(hwnd),
+                Some(false),
+                "could not pause before {q:?}"
+            );
+            assert!(super::spotify(q), "spotify refused {q:?}");
+            assert!(
+                super::wait_until(6_000, || super::spotify_playing(hwnd) == Some(true)),
+                "not playing {q:?}"
+            );
+            assert!(
+                super::wait_until(6_000, || {
+                    now_playing(hwnd).to_lowercase().contains(key)
+                }),
+                "bar does not show {key:?} for {q:?} (bar {:?})",
+                now_playing(hwnd)
+            );
+            eprintln!("played {q:?} -> {:?}", now_playing(hwnd));
+        }
+    }
+
+    /// Live: a query with no Spotify result must leave the player alone and
+    /// must not fall through to the Streamify handoff. Run with
+    /// `cargo test spotify_no_result_does_not_play -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "launches Spotify"]
+    fn spotify_no_result_does_not_play() {
+        let (hwnd, _) = super::spotify_window().expect("window");
+        crate::platform::input::focus(hwnd);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        crate::platform::input::chord(&[], 0x1B);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if super::spotify_playing(hwnd) == Some(true) {
+            crate::platform::input::chord(&[], 0x20);
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
+        assert_eq!(super::spotify_playing(hwnd), Some(false), "could not pause");
+        let before = now_playing(hwnd);
+        assert!(super::spotify("zzzqqqxywv"));
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert_eq!(super::spotify_playing(hwnd), Some(false), "gibberish played");
+        assert_eq!(now_playing(hwnd), before, "bar changed");
+        crate::platform::input::chord(&[], 0x1B);
+        eprintln!("no result -> nothing played, no handoff");
     }
 
     /// Live smoke test: search Spotify and play the top result. Run with

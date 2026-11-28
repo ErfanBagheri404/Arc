@@ -196,6 +196,12 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                     last_art = None;
                     last_lyrics = None;
                 }
+                // Publish the read before artwork and lyrics: both fetch over
+                // the network, and holding the new title back until they
+                // finish leaves the pill on the previous track for seconds.
+                if let Ok(mut guard) = state.lock() {
+                    *guard = snapshot.clone();
+                }
                 if snapshot.art.is_none() {
                     // Retry until the cover actually arrives; a session that
                     // publishes its title before its thumbnail stream must not be
@@ -500,7 +506,7 @@ pub(crate) fn parse_lrc(src: &str) -> Vec<LyricLine> {
 
 /// Percent-encode a query value: unreserved bytes pass, everything else
 /// becomes `%XX` over its UTF-8 bytes.
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -542,6 +548,7 @@ mod tests {
         };
         assert_eq!(state.progress(), None);
     }
+
 
     #[test]
     fn has_session_needs_a_title_or_source() {
