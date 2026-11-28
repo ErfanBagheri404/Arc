@@ -47,9 +47,9 @@ pub fn row_rect(fw: f32, top: f32) -> Rect {
 }
 
 /// The dashed drop zone, after the Camera tile.
-pub fn zone_rect(fw: f32, top: f32, cam_aspect: f32) -> Rect {
+pub fn zone_rect(fw: f32, top: f32) -> Rect {
     let row = row_rect(fw, top);
-    let cam = camera_rect(fw, top, cam_aspect);
+    let cam = camera_rect(fw, top);
     let x = cam.x + cam.w + ZONE_GAP;
     let right = row.x + row.w;
     Rect::new(x, row.y, (right - x).max(0.0), row.h)
@@ -61,32 +61,18 @@ pub fn zone_rect(fw: f32, top: f32, cam_aspect: f32) -> Rect {
 /// toggle on narrow frames, and a shelf tile can show the live frame
 /// itself instead of a status word.
 ///
-/// The tile keeps the feed's own shape: full row height, width taken from
-/// the feed's aspect, so the picture is neither cropped nor stretched.
-pub fn camera_rect(fw: f32, top: f32, aspect: f32) -> Rect {
+/// A fixed square, whatever the feed's shape: the frame is cover-cropped
+/// into it, so the tile stays put when the camera changes resolution.
+pub fn camera_rect(fw: f32, top: f32) -> Rect {
     let row = row_rect(fw, top);
-    let aspect = if aspect.is_finite() && aspect > 0.0 {
-        aspect.clamp(0.6, 2.4)
-    } else {
-        1.0
-    };
-    let w = (SEND_TILE * aspect).min(row.w * 0.5);
-    Rect::new(row.x, row.y, w, SEND_TILE)
-}
-
-/// `(w, h)` as an aspect ratio; 1.0 when the size is still unknown.
-pub fn aspect_of(size: (usize, usize)) -> f32 {
-    match size {
-        (w, h) if w > 0 && h > 0 => w as f32 / h as f32,
-        _ => 1.0,
-    }
+    Rect::new(row.x, row.y, SEND_TILE, SEND_TILE)
 }
 
 /// Each thumbnail's rect inside the zone, in item order. Drawing and
 /// hit-testing both read this, so a click can never land on a different item
 /// than the one drawn.
-pub fn thumb_rects(fw: f32, top: f32, count: usize, cam_aspect: f32) -> Vec<Rect> {
-    let zone = zone_rect(fw, top, cam_aspect);
+pub fn thumb_rects(fw: f32, top: f32, count: usize) -> Vec<Rect> {
+    let zone = zone_rect(fw, top);
     let cols = (((zone.w - 24.0 + THUMB_GAP) / (THUMB + THUMB_GAP)).floor() as usize).max(1);
     (0..count)
         .map(|i| {
@@ -158,19 +144,17 @@ pub fn content(
     // one sitting in place. Anything past 1 is the overshoot of the pop.
     pop: &[f32],
     camera: crate::ui::CameraState,
-    camera_size: (usize, usize),
     frame: Option<&std::sync::Arc<Vec<u8>>>,
 ) -> Vec<Node> {
     let mut out = Vec::new();
-    let aspect = aspect_of(camera_size);
-    let zone = zone_rect(fw, top, aspect);
-    let cam = camera_rect(fw, top, aspect);
+    let zone = zone_rect(fw, top);
+    let cam = camera_rect(fw, top);
     let cam_style = TextStyle::numeric(11.0);
     let cam_lh = line_height(&cam_style);
     let label_y = cam.y + cam.h - cam_lh - 9.0;
 
-    // Camera tile: the live frame in the whole tile, its glyph and label
-    // otherwise. Tile and feed share an aspect, so nothing is cropped.
+    // Camera tile: a fixed square. The renderer centre-crops the 16:9 feed
+    // into it, so the frame keeps its proportions and fills the tile.
     out.push(Node::RoundRect {
         rect: put(fw, fh, cam),
         radii: CornerRadii::uniform(16.0),
@@ -299,7 +283,7 @@ pub fn content(
 
     let th = line_height(&TextStyle::numeric(10.0));
     let total = items.len() + clips.len();
-    let rects = thumb_rects(fw, top, total, aspect);
+    let rects = thumb_rects(fw, top, total);
     for (i, (item, base)) in items.iter().zip(rects.iter().copied()).enumerate() {
         let hot = hover == Some(i);
         // A tile that just landed bubbles in: it grows about its own centre
@@ -470,16 +454,8 @@ fn ring(r: Rect) -> Vec<Node> {
 
 /// What panel-space `(x, y)` hits: a thumbnail's index (files first, then
 /// `clips` entries).
-pub fn tile_at(
-    fw: f32,
-    top: f32,
-    items: &[Item],
-    clips: usize,
-    x: f32,
-    y: f32,
-    cam_aspect: f32,
-) -> Option<usize> {
-    thumb_rects(fw, top, items.len() + clips, cam_aspect)
+pub fn tile_at(fw: f32, top: f32, items: &[Item], clips: usize, x: f32, y: f32) -> Option<usize> {
+    thumb_rects(fw, top, items.len() + clips)
         .iter()
         .position(|r| r.contains(x, y))
 }
@@ -506,19 +482,11 @@ impl Hit {
 }
 
 /// The same geometry as [`tile_at`], resolved to what to act on.
-pub fn click(
-    fw: f32,
-    top: f32,
-    items: &[Item],
-    clips: usize,
-    x: f32,
-    y: f32,
-    cam_aspect: f32,
-) -> Option<Hit> {
-    if camera_rect(fw, top, cam_aspect).contains(x, y) {
+pub fn click(fw: f32, top: f32, items: &[Item], clips: usize, x: f32, y: f32) -> Option<Hit> {
+    if camera_rect(fw, top).contains(x, y) {
         return Some(Hit::Camera);
     }
-    let hit = tile_at(fw, top, items, clips, x, y, cam_aspect)?;
+    let hit = tile_at(fw, top, items, clips, x, y)?;
     Some(Hit::Tile(hit))
 }
 
@@ -554,7 +522,6 @@ mod tests {
             None,
             &[],
             crate::ui::CameraState::Off,
-            (400, 400),
             None,
         );
         assert!(nodes.iter().any(|n| matches!(
@@ -573,10 +540,10 @@ mod tests {
 
     #[test]
     fn thumbnails_flow_left_to_right_inside_the_zone() {
-        let rects = thumb_rects(400.0, 0.0, 9, 1.0);
+        let rects = thumb_rects(400.0, 0.0, 9);
         assert!(rects[0].x < rects[1].x, "same row, to the right");
         assert!(rects[9 - 1].y >= rects[0].y);
-        let zone = zone_rect(400.0, 0.0, 1.0);
+        let zone = zone_rect(400.0, 0.0);
         assert!(rects
             .iter()
             .all(|r| r.x >= zone.x && r.x + r.w <= zone.x + zone.w));
@@ -593,7 +560,6 @@ mod tests {
             None,
             &[],
             crate::ui::CameraState::Off,
-            (400, 400),
             None,
         );
         let images = nodes
@@ -617,7 +583,6 @@ mod tests {
             None,
             &[],
             crate::ui::CameraState::Off,
-            (400, 400),
             None,
         );
         let art = nodes
@@ -627,7 +592,7 @@ mod tests {
                 _ => None,
             })
             .expect("a thumbnail");
-        let tile = thumb_rects(400.0, 0.0, 1, 1.0)[0];
+        let tile = thumb_rects(400.0, 0.0, 1)[0];
         assert!((art.w - tile.w).abs() < 0.01, "fills the tile's width");
         assert!(
             (art.w / art.h - 16.0 / 9.0).abs() < 0.01,
@@ -639,24 +604,24 @@ mod tests {
     #[test]
     fn thumbnails_are_hit_tested_by_position() {
         let items = vec![item("a.png", true), item("b.png", true)];
-        let r = thumb_rects(400.0, 0.0, 2, 1.0)[1];
+        let r = thumb_rects(400.0, 0.0, 2)[1];
         assert_eq!(
-            tile_at(400.0, 0.0, &items, 0, r.x + 2.0, r.y + 2.0, 1.0),
+            tile_at(400.0, 0.0, &items, 0, r.x + 2.0, r.y + 2.0),
             Some(1)
         );
-        assert_eq!(tile_at(400.0, 0.0, &items, 0, -5.0, -5.0, 1.0), None);
+        assert_eq!(tile_at(400.0, 0.0, &items, 0, -5.0, -5.0), None);
     }
 
     #[test]
     fn click_resolves_thumbnails_and_camera() {
         let items = vec![item("a.png", true), item("b.png", true)];
         let clips = 1; // a clipboard tile sits past the pinned files
-        let r = thumb_rects(400.0, 0.0, 3, 1.0)[2];
+        let r = thumb_rects(400.0, 0.0, 3)[2];
         assert_eq!(
-            click(400.0, 0.0, &items, clips, r.x + 2.0, r.y + 2.0, 1.0),
+            click(400.0, 0.0, &items, clips, r.x + 2.0, r.y + 2.0),
             Some(Hit::Tile(2))
         );
-        assert_eq!(click(400.0, 0.0, &items, clips, -5.0, -5.0, 1.0), None);
+        assert_eq!(click(400.0, 0.0, &items, clips, -5.0, -5.0), None);
         assert_eq!(Hit::Tile(2).index(), 2);
     }
 
@@ -672,7 +637,6 @@ mod tests {
             None,
             &[],
             crate::ui::CameraState::Off,
-            (400, 400),
             None,
         );
         let hot = content(
@@ -684,11 +648,10 @@ mod tests {
             Some(1),
             &[],
             crate::ui::CameraState::Off,
-            (400, 400),
             None,
         );
         assert!(hot.len() > cold.len(), "hover adds a halo and a rim");
-        let base = thumb_rects(400.0, 0.0, 2, 1.0)[1];
+        let base = thumb_rects(400.0, 0.0, 2)[1];
         let moved = hot.iter().filter_map(|n| match n {
             Node::RoundRect { rect, .. } => Some(*rect),
             _ => None,
@@ -724,7 +687,6 @@ mod tests {
             None,
             &[],
             crate::ui::CameraState::Off,
-            (400, 400),
             None,
         );
         let label = nodes
@@ -760,7 +722,6 @@ mod tests {
             None,
             &[0.0],
             crate::ui::CameraState::Off,
-            (400, 400),
             None,
         );
         // Not surfaced yet: the tile is not in the scene at all.
@@ -776,7 +737,6 @@ mod tests {
             None,
             &[1.0],
             crate::ui::CameraState::Off,
-            (400, 400),
             None,
         );
         assert!(landed
@@ -786,40 +746,24 @@ mod tests {
 
     #[test]
     fn the_camera_tile_sits_at_the_row_left_end_and_claims_its_click() {
-        let cam = camera_rect(400.0, 0.0, 1.0);
-        let zone = zone_rect(400.0, 0.0, 1.0);
+        let cam = camera_rect(400.0, 0.0);
+        let zone = zone_rect(400.0, 0.0);
         assert!(
             cam.x + cam.w <= zone.x,
             "the drop zone starts after the camera tile"
         );
         assert_eq!(
-            click(
-                400.0,
-                0.0,
-                &[],
-                0,
-                cam.x + cam.w * 0.5,
-                cam.y + cam.h * 0.5,
-                1.0
-            ),
+            click(400.0, 0.0, &[], 0, cam.x + cam.w * 0.5, cam.y + cam.h * 0.5,),
             Some(Hit::Camera)
         );
         assert_eq!(Hit::Camera.index(), usize::MAX, "no hover lift");
     }
 
     #[test]
-    fn the_camera_tile_keeps_the_feeds_own_ratio() {
-        let wide = camera_rect(400.0, 0.0, 16.0 / 9.0);
-        let tall = camera_rect(400.0, 0.0, 3.0 / 4.0);
-        assert!((wide.w / wide.h - 16.0 / 9.0).abs() < 0.01);
-        assert!((tall.w / tall.h - 0.75).abs() < 0.01);
-        assert_eq!(wide.h, row_rect(400.0, 0.0).h, "the feed fills the row");
-        assert_eq!(
-            aspect_of((1280, 720)),
-            1280.0 / 720.0,
-            "the size sets the shape"
-        );
-        assert_eq!(camera_rect(400.0, 0.0, aspect_of((0, 0))).w, SEND_TILE);
+    fn the_camera_tile_is_a_fixed_square_whatever_the_feed_shape() {
+        let cam = camera_rect(400.0, 0.0);
+        assert_eq!((cam.w, cam.h), (SEND_TILE, SEND_TILE));
+        assert_eq!(cam.h, row_rect(400.0, 0.0).h, "the tile fills the row");
     }
 
     #[test]
@@ -833,7 +777,6 @@ mod tests {
             None,
             &[],
             crate::ui::CameraState::Live,
-            (400, 400),
             Some(&std::sync::Arc::new(vec![0u8; 8])),
         );
         assert!(live.iter().any(|n| matches!(n, Node::Frame { .. })));
@@ -858,7 +801,6 @@ mod tests {
             None,
             &[],
             crate::ui::CameraState::Off,
-            (400, 400),
             None,
         );
         assert!(off
