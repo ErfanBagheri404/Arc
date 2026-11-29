@@ -297,6 +297,9 @@ pub struct ViewState {
     /// `art_prev` is `None` at rest; the app owns the spring.
     pub art_prev: Option<u64>,
     pub art_t: f32,
+    /// The outgoing cover accent while the colour morphs with the art. The
+    /// app holds this; `build` only sees `media.accent` already blended.
+    pub accent_prev: Option<crate::core::geom::Rgba>,
     /// Settings-sheet toggle knob positions (pet / clip / accent), 0..1,
     /// stepped from the app's springs each frame.
     pub knob_t: [f32; 3],
@@ -824,6 +827,22 @@ pub const BODY_ALPHA: f32 = 1.0;
 /// spring so the tint arrives with the panel, never on the collapsed pill.
 pub const MEDIA_TINT: f32 = 0.18;
 
+/// Extra cover accent at the top of the open media panel, fading to clear at
+/// the bottom: the body reads as a wash with depth, not one solid light.
+/// Rides the same `open` gate as `MEDIA_TINT` so the pill stays plain.
+pub const MEDIA_GRADIENT: f32 = 0.16;
+
+/// Where the cover colour sits on its crossfade: `k` is the art spring's
+/// 0..1 progress, so colour and cover morph together.
+pub fn blend_accent(prev: Rgba, cur: Rgba, k: f32) -> Rgba {
+    let k = k.clamp(0.0, 1.0);
+    Rgba::rgb(
+        prev.r + (cur.r - prev.r) * k,
+        prev.g + (cur.g - prev.g) * k,
+        prev.b + (cur.b - prev.b) * k,
+    )
+}
+
 /// Build one frame. Pure: same input, same output.
 pub fn build(state: &ViewState) -> Frame {
     let (fw, fh) = (state.island_width, state.island_height);
@@ -906,6 +925,23 @@ pub fn build(state: &ViewState) -> Frame {
             size: (fw, fh),
             scene,
         };
+    }
+
+    // 1a. Media depth: over the flat wash, the cover colour pools at the top
+    //     of the panel and fades out toward the bottom. Same `open` gate as
+    //     the wash, so the collapsed pill keeps its plain body.
+    if state.active_tab == MEDIA_TAB {
+        if let Some(accent) = state.media.accent {
+            let k = MEDIA_GRADIENT * open;
+            if k > 0.0 {
+                scene.push(Node::GradientFill {
+                    rect: frame,
+                    radii: body_radii,
+                    angle: std::f32::consts::FRAC_PI_2,
+                    colors: vec![layout::fade(accent, k), Rgba::TRANSPARENT],
+                });
+            }
+        }
     }
 
     // 1b. Aurora edge: lit for the whole wake/listen run, following the same
@@ -2682,6 +2718,51 @@ mod tests {
             plain,
             "collapsed pill keeps the plain body"
         );
+    }
+
+    #[test]
+    fn media_panel_pools_the_cover_colour_at_the_top() {
+        let accent = Rgba::rgb(0.9, 0.1, 0.2);
+        let gradient = |v: &ViewState| {
+            build(v).scene.nodes.iter().find_map(|n| match n {
+                Node::GradientFill { colors, angle, .. } => {
+                    Some((colors.clone(), *angle))
+                }
+                _ => None,
+            })
+        };
+
+        // Open panel: full accent at the top, clear at the bottom, top-to-bottom.
+        let mut open = view(MEDIA_TAB, None);
+        open.media.accent = Some(accent);
+        let (colors, angle) =
+            gradient(&open).expect("open media panel pools the cover colour");
+        assert_eq!(colors.len(), 2);
+        assert!((colors[0].r - accent.r).abs() < 1e-6, "{colors:?}");
+        assert!((colors[0].a - MEDIA_GRADIENT).abs() < 1e-6, "{colors:?}");
+        assert_eq!(colors[1], Rgba::TRANSPARENT, "{colors:?}");
+        assert!(
+            (angle - std::f32::consts::FRAC_PI_2).abs() < 1e-6,
+            "the wash must run top to bottom, not sideways: {angle}"
+        );
+
+        // Same gates as the flat wash: home stays flat, the pill stays plain.
+        let mut home = open.clone();
+        home.active_tab = HOME_TAB;
+        assert!(gradient(&home).is_none(), "home panel stays flat");
+        let mut pill = view_sized(PILL_W_REF, PILL_H_REF);
+        pill.active_tab = MEDIA_TAB;
+        pill.media.accent = Some(accent);
+        assert!(gradient(&pill).is_none(), "collapsed pill stays plain");
+
+        // The colour crossfade itself: `k` is the art spring, so the wash
+        // morphs with the cover instead of snapping.
+        let mid = blend_accent(
+            Rgba::rgb(0.0, 0.0, 0.0),
+            Rgba::rgb(1.0, 1.0, 1.0),
+            0.5,
+        );
+        assert!((mid.r - 0.5).abs() < 1e-6, "{mid:?}");
     }
 
     #[test]

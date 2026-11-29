@@ -1780,9 +1780,19 @@ pub fn run() -> std::process::ExitCode {
             // A new cover dissolves over the old one instead of popping: keep
             // the outgoing art (unless a fade is already running) and restart
             // the crossfade spring for the incoming one.
-            if snapshot.art != view.media.art {
+            if snapshot.art != view.media.art
+                // The colour morphs on the same spring as the cover. While
+                // it runs, `accent_prev` holds the outgoing colour, so the
+                // diff below (against the blended `media.accent`) cannot read
+                // as a fresh target and restart the spring every frame.
+                || (view.accent_prev.is_none()
+                    && snapshot.accent != view.media.accent)
+            {
                 if view.art_prev.is_none() {
                     view.art_prev = view.media.art;
+                }
+                if view.accent_prev.is_none() {
+                    view.accent_prev = view.media.accent;
                 }
                 art_fade = Spring::new(0.0, SpringConfig::SWAP);
                 art_fade.set_target(1.0);
@@ -2661,8 +2671,34 @@ pub fn run() -> std::process::ExitCode {
         let art_busy = view.art_prev.is_some() && art_fade.step(dt.as_secs_f32());
         if view.art_prev.is_some() && !art_busy {
             view.art_prev = None;
+            view.accent_prev = None;
         }
         view.art_t = art_fade.value().clamp(0.0, 1.0);
+        // Cover colour rides the art's spring: the accent the pill, the wash
+        // and the panel content read is a morph from the outgoing colour to
+        // the incoming one, not a snap at the snapshot. `media.accent` holds
+        // the raw target until this line each frame.
+        // While the spring is at rest the accent has landed: stop blending
+        // (and stop comparing against a near-target colour, which would keep
+        // the panel redrawing forever).
+        if !art_busy {
+            view.accent_prev = None;
+        }
+        if let Some(prev) = view.accent_prev {
+            match view.media.accent {
+                Some(cur) => {
+                    let k = view.art_t;
+                    view.media.accent = Some(ui::blend_accent(
+                        prev,
+                        cur,
+                        k,
+                    ));
+                }
+                // Accent gone (media stopped): no incoming colour to morph
+                // toward, fall back at once with the art.
+                None => view.accent_prev = None,
+            }
+        }
         // Usage columns ease toward their wheel targets instead of jumping:
         // exponential ease-out over ~60 ms, snapped when within half a pixel
         // so the island can go idle.
