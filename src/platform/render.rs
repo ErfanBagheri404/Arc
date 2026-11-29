@@ -1148,8 +1148,10 @@ impl Renderer {
         unsafe { target.FillGeometry(&path, &brush, None) };
     }
 
-    /// Hue-cycling edge band. Stops come from the UI each frame; the ring path
-    /// is cached by rect/radii/tag (tag 1 = ring, 0 = filled squircle).
+    /// Sentient's underlight: three Gaussian-ish strokes around the capsule —
+    /// haze / mid / core — with the light spilling OUTSIDE the silhouette.
+    /// The ramp is fixed left to right; `thickness` is only the glow scale.
+    /// No clipping layer: the old aurora mask pooled light inside the edge.
     fn fill_edge_gradient(
         &mut self,
         target: &ID2D1RenderTarget,
@@ -1159,10 +1161,11 @@ impl Renderer {
         angle: f32,
         colors: &[Rgba],
     ) {
+        let _ = angle; // Sentient's stops never rotate.
         if colors.len() < 2 || thickness <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
-        let Some(brush) = self.gradient_brush(target, rect, angle, colors) else {
+        let Some(brush) = self.gradient_brush(target, rect, 0.0, colors) else {
             return;
         };
         let key = geometry_key(&rect, &radii, 1);
@@ -1197,43 +1200,23 @@ impl Renderer {
             self.cache_geometry(key, &path);
             path
         };
-        // Stepped strokes fake a bloom, but only inward: the light stays inside
-        // the body instead of spilling a halo into the transparent margin. The
-        // silhouette masks every step, so wide faint bands pool along the inner
-        // rim and the solid band keeps the edge crisp.
-        let mask = self.squircle_geometry(rect, radii.clamped(rect.w, rect.h), 0);
-        let layer = unsafe { target.CreateLayer(None).ok() };
-        let clipped = match (&mask, &layer) {
-            (Some(mask), Some(layer)) => {
-                let parameters = D2D1_LAYER_PARAMETERS {
-                    contentBounds: to_rect(rect),
-                    geometricMask: std::mem::ManuallyDrop::new(
-                        unsafe { mask.cast::<ID2D1Geometry>() }.ok(),
-                    ),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: Matrix3x2::identity(),
-                    opacity: 1.0,
-                    opacityBrush: std::mem::ManuallyDrop::new(None),
-                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
-                };
-                unsafe { target.PushLayer(&parameters, layer) };
-                true
+        // Sentient's GlowHalo layers: (stroke width, layer strength). Each
+        // layer gets four nested strokes to fake the Gaussian falloff without
+        // a costly effect; widest/faintest first so the core lands on top.
+        const LAYERS: [(f32, f32); 3] = [(10.0, 0.30), (3.0, 0.55), (1.4, 1.0)];
+        const STEPS: [(f32, f32); 4] = [(1.70, 0.18), (1.35, 0.30), (1.0, 0.55), (0.65, 1.0)];
+        for (width, strength) in LAYERS {
+            for (size, weight) in STEPS {
+                unsafe {
+                    brush.SetOpacity((strength * weight).min(1.0));
+                    target.DrawGeometry(
+                        &path,
+                        &brush,
+                        thickness * width * size,
+                        self.stroke_style.as_ref(),
+                    );
+                }
             }
-            _ => false,
-        };
-        for (width, alpha) in [
-            (thickness * 4.0, 0.10),
-            (thickness * 2.5, 0.18),
-            (thickness * 1.5, 0.30),
-            (thickness, 1.0),
-        ] {
-            unsafe {
-                brush.SetOpacity(alpha);
-                target.DrawGeometry(&path, &brush, width, self.stroke_style.as_ref());
-            }
-        }
-        if clipped {
-            unsafe { target.PopLayer() };
         }
     }
 

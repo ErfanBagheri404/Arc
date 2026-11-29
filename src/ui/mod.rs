@@ -963,9 +963,9 @@ pub fn build(state: &ViewState) -> Frame {
         })
         .unwrap_or(1.0);
     // 1c0. Working glow: while Claude Code is mid-turn (thinking, running a
-    //      tool, responding) the same aurora ring rides the resting
-    //      silhouette, so the island proves the agent is alive without opening
-    //      the panel. A listen run owns the ring whenever it is up.
+    //      tool, responding) the same underlight rides the resting silhouette,
+    //      so the island proves the agent is alive without opening the panel.
+    //      A listen run owns the light whenever it is up.
     if state.listen.is_none() && state.work_glow > 0.0 {
         let run = listen::Listen {
             t: state.work_t,
@@ -1413,11 +1413,14 @@ fn time_col_x(fw: f32) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct BatteryPill {
     color: Rgba,
+    /// Solid body colour for healthy states; gray only under the red low
+    /// charge, where the remaining level is still shown as a fill.
     track: Rgba,
     text: Rgba,
     /// Atoll's statusSymbol over the fill: `Some("bolt")` while charging,
     /// `Some("plug")` on AC without charging, `None` on battery.
     glyph: Option<&'static str>,
+    glyph_color: Rgba,
 }
 
 const BATTERY_GREEN: Rgba = Rgba::rgb(52.0 / 255.0, 199.0 / 255.0, 89.0 / 255.0);
@@ -1428,37 +1431,27 @@ const BATTERY_GRAY: Rgba = Rgba::rgb(0.6, 0.6, 0.6);
 
 fn battery_pill(p: &Power) -> BatteryPill {
     let pct = p.percent.unwrap_or(100);
-    let color = if p.saver {
-        BATTERY_YELLOW
-    } else if pct <= 20 && !p.charging && !p.plugged {
-        BATTERY_RED
-    } else if p.charging || p.plugged || pct == 100 {
-        BATTERY_GREEN
+    let low = pct <= 20 && !p.charging && !p.plugged;
+    let (color, text, glyph, glyph_color) = if p.saver {
+        (BATTERY_YELLOW, BATTERY_WHITE, None, BATTERY_WHITE)
+    } else if low {
+        (BATTERY_RED, BATTERY_WHITE, None, BATTERY_WHITE)
+    } else if p.charging {
+        // The bolt sits on a green body: keep it black so it stays legible.
+        (BATTERY_GREEN, BATTERY_WHITE, Some("bolt"), Rgba::BLACK)
+    } else if p.plugged {
+        (BATTERY_GREEN, BATTERY_WHITE, Some("plug"), BATTERY_WHITE)
+    } else if pct == 100 {
+        (BATTERY_GREEN, BATTERY_WHITE, None, BATTERY_WHITE)
     } else {
-        BATTERY_WHITE
-    };
-    let track = if color == BATTERY_RED {
-        BATTERY_GRAY
-    } else {
-        Rgba::rgba(color.r, color.g, color.b, 0.3)
+        (BATTERY_WHITE, Rgba::BLACK, None, Rgba::BLACK)
     };
     BatteryPill {
         color,
-        track,
-        // Atoll's glyphColor: white while charging (the bolt sits on a full
-        // fill), black on every other fill colour.
-        text: if p.charging {
-            BATTERY_WHITE
-        } else {
-            Rgba::BLACK
-        },
-        glyph: if p.charging {
-            Some("bolt")
-        } else if p.plugged {
-            Some("plug")
-        } else {
-            None
-        },
+        track: if low { BATTERY_GRAY } else { color },
+        text,
+        glyph,
+        glyph_color,
     }
 }
 
@@ -1477,24 +1470,29 @@ mod battery_pill_tests {
 
     #[test]
     fn palette_matches_reference_states() {
-        // Charging: green fill, white figures, bolt.
+        // Charging: green body, white figures, black bolt.
         let c = battery_pill(&p(64, true, true, false));
         assert_eq!(c.color, BATTERY_GREEN);
+        assert_eq!(c.track, BATTERY_GREEN);
         assert_eq!(c.text, BATTERY_WHITE);
         assert_eq!(c.glyph, Some("bolt"));
-        // Plugged, not charging: green fill, black figures, plug.
+        assert_eq!(c.glyph_color, Rgba::BLACK);
+        // Plugged, not charging: green body, white figures, plug.
         let a = battery_pill(&p(90, true, false, false));
         assert_eq!(a.color, BATTERY_GREEN);
-        assert_eq!(a.text, Rgba::BLACK);
+        assert_eq!(a.text, BATTERY_WHITE);
         assert_eq!(a.glyph, Some("plug"));
-        // On battery mid-charge: white fill, no symbol.
-        let n = battery_pill(&p(80, false, false, false));
+        // Healthy on battery: solid white body, black figures, no symbol.
+        let n = battery_pill(&p(50, false, false, false));
         assert_eq!(n.color, BATTERY_WHITE);
+        assert_eq!(n.track, BATTERY_WHITE);
+        assert_eq!(n.text, Rgba::BLACK);
         assert!(n.glyph.is_none());
-        // Low on battery: red fill on the gray track.
+        // Low on battery: red fill on the gray track, white figures.
         let l = battery_pill(&p(15, false, false, false));
         assert_eq!(l.color, BATTERY_RED);
         assert_eq!(l.track, BATTERY_GRAY);
+        assert_eq!(l.text, BATTERY_WHITE);
         // Low while plugged stays green: the charging fill owns the colour.
         assert_eq!(
             battery_pill(&p(15, true, false, false)).color,
@@ -1563,10 +1561,10 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
     if let Some(p) = &state.power {
         if let Some(pct) = p.percent {
             let pill = battery_pill(p);
-            let bw = 27.0;
-            let bh = 13.0;
-            let nub_w = 2.5;
-            let nub_h = 5.5;
+            let bw = 33.0;
+            let bh = 15.5;
+            let nub_w = 3.0;
+            let nub_h = 6.5;
             let nub_gap = 1.5;
             // Right edge sits just left of the pin.
             let right = corner_icons_x(fw).1 - 10.0;
@@ -1577,13 +1575,10 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
                 progress: f32::from(pct) / 100.0,
                 track: pill.track,
                 fill: pill.color,
-                radii: CornerRadii::uniform(4.0),
+                radii: CornerRadii::uniform(4.5),
             });
-            let nub_fill = if pct == 100 {
-                pill.color
-            } else {
-                Rgba::rgba(pill.color.r, pill.color.g, pill.color.b, 0.4)
-            };
+            // The nub follows the body; only the low state has a gray body.
+            let nub_fill = pill.track;
             out.push(Node::RoundRect {
                 rect: put(
                     fw,
@@ -1597,7 +1592,7 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
             let label = pct.to_string();
             // Atoll: number 0.6 * bodyHeight, statusSymbol 0.42 * bodyHeight.
             let number_style = TextStyle {
-                size: 8.0,
+                size: 9.5,
                 weight: Weight::Bold,
                 color: pill.text,
                 tabular: true,
@@ -1606,7 +1601,7 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
             // Tabular advances are wider than the plain metric; slack keeps
             // DirectWrite from ellipsizing "100" inside the pill.
             let tw = measure(&label, &number_style) + 2.0;
-            let bs = if pill.glyph.is_some() { 6.5 } else { 0.0 };
+            let bs = if pill.glyph.is_some() { 8.0 } else { 0.0 };
             let gap = if bs > 0.0 { 1.0 } else { 0.0 };
             let content_w = tw + if bs > 0.0 { bs + gap } else { 0.0 };
             let cx = body.x + (bw - content_w) * 0.5;
@@ -1623,7 +1618,7 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
                         Rect::new(cx + tw + gap, body.y + (bh - bs) * 0.5, bs, bs),
                     ),
                     name,
-                    color: pill.text,
+                    color: pill.glyph_color,
                 });
             }
         }

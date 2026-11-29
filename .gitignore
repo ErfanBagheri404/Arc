@@ -11,3 +11,6 @@ arc.db-*
 # planning docs live on disk only
 *.md
 !README.md
+
+# local capture output
+tools/shots/
