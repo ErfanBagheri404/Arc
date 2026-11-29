@@ -53,15 +53,31 @@ fn spotify(q: &str) -> bool {
     // Spotify's own shortcut: Shift+Enter plays the top result without
     // leaving quick search. A slow paint can drop the first one, so check the
     // player bar and retry once instead of trusting the keystroke.
+    // The transport can already show Pause from the previous track, so the
+    // bar's title is the only proof that this query started.
+    let started = || {
+        spotify_playing(hwnd) == Some(true) && bar_matches(&spotify_now_playing(hwnd), q)
+    };
     for attempt in 1..=2 {
         input::chord(&[0x10], 0x0D);
-        if wait_until(2_500, || spotify_playing(hwnd) == Some(true)) {
-            note(&format!("playing {q:?}"));
+        if wait_until(2_500, started) {
+            note(&format!("playing {q:?} -> {:?}", spotify_now_playing(hwnd)));
             return true;
         }
         note(&format!("Shift+Enter did not start {q:?} (attempt {attempt})"));
     }
+    note(&format!(
+        "bar still {:?} after {q:?}",
+        spotify_now_playing(hwnd)
+    ));
     true
+}
+
+/// Whether the player bar's track title names the query (one shared word is
+/// enough: the bar shows "Timeless · The Weeknd" for "timeless by the weekend").
+fn bar_matches(bar: &str, q: &str) -> bool {
+    let bar = bar.to_lowercase();
+    !bar.is_empty() && query_tokens(q).iter().any(|token| bar.contains(token))
 }
 
 /// Whether Spotify's transport shows Pause (playing) or Play (paused). The
@@ -122,6 +138,12 @@ fn spotify_type_search(hwnd: isize, q: &str) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(600));
         if spotify_search_value(hwnd).is_none() {
             note(&format!("no search overlay yet (attempt {attempt})"));
+            continue;
+        }
+        // The overlay draws before Chromium moves keyboard focus into the box;
+        // keys typed in that gap land on the page behind it and vanish.
+        if !wait_until(2_000, || spotify_search_focused(hwnd)) {
+            note(&format!("search box never focused (attempt {attempt})"));
             continue;
         }
         // Ctrl+A replaces an earlier query; Spotify keeps the old text.
@@ -211,6 +233,62 @@ fn spotify_search_value(hwnd: isize) -> Option<String> {
         }
         last
     })
+}
+
+/// Whether the overlay's search box owns keyboard focus. Typing before this
+/// is true loses every keystroke.
+fn spotify_search_focused(hwnd: isize) -> bool {
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        TreeScope_Descendants, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    };
+    with_root(hwnd, |automation, root| unsafe {
+        let condition = automation
+            .CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_ComboBoxControlTypeId.0),
+            )
+            .ok()?;
+        let boxes = root.FindAll(TreeScope_Descendants, &condition).ok()?;
+        let mut focused = false;
+        for i in 0..boxes.Length().unwrap_or(0) {
+            let Ok(edit) = boxes.GetElement(i) else {
+                continue;
+            };
+            if edit
+                .CurrentName()
+                .is_ok_and(|n| n.to_string().eq_ignore_ascii_case("What do you want to play?"))
+            {
+                focused = edit.CurrentHasKeyboardFocus().is_ok_and(|f| f.as_bool());
+            }
+        }
+        Some(focused)
+    })
+    .unwrap_or(false)
+}
+
+/// The track in Spotify's bottom bar ("Now playing: …"), empty when the bar
+/// has not drawn yet.
+fn spotify_now_playing(hwnd: isize) -> String {
+    use windows::Win32::UI::Accessibility::*;
+    with_root(hwnd, |automation, root| unsafe {
+        let all = root
+            .FindAll(TreeScope_Descendants, &automation.CreateTrueCondition().ok()?)
+            .ok()?;
+        for i in 0..all.Length().unwrap_or(0) {
+            let Ok(element) = all.GetElement(i) else {
+                continue;
+            };
+            let Ok(name) = element.CurrentName() else {
+                continue;
+            };
+            if let Some(rest) = name.to_string().strip_prefix("Now playing: ") {
+                return Some(rest.to_string());
+            }
+        }
+        None
+    })
+    .unwrap_or_default()
 }
 
 /// Names of the visible "Play …" row buttons. The left rail keeps the old
@@ -425,28 +503,7 @@ fn note(message: &str) {
 mod tests {
     /// Text of Spotify's bottom bar, e.g. "No Surprises by Radiohead".
     fn now_playing(hwnd: isize) -> String {
-        use windows::Win32::UI::Accessibility::*;
-        super::with_root(hwnd, |automation, root| unsafe {
-            let all = root
-                .FindAll(
-                    TreeScope_Descendants,
-                    &automation.CreateTrueCondition().ok()?,
-                )
-                .ok()?;
-            for i in 0..all.Length().unwrap_or(0) {
-                let Ok(element) = all.GetElement(i) else {
-                    continue;
-                };
-                let Ok(name) = element.CurrentName() else {
-                    continue;
-                };
-                if let Some(rest) = name.to_string().strip_prefix("Now playing: ") {
-                    return Some(rest.to_string());
-                }
-            }
-            None
-        })
-        .unwrap_or_default()
+        super::spotify_now_playing(hwnd)
     }
 
     /// Live: different songs, each paused before the run so a leftover track
@@ -517,6 +574,31 @@ mod tests {
         assert_eq!(now_playing(hwnd), before, "bar changed");
         crate::platform::input::chord(&[], 0x1B);
         eprintln!("no result -> nothing played");
+    }
+
+    /// Live: the phrasing that failed in the field. Run with
+    /// `cargo test spotify_plays_timeless -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "launches Spotify and plays"]
+    fn spotify_plays_timeless() {
+        let (hwnd, _) = super::spotify_window().expect("window");
+        crate::platform::input::focus(hwnd);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        crate::platform::input::chord(&[], 0x1B);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if super::spotify_playing(hwnd) == Some(true) {
+            crate::platform::input::chord(&[], 0x20);
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
+        assert!(super::spotify("timeless by the weekend"));
+        assert!(
+            super::wait_until(6_000, || now_playing(hwnd)
+                .to_lowercase()
+                .contains("timeless")),
+            "bar does not show Timeless (bar {:?})",
+            now_playing(hwnd)
+        );
+        eprintln!("played -> {:?}", now_playing(hwnd));
     }
 
     /// Live smoke test: search Spotify and play the top result. Run with
