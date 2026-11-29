@@ -20,14 +20,15 @@ use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
     D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
     D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1DeviceContext,
-    ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1Layer, ID2D1LinearGradientBrush,
-    ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1Layer,
+    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DEVICE_CONTEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP,
@@ -1148,10 +1149,10 @@ impl Renderer {
         unsafe { target.FillGeometry(&path, &brush, None) };
     }
 
-    /// Sentient's underlight: three Gaussian-ish strokes around the capsule —
-    /// haze / mid / core — with the light spilling OUTSIDE the silhouette.
-    /// The ramp is fixed left to right; `thickness` is only the glow scale.
-    /// No clipping layer: the old aurora mask pooled light inside the edge.
+    /// Sentient's pill light: a gradient ring on the silhouette with a halo
+    /// blooming inward from it. Both are the same gradient stroke masked by the
+    /// body, so the light stays inside the capsule and the bloom fades into the
+    /// dark bed behind the words instead of spilling onto the desktop.
     fn fill_edge_gradient(
         &mut self,
         target: &ID2D1RenderTarget,
@@ -1161,62 +1162,55 @@ impl Renderer {
         angle: f32,
         colors: &[Rgba],
     ) {
-        let _ = angle; // Sentient's stops never rotate.
         if colors.len() < 2 || thickness <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
-        let Some(brush) = self.gradient_brush(target, rect, 0.0, colors) else {
+        let radii = radii.clamped(rect.w, rect.h);
+        let Some(body) = self.squircle_geometry(rect, radii, 0) else {
             return;
         };
-        let key = geometry_key(&rect, &radii, 1);
-        let path = if let Some(path) = self.cached_geometry(&key) {
-            path
-        } else {
-            let Some(path) = self.new_geometry() else {
-                return;
-            };
-            let Ok(sink) = (unsafe { path.Open() }) else {
-                return;
-            };
-            unsafe {
-                for step in outline_steps(&rect, radii.clamped(rect.w, rect.h)) {
-                    match step {
-                        OutlineStep::Begin(p) => {
-                            sink.BeginFigure(point(p), D2D1_FIGURE_BEGIN_FILLED)
-                        }
-                        OutlineStep::Line(p) => sink.AddLine(point(p)),
-                        OutlineStep::Bezier(c1, c2, to) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                            point1: point(c1),
-                            point2: point(c2),
-                            point3: point(to),
-                        }),
-                        OutlineStep::End => sink.EndFigure(D2D1_FIGURE_END_CLOSED),
-                    }
-                }
-                if sink.Close().is_err() {
-                    return;
-                }
-            }
-            self.cache_geometry(key, &path);
-            path
+        let Some(brush) = self.gradient_brush(target, rect, angle, colors) else {
+            return;
         };
-        // Sentient's GlowHalo layers: (stroke width, layer strength). Each
-        // layer gets four nested strokes to fake the Gaussian falloff without
-        // a costly effect; widest/faintest first so the core lands on top.
-        const LAYERS: [(f32, f32); 3] = [(10.0, 0.30), (3.0, 0.55), (1.4, 1.0)];
-        const STEPS: [(f32, f32); 4] = [(1.70, 0.18), (1.35, 0.30), (1.0, 0.55), (0.65, 1.0)];
-        for (width, strength) in LAYERS {
-            for (size, weight) in STEPS {
-                unsafe {
-                    brush.SetOpacity((strength * weight).min(1.0));
-                    target.DrawGeometry(
-                        &path,
-                        &brush,
-                        thickness * width * size,
-                        self.stroke_style.as_ref(),
-                    );
-                }
+        let Some(outline) = self.squircle_geometry(rect, radii, 1) else {
+            return;
+        };
+        let Ok(layer) = (unsafe { target.CreateLayer(None) }) else {
+            return;
+        };
+        let Ok(mask) = body.cast::<ID2D1Geometry>() else {
+            return;
+        };
+        let parameters = D2D1_LAYER_PARAMETERS {
+            contentBounds: to_rect(rect),
+            geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        unsafe {
+            target.PushLayer(&parameters, &layer);
+            // Halo: stacked wide strokes inside the edge, dimming as they widen.
+            for (width, alpha) in [
+                (thickness * 8.0 + 4.0, 0.08),
+                (thickness * 5.5 + 3.0, 0.12),
+                (thickness * 3.6 + 2.0, 0.16),
+                (thickness * 2.2 + 1.5, 0.22),
+            ] {
+                brush.SetOpacity(alpha);
+                target.DrawGeometry(&outline, &brush, width, self.stroke_style.as_ref());
             }
+            // Ring: the core stroke's inner half, sitting on the silhouette.
+            brush.SetOpacity(0.95);
+            target.DrawGeometry(
+                &outline,
+                &brush,
+                (thickness * 2.2).clamp(1.6, 5.0),
+                self.stroke_style.as_ref(),
+            );
+            target.PopLayer();
         }
     }
 
@@ -1552,7 +1546,19 @@ impl Renderer {
             let Ok(output) = effect.cast::<ID2D1Image>() else {
                 return false;
             };
-            let _ = dc.SetTransform(&matrix);
+            // The frame may carry an ambient transform (window offset); compose
+            // with it and restore it, never clobber it with identity.
+            let mut base = Matrix3x2::identity();
+            dc.GetTransform(&mut base);
+            let composed = Matrix3x2 {
+                M11: base.M11 * matrix.M11 + base.M12 * matrix.M21,
+                M12: base.M11 * matrix.M12 + base.M12 * matrix.M22,
+                M21: base.M21 * matrix.M11 + base.M22 * matrix.M21,
+                M22: base.M21 * matrix.M12 + base.M22 * matrix.M22,
+                M31: base.M11 * matrix.M31 + base.M12 * matrix.M32 + base.M31,
+                M32: base.M21 * matrix.M31 + base.M22 * matrix.M32 + base.M32,
+            };
+            let _ = dc.SetTransform(&composed);
             let _ = dc.DrawImage(
                 &output,
                 None,
@@ -1560,7 +1566,7 @@ impl Renderer {
                 D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_COMPOSITE_MODE_SOURCE_OVER,
             );
-            let _ = dc.SetTransform(&Matrix3x2::identity());
+            let _ = dc.SetTransform(&base);
             true
         }
     }

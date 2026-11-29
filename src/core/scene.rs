@@ -105,9 +105,10 @@ pub enum Node {
         radii: CornerRadii,
         fill: Rgba,
     },
-    /// Rounded band filled with a linear gradient. Used for the listening
-    /// pill's underlight; `thickness` scales the outward glow and `angle` is
-    /// kept for other callers (Sentient's stops use a fixed left-to-right ramp).
+    /// Rounded band filled with a hue-cycling linear gradient. Used for the
+    /// listening pill's edge aura; `thickness` is the rim width and the
+    /// renderer adds a soft inward halo, while `angle` rotates the gradient
+    /// axis each frame.
     EdgeGradient {
         rect: Rect,
         radii: CornerRadii,
