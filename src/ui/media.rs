@@ -37,12 +37,6 @@ const TEXT_LEAD: f32 = 18.0;
 const TRANSPORT_LEAD: f32 = 16.0;
 /// Gap between a clock label and the bar on the shared progress row.
 const BAR_SIDE_GAP: f32 = 10.0;
-/// Opacity of the blurred cover behind the tab body.
-const BACKDROP_ART_ALPHA: f32 = 0.65;
-/// Gaussian blur radius of that backdrop, logical px.
-const BACKDROP_BLUR: f32 = 36.0;
-/// Black scrim over the backdrop so the text column keeps its contrast.
-const BACKDROP_SCRIM: f32 = 0.45;
 /// Dim colour for disabled transport buttons (shuffle/repeat).
 const DIM: Rgba = Rgba {
     r: 0.42,
@@ -94,32 +88,9 @@ pub fn content(
     let art_out = put(fw, fh, art);
     let fading = art_prev.filter(|&p| Some(p) != state.art);
 
-    // Backdrop: the cover itself, stretched over the body and blurred, under a
-    // dark scrim — the art tints the panel, the scrim keeps the text column
-    // readable. Gated on artwork existing: the placeholder is a flat tile, so
-    // blurring it would just smear grey over the body for nothing.
-    if state.art.is_some() {
-        let bd = Rect::new(0.0, top, fw, fh - top);
-        let bd_r = CornerRadii {
-            top_left: 0.0,
-            top_right: 0.0,
-            bottom_left: crate::ui::layout::PANEL_RADIUS_REF,
-            bottom_right: crate::ui::layout::PANEL_RADIUS_REF,
-        };
-        out.push(Node::Image {
-            opacity: BACKDROP_ART_ALPHA,
-            blur: BACKDROP_BLUR,
-            cover: false,
-            rect: bd,
-            handle: crate::core::scene::ImageHandle(state.art.unwrap_or_default()),
-            radii: bd_r,
-        });
-        out.push(Node::RoundRect {
-            rect: bd,
-            radii: bd_r,
-            fill: Rgba::rgba(0.0, 0.0, 0.0, BACKDROP_SCRIM),
-        });
-    }
+    // The dynamic background for the open media notch is a plain colour wash
+    // on the body (see `MEDIA_TINT` in `build`), painted under every element.
+    // No blurred cover layer here: it stacked above the tab rows on swap.
 
     if let Some(prev) = fading {
         out.push(Node::Image {
@@ -244,33 +215,6 @@ pub fn content(
         });
     }
 
-    out
-}
-
-/// Full-notch backdrop: the cover, blurred, under a scrim. Drawn as its own
-/// scene layer *behind* the chrome, so the dock and header stay legible, and
-/// shaped by the body's live silhouette — ear arcs included — so it can never
-/// spill past the notch. Empty without artwork: the placeholder is a flat
-/// tile, and blurring it only smears grey over the body.
-pub fn backdrop(fw: f32, fh: f32, radii: CornerRadii, state: &MediaState) -> Vec<Node> {
-    if state.art.is_none() {
-        return Vec::new();
-    }
-    let bd = Rect::new(0.0, 0.0, fw, fh);
-    let mut out = Vec::new();
-    out.push(Node::Image {
-        opacity: BACKDROP_ART_ALPHA,
-        blur: BACKDROP_BLUR,
-        cover: false,
-        rect: bd,
-        handle: crate::core::scene::ImageHandle(state.art.unwrap_or_default()),
-        radii,
-    });
-    out.push(Node::RoundRect {
-        rect: bd,
-        fill: Rgba::rgba(0.0, 0.0, 0.0, BACKDROP_SCRIM),
-        radii,
-    });
     out
 }
 

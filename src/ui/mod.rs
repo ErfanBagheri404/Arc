@@ -1166,15 +1166,6 @@ pub fn build(state: &ViewState) -> Frame {
         (open - layout::CONTENT_FADE_IN_START) / (1.0 - layout::CONTENT_FADE_IN_START),
     );
     if content_opacity > 0.0 {
-        // Media backdrop: the cover, blurred, fills the silhouette *behind* the
-        // chrome. Its own layer, clipped by the body radii (ears included), so
-        // the dock and header stay on top of it and it never spills past the notch.
-        if state.active_tab == MEDIA_TAB {
-            for mut n in media::backdrop(fw, fh, body_radii, &state.media) {
-                fade_node(&mut n, content_opacity);
-                scene.push(n);
-            }
-        }
         // Chrome (header title, corner icons, dock) is drawn UNCHANGED by a tab
         // swap — only its alpha tracks the open spring. Folding it into the
         // staggered group below made `Arc` and the dock slide with the body,
