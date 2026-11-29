@@ -40,14 +40,17 @@ pub struct AudioState {
     /// Output peak 0..=1, the render endpoint's last reading. `None` until the
     /// first successful poll; the visualizer chases this.
     pub peak: Option<f32>,
-    /// Four log-spaced bands (low → high), 0..=1. `None` until the loopback
+    /// Log-spaced bands (low → high), 0..=1. `None` until the loopback
     /// capture has heard a packet, or while nothing is playing.
-    pub bands: Option<[f32; 4]>,
+    pub bands: Option<[f32; BANDS_N]>,
 }
+
+/// Bar count, shared with the visualizer so the two cannot drift apart.
+pub const BANDS_N: usize = 6;
 
 /// Latest spectrum, published by the capture thread as f32 bit patterns so the
 /// render thread never blocks on a lock.
-static BANDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static BANDS: [AtomicU32; BANDS_N] = [const { AtomicU32::new(0) }; BANDS_N];
 
 /// Millisecond timestamp of the last `publish_bands` call (see `now_ms`).
 static BANDS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -148,18 +151,18 @@ fn now_ms() -> u64 {
 /// Read the published spectrum; `None` when the capture thread has not produced
 /// a frame yet, or when the last one is stale (a muted render stream delivers no
 /// packets at all, which would otherwise freeze the bars mid-air).
-fn bands() -> Option<[f32; 4]> {
+fn bands() -> Option<[f32; BANDS_N]> {
     if now_ms().saturating_sub(BANDS_MS.load(Ordering::Relaxed)) > 250 {
         return None;
     }
-    let mut out = [0.0f32; 4];
+    let mut out = [0.0f32; BANDS_N];
     for (o, a) in out.iter_mut().zip(BANDS.iter()) {
         *o = f32::from_bits(a.load(Ordering::Relaxed));
     }
     (out.iter().any(|v| *v > 0.0)).then_some(out)
 }
 
-fn publish_bands(v: [f32; 4]) {
+fn publish_bands(v: [f32; BANDS_N]) {
     for (a, x) in BANDS.iter().zip(v.iter()) {
         a.store(x.to_bits(), Ordering::Relaxed);
     }
@@ -311,12 +314,12 @@ fn read_volume(v: &IAudioEndpointVolume) -> Option<(u8, bool)> {
 // and its vtable.
 // ---------------------------------------------------------------------------
 
-/// FFT window. 1024 @ 48 kHz = 46.9 Hz bins: fine enough for four bands, cheap
+/// FFT window. 1024 @ 48 kHz = 46.9 Hz bins: fine enough for the bands, cheap
 /// enough to run inside the poll loop.
 const FFT_N: usize = 1024;
 
 /// Band edges, Hz. Music energy sits under ~8 kHz; above that is air.
-const BAND_EDGES: [f32; 5] = [40.0, 160.0, 500.0, 2000.0, 8000.0];
+const BAND_EDGES: [f32; BANDS_N + 1] = [40.0, 120.0, 300.0, 800.0, 2000.0, 5000.0, 12000.0];
 
 fn run_spectrum() {
     // SAFETY: MTA apartment owned by this thread, same model as the poller.
@@ -328,14 +331,14 @@ fn run_spectrum() {
         };
     loop {
         if !SPECTRUM_ON.load(Ordering::Relaxed) {
-            publish_bands([0.0; 4]);
+            publish_bands([0.0; BANDS_N]);
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
         // A dead stream (device switch, driver reset) comes back as an error:
         // drop to the gate and re-resolve on the next pass.
         if capture_stream(&enumerator).is_err() || !SPECTRUM_ON.load(Ordering::Relaxed) {
-            publish_bands([0.0; 4]);
+            publish_bands([0.0; BANDS_N]);
             std::thread::sleep(Duration::from_millis(500));
         }
     }
@@ -407,7 +410,7 @@ fn capture_stream(enumerator: &IMMDeviceEnumerator) -> windows::core::Result<()>
                     mono.push(frame.iter().sum::<f32>() / channels as f32);
                 }
             } else {
-                publish_bands([0.0; 4]);
+                publish_bands([0.0; BANDS_N]);
             }
             let _ = unsafe { capture.ReleaseBuffer(got) };
             if mono.len() >= FFT_N {
@@ -422,9 +425,9 @@ fn capture_stream(enumerator: &IMMDeviceEnumerator) -> windows::core::Result<()>
     Ok(())
 }
 
-/// Four band levels, 0..=1, mapped to a fixed dB window so quiet passages do not
+/// Band levels, 0..=1, mapped to a fixed dB window so quiet passages do not
 /// vanish and loud ones do not peg.
-fn spectrum(samples: &[f32], rate: f32) -> [f32; 4] {
+fn spectrum(samples: &[f32], rate: f32) -> [f32; BANDS_N] {
     let mut re = [0.0f32; FFT_N];
     let mut im = [0.0f32; FFT_N];
     for i in 0..FFT_N {
@@ -436,22 +439,26 @@ fn spectrum(samples: &[f32], rate: f32) -> [f32; 4] {
     // Hann halves the peak bin and a full-scale sine peaks at N/2, so 4/N lands
     // a full-scale tone at ~1.0.
     let scale = 4.0 / FFT_N as f32;
-    let mut sum = [0.0f32; 4];
-    let mut count = [0u32; 4];
+    // Peak bin per band, not the mean: averaging over the many bins a wide
+    // low band owns flattened the highs to nothing (only the first two bars
+    // ever moved).
+    let mut peak = [0.0f32; BANDS_N];
+    let mut count = [0u32; BANDS_N];
     for k in 1..FFT_N / 2 {
         let f = k as f32 * rate / FFT_N as f32;
         let Some(b) = BAND_EDGES.windows(2).position(|w| f >= w[0] && f < w[1]) else {
             continue;
         };
-        sum[b] += (re[k] * re[k] + im[k] * im[k]).sqrt() * scale;
+        let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * scale;
+        peak[b] = peak[b].max(mag);
         count[b] += 1;
     }
-    let mut out = [0.0f32; 4];
-    for i in 0..4 {
+    let mut out = [0.0f32; BANDS_N];
+    for i in 0..BANDS_N {
         if count[i] == 0 {
             continue;
         }
-        let db = 20.0 * (sum[i] / count[i] as f32 + 1e-7).log10();
+        let db = 20.0 * (peak[i] + 1e-7).log10();
         out[i] = ((db + 62.0) / 56.0).clamp(0.0, 1.0);
     }
     out
@@ -550,7 +557,7 @@ mod tests {
             start.elapsed()
         );
     }
-    /// A 1 kHz tone lights band 2 (500-2000 Hz) and nothing else; flat noise is
+    /// A 1 kHz tone lights band 3 (800-2000 Hz) and nothing else; flat noise is
     /// spread. Catches a broken bit-reversal, twiddle sign, or edge table.
     #[test]
     fn spectrum_locates_a_tone() {
@@ -559,8 +566,8 @@ mod tests {
             .map(|i| 0.5 * (std::f32::consts::TAU * 1000.0 * i as f32 / rate).sin())
             .collect();
         let b = spectrum(&tone, rate);
-        assert!(b[2] > 0.5, "{b:?}");
-        assert!(b[0] < 0.2 && b[3] < 0.2, "{b:?}");
+        assert!(b[3] > 0.5, "{b:?}");
+        assert!(b[2] < 0.2 && b[4] < 0.2, "{b:?}");
 
         let mut seed = 0x2545_f491u32;
         let noise: Vec<f32> = (0..FFT_N)

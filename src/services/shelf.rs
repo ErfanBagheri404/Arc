@@ -34,10 +34,6 @@ pub struct Item {
     /// Image handle for the thumbnail, or [`ImageHandle::default`] when the
     /// file is not an image WIC can read.
     pub thumb: ImageHandle,
-    /// The picture's width ÷ height, read from the file header, so the tile
-    /// can draw it at its own ratio instead of stretching it into a square.
-    /// 1.0 when the header is a format [`image_aspect`] does not read.
-    pub aspect: f32,
 }
 
 impl Item {
@@ -81,70 +77,9 @@ pub fn item_for(path: &Path) -> Item {
     Item {
         path: path.to_string_lossy().to_string(),
         thumb,
-        aspect: bytes.as_deref().map(image_aspect).unwrap_or(1.0),
     }
 }
 
-/// Width ÷ height from an image header. Reads BMP — which is what Arc's own
-/// camera shots are — plus PNG, GIF and JPEG, the formats a dropped file is
-/// likely to be. Anything else (WebP, TIFF, AVIF) draws square; add a branch
-/// when a real shelf tile looks wrong.
-fn image_aspect(b: &[u8]) -> f32 {
-    fn ratio(w: u32, h: u32) -> f32 {
-        if w == 0 || h == 0 {
-            1.0
-        } else {
-            w as f32 / h as f32
-        }
-    }
-    match b {
-        // 'BM', then width/height as i32 at 18 and 22; height is signed.
-        [b'B', b'M', ..] if b.len() >= 26 => {
-            let w = i32::from_le_bytes([b[18], b[19], b[20], b[21]]);
-            let h = i32::from_le_bytes([b[22], b[23], b[24], b[25]]);
-            ratio(w.max(0) as u32, h.unsigned_abs())
-        }
-        // 8-byte PNG signature, then the IHDR chunk's width/height, big-endian.
-        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] if b.len() >= 24 => {
-            let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
-            let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
-            ratio(w, h)
-        }
-        // GIF's logical screen descriptor, little-endian.
-        [b'G', b'I', b'F', b'8', _, ..] if b.len() >= 10 => ratio(
-            u16::from_le_bytes([b[6], b[7]]) as u32,
-            u16::from_le_bytes([b[8], b[9]]) as u32,
-        ),
-        // JPEG: walk the marker chain to a start-of-frame, which carries the
-        // size; the scan data before it is all variable-length segments.
-        [0xFF, 0xD8, ..] => {
-            let mut i = 2;
-            while i + 9 <= b.len() {
-                if b[i] != 0xFF {
-                    i += 1;
-                    continue;
-                }
-                let marker = b[i + 1];
-                if marker == 0xFF || marker == 0x00 {
-                    i += 1;
-                    continue;
-                }
-                if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
-                    let h = u16::from_be_bytes([b[i + 5], b[i + 6]]) as u32;
-                    let w = u16::from_be_bytes([b[i + 7], b[i + 8]]) as u32;
-                    return ratio(w, h);
-                }
-                let len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
-                if len < 2 {
-                    break;
-                }
-                i += 2 + len;
-            }
-            1.0
-        }
-        _ => 1.0,
-    }
-}
 
 /// Open a path with the user's default handler. Best effort: an exe missing
 /// its App Paths hit fails quietly here instead of raising the OS error
@@ -285,7 +220,6 @@ mod tests {
         let it = Item {
             path: r"C:\Users\x\Downloads\report.pdf".into(),
             thumb: ImageHandle::default(),
-            aspect: 1.0,
         };
         assert_eq!(it.label(), "report.pdf");
     }
@@ -295,32 +229,10 @@ mod tests {
         let it = Item {
             path: r"Q:\definitely\not\here.zzz".into(),
             thumb: ImageHandle::default(),
-            aspect: 1.0,
         };
         assert!(!it.exists());
     }
 
-    #[test]
-    fn a_picture_reports_the_ratio_its_header_declares() {
-        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        png.extend_from_slice(&13u32.to_be_bytes()); // IHDR chunk length
-        png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&1600u32.to_be_bytes());
-        png.extend_from_slice(&900u32.to_be_bytes());
-        assert!((image_aspect(&png) - 1600.0 / 900.0).abs() < 0.001);
-
-        // Arc's own camera shots are 24-bit BMP, stored bottom-up (negative
-        // height), so the height must be read as signed.
-        let mut bmp = vec![0u8; 54];
-        bmp[..2].copy_from_slice(b"BM");
-        bmp[18..22].copy_from_slice(&800i32.to_le_bytes());
-        bmp[22..26].copy_from_slice(&(-600i32).to_le_bytes());
-        assert!((image_aspect(&bmp) - 800.0 / 600.0).abs() < 0.001);
-
-        // Not an image, or a format with no branch: square, not a panic.
-        assert_eq!(image_aspect(b"hello"), 1.0);
-        assert_eq!(image_aspect(&[]), 1.0);
-    }
 
     #[test]
     fn non_image_items_get_no_thumbnail() {

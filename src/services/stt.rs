@@ -351,7 +351,7 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
         // behind this id is the only way to catch a loopback/Stereo Mix device
         // being the default, which hears the speakers and never the user.
         if let Ok(id) = unsafe { device.GetId() } {
-            eprintln!(
+            log::info!(
                 "stt: device {}",
                 unsafe { id.to_string() }.unwrap_or_default()
             );
@@ -366,7 +366,7 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
         // A muted endpoint returns perfect zeros, which looks exactly like a
         // dead capture path. Say which one it is.
         if let Ok(vol) = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) } {
-            eprintln!(
+            log::info!(
                 "stt: endpoint mute={:?} volume={:?}",
                 unsafe { vol.GetMute() },
                 unsafe { vol.GetMasterVolumeLevelScalar() }
@@ -380,7 +380,7 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
                 unsafe {
                     let _ = vol.SetMute(false, std::ptr::null());
                 }
-                eprintln!("stt: unmuted the endpoint for this run");
+                log::info!("stt: unmuted the endpoint for this run");
             }
         }
     }
@@ -410,7 +410,7 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
         }
     };
     if debug {
-        eprintln!("stt: raw stream={raw}");
+        log::info!("stt: raw stream={raw}");
     }
     if !raw {
         // 1 s shared buffer: enough headroom that a busy frame does not drop
@@ -425,7 +425,7 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
     let bits = unsafe { (*format).wBitsPerSample };
     if debug {
         let tag = unsafe { (*format).wFormatTag };
-        eprintln!("stt: format tag={tag} bits={bits} ch={channels} rate={rate}");
+        log::info!("stt: format tag={tag} bits={bits} ch={channels} rate={rate}");
     }
     // Shared-mode mix format is float32 on every Windows endpoint in practice;
     // 16-bit is the only other thing the mixer offers, so anything else bails
@@ -515,7 +515,7 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
             let gate = floor.max(0.006);
             elapsed += seconds;
             if debug {
-                eprintln!("stt: t={elapsed:.2}s rms={rms:.4} gate={gate:.4}");
+                log::info!("stt: t={elapsed:.2}s rms={rms:.4} gate={gate:.4}");
             }
             if rms > gate {
                 if !heard && HUD_ON.load(Ordering::Relaxed) {
@@ -604,7 +604,7 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
     }
     if debug {
         let peak = mono.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
-        eprintln!(
+        log::info!(
             "stt: captured {} samples @ {rate} Hz, peak {peak:.4}",
             mono.len()
         );
@@ -775,7 +775,7 @@ fn heard_wake(pcm: &[f32], rate: u32) -> bool {
     if std::env::var("ARC_STT_DEBUG").is_ok() {
         // The only way to see what the probe actually heard: without it a
         // missed wake word is indistinguishable from a dead mic.
-        eprintln!("stt: probe {:?}", heard);
+        log::info!("stt: probe {:?}", heard);
     }
     heard.is_some_and(|t| wake_split(&t).is_some())
 }
@@ -977,7 +977,7 @@ fn transcribe_pcm(pcm: &[f32]) -> Option<String> {
         // and re-run through whisper-cli with different flags.
         let path = std::env::temp_dir().join("arc-stt-last.wav");
         let _ = std::fs::write(&path, &wav);
-        eprintln!("stt: dumped {}", path.display());
+        log::info!("stt: dumped {}", path.display());
     }
     if let Some(port) = server() {
         if let Some(text) = post_wav(port, &wav) {

@@ -130,7 +130,7 @@ pub enum Node {
         text: String,
         style: TextStyle,
     },
-    /// Decoded image (album art, thumbnails) stretched into `rect`.
+    /// Decoded image (album art, thumbnails) drawn into `rect`.
     Image {
         rect: Rect,
         /// Handle produced by the platform layer's image cache.
@@ -144,6 +144,9 @@ pub enum Node {
         /// Gaussian blur applied before the mask, in logical pixels. `0.0`
         /// draws the plain bitmap (the renderer's fast path).
         blur: f32,
+        /// Crop the source to `rect`'s aspect instead of stretching it, so a
+        /// wide picture fills a square tile without distorting.
+        cover: bool,
     },
     /// Sprite: a frame of an image (a spritesheet cell), cropped to `src`.
     Sprite {

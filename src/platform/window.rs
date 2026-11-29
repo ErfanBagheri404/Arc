@@ -122,7 +122,6 @@ fn apply_acrylic(hwnd: HWND) {
     }
 }
 
-
 /// TEMP hover-diag: cursor x/y packed (low16=x, high16=y).
 pub static DBG_HOVER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// TEMP hover-diag: body left (low16) / right (high16).
@@ -329,7 +328,7 @@ static HOOK_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsiz
 /// closes; every other key keeps flowing to whatever has focus.
 pub fn set_typing(on: bool) {
     if std::env::var("ARC_DBG_KEY").is_ok() {
-        eprintln!("arc-set-typing {on}");
+        log::info!("arc-set-typing {on}");
     }
     TYPING.store(on, std::sync::atomic::Ordering::SeqCst);
 }
@@ -341,7 +340,7 @@ pub fn set_typing(on: bool) {
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use std::sync::atomic::Ordering::SeqCst;
     if std::env::var("ARC_DBG_KEY").is_ok() {
-        eprintln!(
+        log::info!(
             "arc-hook entry code={code} typing={} hwnd_null={}",
             TYPING.load(SeqCst),
             HOOK_HWND.load(SeqCst) == 0
@@ -362,7 +361,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     };
     let digit = (0x30..=0x39).contains(&vk) || (0x60..=0x69).contains(&vk);
     if std::env::var("ARC_DBG_KEY").is_ok() {
-        eprintln!(
+        log::info!(
             "arc-key hook vk={vk:#x} typing={}",
             TYPING.load(std::sync::atomic::Ordering::Relaxed)
         );
@@ -1512,7 +1511,7 @@ impl Drop for Overlay {
         // Off the shell's drop list while the window still exists.
         drop::uninstall(self.hwnd);
         drop(&mut self.drop_target);
-        
+
         // Off the shell's drop list while the window still exists.
         drop::uninstall(self.hwnd);
         let _ = self.drop_target.take();

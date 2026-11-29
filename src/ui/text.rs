@@ -26,7 +26,16 @@ use crate::core::scene::{TextStyle, Weight};
 mod em {
     pub const SPACE: f32 = 0.26;
     /// Digits, proportional figures (a font's `0` is usually not a rectangle).
+    /// A coarse fallback for non-ASCII digits; ASCII ones use `DIGIT_ADV`.
     pub const DIGIT_PROP: f32 = 0.556;
+    /// The ten proportional figures' own advances, in em, read off the bundled
+    /// Inter. The renderer draws with `DrawText`, which has no font-feature
+    /// hook, so `tnum` never reaches the glyphs and these are what ships: `1`
+    /// is the narrow one at 0.407, `4` the widest at 0.646. A reel that assumed
+    /// one width would step each figure off its true origin by up to 0.24em.
+    pub const DIGIT_ADV: [f32; 10] = [
+        0.6309, 0.4067, 0.6099, 0.6177, 0.6460, 0.5933, 0.6201, 0.5659, 0.6187, 0.6201,
+    ];
     /// Digits with the `tnum` feature on: every digit is one advance, which is
     /// what stops a running clock from twitching.
     pub const DIGIT_TABULAR: f32 = 0.60;
@@ -39,6 +48,13 @@ mod em {
     pub const M_UPPER: f32 = 0.86;
     pub const W_UPPER: f32 = 0.94;
 }
+
+/// The band a figure's ink actually fills, in em: the union of the ten digits'
+/// bounding boxes in the bundled Inter (`yMin` -20, `yMax` 1513, over 2048
+/// units per em). The line box is 1.21em and DirectWrite centres it in the
+/// text box, so this band is centred in the box too — a reel can clip to the
+/// ink and step by exactly this height, and the two faces meet with no void.
+pub const DIGIT_INK: f32 = 0.7485;
 
 /// Heavier weights carry a slightly wider advance at the same nominal size
 /// (the glyphs get wider before they get taller).
@@ -63,7 +79,7 @@ fn advance_em(ch: char, tabular: bool) -> f32 {
             if tabular {
                 em::DIGIT_TABULAR
             } else {
-                em::DIGIT_PROP
+                em::DIGIT_ADV[ch as usize - '0' as usize]
             }
         }
         'i' | 'l' | 'j' | 'I' | '.' | ',' | ':' | ';' | '!' | '|' | '\'' | '`' | '·' => em::THIN,
@@ -217,10 +233,21 @@ mod tests {
     fn proportional_digits_may_differ_but_stay_in_family() {
         let prop = regular(12.0);
         let tab = TextStyle::numeric(12.0);
-        let a = measure("111", &prop);
-        let b = measure("111", &tab);
-        assert!(a > 0.0 && b > 0.0);
-        assert!((b / a - 1.08).abs() < 0.06, "{a} vs {b}");
+        let one = measure("111", &prop);
+        let zero = measure("000", &prop);
+        // Proportional figures are not one width — `1` is the narrow one, and
+        // a reel that placed it by any other figure's advance would sit off
+        // its column.
+        assert!(one < zero * 0.8, "1 is not narrow: {one} vs {zero}");
+        // Tabular is the one constant advance, so it does not follow the figure.
+        assert!((measure("111", &tab) - measure("000", &tab)).abs() < 1e-6);
+        // The two models still belong to the same family at 12px.
+        let ratio = measure("000", &tab) / zero;
+        assert!(
+            (ratio - 1.0).abs() < 0.06,
+            "{zero} vs {}",
+            measure("000", &tab)
+        );
     }
 
     #[test]

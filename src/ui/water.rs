@@ -694,7 +694,15 @@ mod tests {
         let full = rest.drink.w;
         let undo_center = (rest.undo.x + rest.undo.w * 0.5, rest.undo.y + 8.0);
         assert_ne!(
-            hit(undo_center.0, undo_center.1, 900.0, 600.0, 100.0, false, 0.0),
+            hit(
+                undo_center.0,
+                undo_center.1,
+                900.0,
+                600.0,
+                100.0,
+                false,
+                0.0
+            ),
             Some(Hit::Undo),
             "undo must not be clickable before the split"
         );

@@ -27,9 +27,8 @@ impl log::Log for Stderr {
 
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) {
-            eprintln!("arc {}: {}", record.level(), record.args());
-            // Mirror to %TEMP%\arc.log: a detached launch has no console to
-            // read, and a lost console is exactly when the trace matters.
+            // File only: a detached Arc has no console, and `eprintln!` on an
+            // invalid stderr handle panics — which aborts the whole process.
             if let Some(f) = FILE.get() {
                 if let Ok(mut f) = f.lock() {
                     let _ = writeln!(f, "arc {}: {}", record.level(), record.args());

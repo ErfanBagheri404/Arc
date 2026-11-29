@@ -109,6 +109,7 @@ pub fn content(
         out.push(Node::Image {
             opacity: BACKDROP_ART_ALPHA,
             blur: BACKDROP_BLUR,
+            cover: false,
             rect: bd,
             handle: crate::core::scene::ImageHandle(state.art.unwrap_or_default()),
             radii: bd_r,
@@ -124,6 +125,7 @@ pub fn content(
         out.push(Node::Image {
             opacity: 1.0,
             blur: 0.0,
+            cover: false,
             rect: art_out,
             handle: crate::core::scene::ImageHandle(prev),
             radii: CornerRadii::uniform(8.0),
@@ -136,6 +138,7 @@ pub fn content(
             1.0
         },
         blur: 0.0,
+        cover: false,
         rect: art_out,
         handle: state
             .art
@@ -258,6 +261,7 @@ pub fn backdrop(fw: f32, fh: f32, radii: CornerRadii, state: &MediaState) -> Vec
     out.push(Node::Image {
         opacity: BACKDROP_ART_ALPHA,
         blur: BACKDROP_BLUR,
+        cover: false,
         rect: bd,
         handle: crate::core::scene::ImageHandle(state.art.unwrap_or_default()),
         radii,

@@ -36,7 +36,7 @@ pub mod timer;
 pub mod usage;
 pub mod water;
 
-pub use text::{line_height, measure};
+pub use text::{line_height, measure, DIGIT_INK};
 
 /// The island's brand name, shown in the panel header.
 #[allow(dead_code)]
@@ -163,6 +163,10 @@ pub const PILL_PET_PAD: f32 = 5.0;
 /// `viz_bars`) because the pill's flank layout reserves the same slot width.
 const VIZ_BAR_W: f32 = 2.0;
 const VIZ_GAP: f32 = 2.0;
+/// Bars per spectrum row; the audio service publishes exactly this many.
+const VIZ_N: usize = crate::services::audio::BANDS_N;
+/// Row width, used for the glyph slot reservation and the flank geometry.
+const VIZ_W: f32 = VIZ_BAR_W * VIZ_N as f32 + VIZ_GAP * (VIZ_N as f32 - 1.0);
 // Collapsed-pill now-playing strip (MusicNotch pattern): art + title.
 const PILL_ART: f32 = 16.0;
 const PILL_ART_RADIUS: f32 = 4.5;
@@ -368,7 +372,7 @@ pub struct ViewState {
     /// Content swap motion for the iOS-style tab transition: fades out
     /// then the new tab rises in. Settled (rise = 1) when idle.
     pub tab_swap: TabSwap,
-    /// Four-bar audio visualizer, stepped by the app thread.
+    /// Bar audio visualizer, stepped by the app thread.
     pub viz: Viz,
     /// The tab the swap is leaving behind; its body is what fades out.
     /// Only meaningful while `tab_swap` is animating.
@@ -686,7 +690,6 @@ impl ViewState {
             self.clip_entries.len(),
             x,
             y,
-            shelf::aspect_of(self.camera_size),
         )
     }
 
@@ -733,7 +736,15 @@ impl ViewState {
         if self.active_tab != WATER_TAB || !self.content_visible() {
             return None;
         }
-        water::hit(x, y, self.island_width, self.island_height, row_band_top(), self.content_visible(), 1.0)
+        water::hit(
+            x,
+            y,
+            self.island_width,
+            self.island_height,
+            row_band_top(),
+            self.content_visible(),
+            1.0,
+        )
     }
 
     /// The pet's drawn scale factor: 1.0 plus the user's size offset, held
@@ -808,6 +819,11 @@ fn tab_boxes(fw: f32, active: usize, prev: usize, reveal: f32) -> Vec<(f32, f32)
 /// silhouette, and everything outside it is the layered window's transparency.
 pub const BODY_ALPHA: f32 = 1.0;
 
+/// How far the open Media panel's body leans toward the album-art accent. The
+/// panel stays a dark surface; the cover only warms it. Multiplied by the open
+/// spring so the tint arrives with the panel, never on the collapsed pill.
+pub const MEDIA_TINT: f32 = 0.18;
+
 /// Build one frame. Pure: same input, same output.
 pub fn build(state: &ViewState) -> Frame {
     let (fw, fh) = (state.island_width, state.island_height);
@@ -823,6 +839,13 @@ pub fn build(state: &ViewState) -> Frame {
         island_radius(open)
     };
     let peek_t = state.peek_t.clamp(0.0, 1.0);
+    // Everything that lives in the pill's own face — glyph, HUD, peek content —
+    // fades out across the first half of the morph. One curve, so a HUD armed
+    // while the pill was collapsed cannot stay pinned over the arriving panel:
+    // clicking the notch leaves the cursor hovering it, `peek_t` stays 1, and a
+    // peek branch weighted by `peek_t` alone draws its HUD on the open panel's
+    // centre until the HUD's own timeout expires.
+    let slot_fade = 1.0 - layout::ease(open / layout::PILL_GLYPH_FADE_OUT_END);
     // Collapsed AND expanded: concave ear wings at the top corners (negative
     // radius) — that silhouette is what reads as "attached to the notch", in
     // both the minimized pill and the open panel. Hover (peek) is the only
@@ -856,13 +879,24 @@ pub fn build(state: &ViewState) -> Frame {
         bottom_right: bottom_r,
     }
     .clamped(fw, fh);
+    let mut body_fill = Rgba {
+        a: state.notch_bg.a * BODY_ALPHA,
+        ..state.notch_bg
+    };
+    // Media tab: wash the panel with the cover's dominant colour. `open` gates
+    // it so the collapsed pill keeps the plain notch background.
+    if state.active_tab == MEDIA_TAB {
+        if let Some(accent) = state.media.accent {
+            let k = MEDIA_TINT * open;
+            body_fill.r += (accent.r - body_fill.r) * k;
+            body_fill.g += (accent.g - body_fill.g) * k;
+            body_fill.b += (accent.b - body_fill.b) * k;
+        }
+    }
     scene.push(Node::RoundRect {
         rect: frame,
         radii: body_radii,
-        fill: Rgba {
-            a: state.notch_bg.a * BODY_ALPHA,
-            ..state.notch_bg
-        },
+        fill: body_fill,
     });
 
     // A zero-sized island emits nothing else: there is nothing to lay out inside,
@@ -932,7 +966,7 @@ pub fn build(state: &ViewState) -> Frame {
     //    peek surface instead of replacing it, and the glyph below is weighted by
     //    `peek_out` so the two centred marks never stack.
     if peek_t > 0.0 {
-        let opacity = peek_t;
+        let opacity = peek_t * slot_fade;
         if opacity > 0.0 && state.listen.is_none() {
             // A live HUD takes the glyph's slot
             match &state.hud {
@@ -990,7 +1024,7 @@ pub fn build(state: &ViewState) -> Frame {
     //    dissolves instead of vanishing under the arriving panel content. Weighted
     //    by `peek_out`: the peek surface owns the centred slot whenever it is up.
     let peek_out = 1.0 - peek_t;
-    let glyph_opacity = (1.0 - layout::ease(open / layout::PILL_GLYPH_FADE_OUT_END)) * peek_out;
+    let glyph_opacity = slot_fade * peek_out;
     // A zero-alpha squircle still costs a tessellation, and an alpha-0 glyph in
     // the scene is how the "notch won't open" regression looked: a fully open
     // panel with an invisible overlay hiding it. Drop the node instead.
@@ -1058,13 +1092,13 @@ pub fn build(state: &ViewState) -> Frame {
         // The centred mark owns a slot the rows may not cross: a standing label
         // flows right out of x = 10 and would otherwise be drawn through the
         // mascot. Widths mirror section 2 — the pet is the pill-height cell,
-        // the spectrum and the resting glyph are both `VIZ_BAR_W*4 + VIZ_GAP*3`.
+        // the spectrum and the resting glyph share `VIZ_W`.
         let slot_w = match (&state.pet, state.media.playing) {
             (Some(p), false) => {
                 let (_, _, sw, sh) = crate::services::pet::frame_rect(p.frame);
                 ((layout::PILL_H_REF - PILL_PET_PAD * 2.0) * state.pet_scale()) * (sw / sh)
             }
-            _ => VIZ_BAR_W * 4.0 + VIZ_GAP * 3.0,
+            _ => VIZ_W,
         };
         let slot_left = ((fw - slot_w) / 2.0 - 8.0).max(0.0);
         let mut x = 10.0f32;
@@ -1285,7 +1319,6 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
             state.hover_shelf,
             &pop,
             state.camera,
-            state.camera_size,
             state.camera_frame.as_ref(),
         )
     } else if tab == USAGE_TAB {
@@ -1298,7 +1331,14 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
             crate::services::usage::now_secs() as i64,
         )
     } else if tab == WATER_TAB {
-        water::content(fw, fh, tab_bottom, &state.water, water_pct(&state.water), 1.0)
+        water::content(
+            fw,
+            fh,
+            tab_bottom,
+            &state.water,
+            water_pct(&state.water),
+            1.0,
+        )
     } else if tab == HOME_TAB {
         control::content(fw, fh, tab_bottom, state)
     } else {
@@ -1380,7 +1420,11 @@ fn battery_pill(p: &Power) -> BatteryPill {
         track,
         // Atoll's glyphColor: white while charging (the bolt sits on a full
         // fill), black on every other fill colour.
-        text: if p.charging { BATTERY_WHITE } else { Rgba::BLACK },
+        text: if p.charging {
+            BATTERY_WHITE
+        } else {
+            Rgba::BLACK
+        },
         glyph: if p.charging {
             Some("bolt")
         } else if p.plugged {
@@ -1430,10 +1474,7 @@ mod battery_pill_tests {
             BATTERY_GREEN
         );
         // Saver wins over everything.
-        assert_eq!(
-            battery_pill(&p(15, true, true, true)).color,
-            BATTERY_YELLOW
-        );
+        assert_eq!(battery_pill(&p(15, true, true, true)).color, BATTERY_YELLOW);
         // A full pill is green even off AC.
         assert_eq!(
             battery_pill(&p(100, false, false, false)).color,
@@ -2012,7 +2053,7 @@ fn pill_copied(fw: f32, fh: f32, opacity: f32, preview: &str) -> Vec<Node> {
             rect: put(fw, fh, Rect::new(track.x + PILL_SIDE_PAD, ty, body_w, clh)),
             text: body,
             style: TextStyle {
-                color: layout::fade(Rgba::rgba(1.0, 1.0, 1.0, 0.62), opacity),
+                color: layout::fade(Rgba::rgba(1.0, 1.0, 1.0, 1.0), opacity),
                 ..style
             },
         });
@@ -2069,12 +2110,12 @@ fn content_rows(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
         .collect()
 }
 
-/// Four-bar audio visualizer (Atoll's `AudioSpectrum`): springs chase the
+/// Bar audio visualizer (Atoll's `AudioSpectrum`): springs chase the
 /// output meter, so bars decay smoothly between poll ticks and never teleport.
 /// Pure state — the app thread steps it; `build` only reads heights.
 #[derive(Debug, Clone)]
 pub struct Viz {
-    bars: [crate::core::anim::Spring; 4],
+    bars: [crate::core::anim::Spring; VIZ_N],
     /// Free-running phase for the idle sway. A flat mix (or a muted video)
     /// would leave the springs parked on one target, so the pill would stop
     /// repainting mid-playback; the sway keeps the row visibly alive.
@@ -2105,7 +2146,7 @@ impl Viz {
     /// `animating` true forever — the notch redrawing 60 times a second while
     /// idle. The springs simply freeze and hold their last heights; playback
     /// relights them from that value.
-    pub fn step(&mut self, dt: f32, levels: [f32; 4], playing: bool) -> bool {
+    pub fn step(&mut self, dt: f32, levels: [f32; VIZ_N], playing: bool) -> bool {
         if !playing {
             return false;
         }
@@ -2128,8 +2169,8 @@ impl Viz {
     }
 
     /// Current heights, 0..=1.
-    pub fn heights(&self) -> [f32; 4] {
-        let mut out = [0.0f32; 4];
+    pub fn heights(&self) -> [f32; VIZ_N] {
+        let mut out = [0.0f32; VIZ_N];
         for (o, b) in out.iter_mut().zip(self.bars.iter()) {
             *o = b.value().clamp(0.05, 1.0);
         }
@@ -2150,46 +2191,14 @@ fn pill_media(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
 
     let accent = state.media.accent.unwrap_or(Rgba::rgb(0.8, 0.2, 0.3));
 
-    // Accent-coloured shadow behind the cover, synced to the art's dominant
-    // colour. The renderer has no blur node, so the falloff is a stack of
-    // rings: outermost first, each band painted at its own absolute alpha so
-    // the halo reads as a gradient (inner rings overwrite, never accumulate).
-    // A linear-alpha stack (the old 4 × 0.2) composited to a flat 0.6 slab
-    // with 3 px banding.
-    //
-    // The pill is only 32 px tall and the cover sits 8 px from the top, so the
-    // halo is deliberately elliptical: 1.55 px of reach per ring sideways, 0.78
-    // vertically. Vertical reach stops at the frame edge (a clipped glow reads
-    // as a hard line against the wallpaper); horizontal reach uses the ear
-    // padding the frame already reserves. Saturating the accent for the glow
-    // only keeps the tint recognisable from the cover without turning the
-    // lyrics tint radioactive.
-    const HALO: usize = 10;
-    let (gh, gs, gv) = accent.to_hsv();
-    let glow = Rgba::from_hsv(gh, (gs * 1.3).min(1.0), (gv * 1.08).min(1.0));
-    for k in (1..=HALO).rev() {
-        let t = (k - 1) as f32 / HALO as f32; // 0 at the cover, 1 at the edge
-        let px = k as f32 * 1.55;
-        let py = k as f32 * 0.78;
-        let a = alpha * 0.5 * (1.0 - t).powf(1.9);
-        if a <= 0.004 {
-            continue;
-        }
-        out.push(Node::RoundRect {
-            rect: put(
-                fw,
-                fh,
-                Rect::new(x_art - px, y_art - py, art + px * 2.0, art + py * 2.0),
-            ),
-            radii: CornerRadii::uniform(PILL_ART_RADIUS + py),
-            fill: layout::fade(glow, a),
-        });
-    }
+    // No halo behind the cover: the accent wash lives on the panel body now
+    // (see `MEDIA_TINT`), not as rings spilling past the pill.
 
     // Art thumbnail.
     out.push(Node::Image {
         opacity: 1.0,
         blur: 0.0,
+        cover: false,
         rect: put(fw, fh, Rect::new(x_art, y_art, art, art)),
         handle: state
             .media
@@ -2200,8 +2209,7 @@ fn pill_media(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
     });
 
     // Viz bars at the right edge, coloured by the cover accent.
-    let viz_total = VIZ_BAR_W * 4.0 + VIZ_GAP * 3.0;
-    let viz_x0 = fw - PILL_MEDIA_INSET - viz_total;
+    let viz_x0 = fw - PILL_MEDIA_INSET - VIZ_W;
     let cy = fh / 2.0;
     let heights = state.viz.heights();
     for (i, h) in heights.iter().enumerate() {
@@ -2227,8 +2235,7 @@ fn pill_media(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
 fn viz_bars(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
     const MAX_H: f32 = 14.0;
     let heights = state.viz.heights();
-    let total = VIZ_BAR_W * 4.0 + VIZ_GAP * 3.0;
-    let x0 = (fw - total) / 2.0;
+    let x0 = (fw - VIZ_W) / 2.0;
     let cy = fh / 2.0;
     heights
         .iter()
@@ -2640,10 +2647,50 @@ mod tests {
                 .any(|n| matches!(n, Node::Text { text, .. } if text == "Late Night Drive")),
             "the pill carries no track title — cover + visualizer only"
         );
-        // With no duration there is no progress group: 1 body + 15 pill nodes
-        // (10 halo rings, the cover, four spectrum bars).
+        // With no duration there is no progress group: 1 body + the cover and
+        // one spectrum bar per band. No halo rings.
         v.media.duration = None;
-        assert_eq!(all_nodes(&build(&v)).len(), 1 + 15);
+        assert_eq!(all_nodes(&build(&v)).len(), 1 + 1 + VIZ_N);
+    }
+
+    #[test]
+    fn media_tab_washes_the_body_with_the_cover_accent() {
+        let accent = Rgba::rgb(0.9, 0.1, 0.2);
+        let body_fill = |v: &ViewState| {
+            let Node::RoundRect { fill, .. } = &build(v).scene.nodes[0] else {
+                panic!("first node must be the body")
+            };
+            *fill
+        };
+
+        let mut media = view(MEDIA_TAB, None);
+        media.media.accent = Some(accent);
+        let tinted = body_fill(&media);
+        let plain = media.notch_bg;
+        let k = MEDIA_TINT;
+        for (got, want) in [
+            (tinted.r, plain.r + (accent.r - plain.r) * k),
+            (tinted.g, plain.g + (accent.g - plain.g) * k),
+            (tinted.b, plain.b + (accent.b - plain.b) * k),
+        ] {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "media body must blend {k} of the accent: {tinted:?} vs {plain:?}"
+            );
+        }
+
+        let mut home = media;
+        home.active_tab = HOME_TAB;
+        assert_eq!(body_fill(&home), plain, "home panel keeps the plain body");
+
+        let mut pill = view_sized(PILL_W_REF, PILL_H_REF);
+        pill.active_tab = MEDIA_TAB;
+        pill.media.accent = Some(accent);
+        assert_eq!(
+            body_fill(&pill),
+            plain,
+            "collapsed pill keeps the plain body"
+        );
     }
 
     #[test]
@@ -3507,6 +3554,38 @@ mod tests {
         }
     }
 
+    /// Clicking the notch leaves the cursor hovering it, so `peek_t` stays 1
+    /// while `open` climbs. The hover surface must share the glyph's fade: a HUD
+    /// armed while the pill was collapsed (a running timer, a brightness step)
+    /// otherwise stays pinned to the open panel's centre until it times out.
+    #[test]
+    fn the_peek_surface_fades_with_the_glyph_when_the_panel_opens() {
+        let mut hovering = view_sized(PANEL_W_REF, PANEL_H_REF);
+        hovering.peek = true; // cursor still over the notch after the click
+        hovering.peek_t = 1.0;
+        hovering.hud_alpha = 1.0;
+        hovering.hud = Some(crate::app::hud::Hud::Battery {
+            percent: 42,
+            charging: false,
+            low: false,
+        });
+        let mut quiet = hovering.clone();
+        quiet.hud = None;
+
+        let f = build(&hovering);
+        assert_eq!(
+            all_nodes(&f).len(),
+            all_nodes(&build(&quiet)).len(),
+            "a live HUD must not add nodes over the open panel: {:#?}",
+            f.scene.nodes
+        );
+        assert!(
+            find_text(&f, "42 %").is_none(),
+            "the HUD readout must not sit on the open panel: {:#?}",
+            f.scene.nodes
+        );
+    }
+
     /// The companion of the test above: on hover-out the mode flag drops first,
     /// so the hover surface must ride `peek_t` down frame by frame instead of
     /// disappearing in one — that single-frame hole is the missing fade.
@@ -3773,7 +3852,11 @@ mod tests {
         v.media.playing = true;
         v.media.title = "Track".into();
         let playing = build(&v);
-        assert_eq!(wide(&playing, 2.0), 4, "four 2 px bars while a track plays");
+        assert_eq!(
+            wide(&playing, VIZ_BAR_W),
+            VIZ_N,
+            "one 2 px bar per band while a track plays"
+        );
         v.media.playing = false;
         let paused = build(&v);
         assert_eq!(wide(&paused, 2.0), 0, "paused: the resting glyph, no bars");
@@ -3804,7 +3887,7 @@ mod tests {
         // Playing wins over the pet: the pill shows the spectrum, not the mascot.
         v.media.playing = true;
         let playing = build(&v);
-        assert_eq!(wide(&playing, 2.0), 4);
+        assert_eq!(wide(&playing, VIZ_BAR_W), VIZ_N);
         assert_eq!(
             all_nodes(&playing)
                 .iter()
@@ -4124,8 +4207,22 @@ mod tests {
         };
         let (sx, sy) = at("Start");
         assert_eq!(v.timer_hit(sx, sy), Some(timer::Hit::Toggle));
-        let (dx, dy) = at("25:00");
-        assert_eq!(v.timer_hit(dx, dy), Some(timer::Hit::Digits));
+        // The countdown is one cell per glyph now, so there is no single
+        // "25:00" Text node to look up: click its group's centre.
+        let digits = all_nodes(&f)
+            .into_iter()
+            .find_map(|n| match n {
+                Node::Group { rect, children }
+                    if children
+                        .iter()
+                        .any(|c| matches!(c, Node::Text { text, .. } if text == ":")) =>
+                {
+                    Some(rect.center())
+                }
+                _ => None,
+            })
+            .expect("the digits group");
+        assert_eq!(v.timer_hit(digits.0, digits.1), Some(timer::Hit::Digits));
         let (cx, cy) = at("50m");
         assert_eq!(v.timer_hit(cx, cy), Some(timer::Hit::Preset(3)));
         // The right column: its title hits, the timer's side does not.
@@ -4165,12 +4262,12 @@ mod tests {
     #[test]
     fn the_spectrum_moves_even_on_a_silent_meter() {
         let mut viz = Viz::default();
-        assert!(!viz.step(1.0 / 60.0, [0.0; 4], false));
+        assert!(!viz.step(1.0 / 60.0, [0.0; VIZ_N], false));
 
         let before = viz.heights();
-        assert!(viz.step(1.0 / 60.0, [0.0; 4], true));
+        assert!(viz.step(1.0 / 60.0, [0.0; VIZ_N], true));
         for _ in 0..45 {
-            viz.step(1.0 / 60.0, [0.0; 4], true);
+            viz.step(1.0 / 60.0, [0.0; VIZ_N], true);
         }
         let after = viz.heights();
         assert!(
@@ -4234,7 +4331,6 @@ mod tests {
         let item = |path: &str| crate::services::shelf::Item {
             path: path.into(),
             thumb: crate::core::scene::ImageHandle::default(),
-            aspect: 1.0,
         };
         let mut v = view_sized(PANEL_W_REF, 640.0);
         let a = item("a.png");

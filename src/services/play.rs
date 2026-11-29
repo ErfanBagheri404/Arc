@@ -1,11 +1,9 @@
 //! Play music the user asks for: focus Spotify, wait for its player UI, open
 //! quick search with Ctrl+K, type the query, wait until the result rows are
 //! in the automation tree, then press Shift+Enter to play the top result.
-//! When Spotify is unavailable the query is handed to
-//! `streamify-desktop://play`.
+//! Spotify is the only player: nothing falls back to another app.
 
 use crate::platform::input;
-use crate::services::media::urlencode;
 use crate::services::shelf;
 
 pub fn start(query: &str) {
@@ -15,38 +13,41 @@ pub fn start(query: &str) {
     }
     // Off the UI thread: Spotify takes keystrokes and may need launching.
     std::thread::spawn(move || {
+        note(&format!("start {q:?}"));
         if !spotify(&q) {
-            handoff(&q);
+            note(&format!("spotify unusable for {q:?}"));
         }
     });
 }
 
 /// Play `q` through Spotify's quick search. Returns false when Spotify cannot
-/// be found, launched, or focused, so the caller can hand off.
+/// be found, launched, or focused.
 fn spotify(q: &str) -> bool {
     let Some((hwnd, _)) = spotify_window() else {
         return false;
     };
-    // A minimised CEF window exposes no automation tree, so the document gate
-    // below would time out on a perfectly live app. Restore it first.
-    if !input::focus(hwnd) {
-        log::warn!("play: could not focus Spotify");
-    }
+    note(&format!("window {hwnd:#x}"));
     // A just-launched Spotify has a window long before its web view has drawn
     // anything; keystrokes sent in that gap go nowhere. Wait for the document
-    // element, which only exists once the player UI is loaded.
-    if !spotify_loaded(hwnd, 8_000) {
-        log::warn!("play: Spotify UI did not load");
+    // element, which only exists once the player UI is loaded. The window is
+    // re-looked-up every poll: a cold start can replace the splash window, and
+    // a minimised one exposes no automation tree until restored.
+    let Some(hwnd) = spotify_loaded(30_000) else {
+        note("Spotify UI did not load");
         return false;
+    };
+    note(&format!("UI loaded on {hwnd:#x}"));
+    if !input::focus(hwnd) {
+        note("could not focus Spotify");
     }
-    // From here on Spotify is up and owns the request: a failed search must
-    // not fall through to the Streamify handoff and open a second player.
+    // From here on Spotify owns the request: a failed search must not open a
+    // second player.
     if !spotify_type_search(hwnd, q) {
-        log::warn!("play: Spotify search box never took {q:?}");
+        note(&format!("search box never took {q:?}"));
         return true;
     }
     if !spotify_results(hwnd, q, 5_000) {
-        log::warn!("play: no Spotify result for {q:?}");
+        note(&format!("no Spotify result for {q:?}"));
         return true;
     }
     // Spotify's own shortcut: Shift+Enter plays the top result without
@@ -55,9 +56,10 @@ fn spotify(q: &str) -> bool {
     for attempt in 1..=2 {
         input::chord(&[0x10], 0x0D);
         if wait_until(2_500, || spotify_playing(hwnd) == Some(true)) {
+            note(&format!("playing {q:?}"));
             return true;
         }
-        log::warn!("play: Shift+Enter did not start {q:?} (attempt {attempt})");
+        note(&format!("Shift+Enter did not start {q:?} (attempt {attempt})"));
     }
     true
 }
@@ -100,17 +102,29 @@ fn spotify_type_search(hwnd: isize, q: &str) -> bool {
     if !input::focus(hwnd) || input::foreground().map(|(h, _)| h) != Some(hwnd) {
         return false;
     }
-    // Esc leaves whatever page is open so Ctrl+K lands on the overlay, not in
-    // a search field that would swallow the keystrokes.
-    input::chord(&[], 0x1B);
-    // Spotify's own shortcut into quick search; UIA SetFocus alone
-    // reports success without moving keyboard focus into the web view.
-    input::chord(&[0x11], 0x4B);
-    // The overlay animates in; keys sent in that gap land on the page instead
-    // of the box and are lost.
-    std::thread::sleep(std::time::Duration::from_millis(600));
-    // Ctrl+A replaces an earlier query; Spotify keeps the old text otherwise.
-    for attempt in 1..=2 {
+    // The document element appears while the window is still blank, so wait
+    // for the page's own search box before trusting any keystroke.
+    if !wait_until(15_000, || spotify_search_value(hwnd).is_some()) {
+        note("no search box appeared");
+        return false;
+    }
+    // Cold starts draw the home page long before Ctrl+K does anything, so the
+    // shortcut is retried until the overlay's box actually exists.
+    for attempt in 1..=4 {
+        // Esc leaves whatever page is open so Ctrl+K lands on the overlay, not
+        // in a search field that would swallow the keystrokes.
+        input::chord(&[], 0x1B);
+        // Spotify's own shortcut into quick search; UIA SetFocus alone
+        // reports success without moving keyboard focus into the web view.
+        input::chord(&[0x11], 0x4B);
+        // The overlay animates in; keys sent in that gap land on the page
+        // instead of the box and are lost.
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        if spotify_search_value(hwnd).is_none() {
+            note(&format!("no search overlay yet (attempt {attempt})"));
+            continue;
+        }
+        // Ctrl+A replaces an earlier query; Spotify keeps the old text.
         input::chord(&[0x11], 0x41);
         input::chord(&[], 0x2E);
         for ch in q.chars() {
@@ -122,7 +136,10 @@ fn spotify_type_search(hwnd: isize, q: &str) -> bool {
         }) {
             return true;
         }
-        log::warn!("play: search box did not take {q:?} (attempt {attempt})");
+        note(&format!(
+            "search box did not take {q:?} (attempt {attempt}, box {:?})",
+            spotify_search_value(hwnd)
+        ));
     }
     false
 }
@@ -152,9 +169,10 @@ fn with_root<T>(
 }
 
 /// The text currently in quick search's box; the only proof that keystrokes
-/// landed before the result tree is trusted. The box is a combo box named
-/// "What do you want to play?" — the only edit on the window is CEF's hidden
-/// omnibox, which never holds the query.
+/// landed before the result tree is trusted. The box is the combo box named
+/// "What do you want to play?" — the home page has its own sort combo box
+/// ("Recents"), so the name is what identifies the overlay. None means the
+/// overlay is not open.
 fn spotify_search_value(hwnd: isize) -> Option<String> {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
@@ -169,19 +187,27 @@ fn spotify_search_value(hwnd: isize) -> Option<String> {
             )
             .ok()?;
         let boxes = root.FindAll(TreeScope_Descendants, &condition).ok()?;
-        // Spotify exposes a stale, empty copy of the box before the live one;
-        // the overlay's input is the last combo box in tree order.
+        // The home page keeps its own box with the same name; the overlay's
+        // live copy is the last one in tree order.
         let mut last = None;
         for i in 0..boxes.Length().unwrap_or(0) {
             let Ok(edit) = boxes.GetElement(i) else {
                 continue;
             };
+            let Ok(name) = edit.CurrentName() else {
+                continue;
+            };
+            if !name.to_string().eq_ignore_ascii_case("What do you want to play?") {
+                continue;
+            }
             let Ok(value) =
                 edit.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             else {
                 continue;
             };
-            last = value.CurrentValue().ok().map(|v| v.to_string());
+            if let Ok(value) = value.CurrentValue() {
+                last = Some(value.to_string());
+            }
         }
         last
     })
@@ -314,10 +340,11 @@ fn spotify_window() -> Option<(isize, String)> {
     None
 }
 
-/// Poll the window's UI Automation tree for its document element. The element
-/// is absent while the web view is still starting, so finding it is the only
-/// reliable "the player can take keys now" signal.
-fn spotify_loaded(hwnd: isize, max_ms: u64) -> bool {
+/// Poll the running window's UI Automation tree for its document element. The
+/// element is absent while the web view is still starting, so finding it is the
+/// only reliable "the player can take keys now" signal. Returns the window that
+/// passed, which may differ from the one first spotted.
+fn spotify_loaded(max_ms: u64) -> Option<isize> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::System::Variant::{VARIANT, VT_I4};
@@ -336,36 +363,39 @@ fn spotify_loaded(hwnd: isize, max_ms: u64) -> bool {
         let Ok(automation) =
             CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
         else {
-            return false;
-        };
-        let Ok(root) = automation.ElementFromHandle(HWND(hwnd as *mut _)) else {
-            log::warn!("play: ElementFromHandle {hwnd:#x} failed");
-            return false;
+            return None;
         };
         let mut kind: VARIANT = core::mem::zeroed();
         (*kind.Anonymous.Anonymous).vt = VT_I4;
         (*kind.Anonymous.Anonymous).Anonymous.lVal = UIA_DocumentControlTypeId.0;
         let Ok(condition) = automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &kind)
         else {
-            log::warn!("play: CreatePropertyCondition failed");
-            return false;
+            note("CreatePropertyCondition failed");
+            return None;
         };
         let mut waited = 0;
-        let mut first_err = true;
+        let mut woken = false;
         loop {
-            // `FindFirst` returns `Err(E_NOTFOUND)` while the document is
-            // still missing, so `is_ok()` is exactly "the UI is loaded".
-            match root.FindFirst(TreeScope_Descendants, &condition) {
-                Ok(_) => return true,
-                Err(e) => {
-                    if first_err {
-                        log::info!("play: no document yet: {e}");
-                        first_err = false;
+            // A window with no document is a half-dead instance: the process
+            // still owns a top-level handle but its web view is gone, and it
+            // never recovers on its own. Asking the shell to open Spotify again
+            // gets a fresh window while this loop keeps polling for it.
+            if !woken && waited >= 6_000 {
+                woken = true;
+                note("window has no UI, asking the shell to reopen Spotify");
+                shelf::open_uri("spotify:");
+            }
+            if let Some((hwnd, _)) = input::find_exe("Spotify.exe") {
+                if let Ok(root) = automation.ElementFromHandle(HWND(hwnd as *mut _)) {
+                    // `FindFirst` returns `Err(E_NOTFOUND)` while the document
+                    // is still missing, so `is_ok()` is exactly "UI loaded".
+                    if root.FindFirst(TreeScope_Descendants, &condition).is_ok() {
+                        return Some(hwnd);
                     }
                 }
             }
             if waited >= max_ms {
-                return false;
+                return None;
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
             waited += 250;
@@ -373,30 +403,26 @@ fn spotify_loaded(hwnd: isize, max_ms: u64) -> bool {
     }
 }
 
-fn handoff(q: &str) {
-    let link = link(q);
-    if !shelf::open_uri(&link) {
-        log::warn!("play: could not open {link}");
+/// One line per step in `%LOCALAPPDATA%\Arc\play.log`. The crate has no
+/// logger, and a failed search is otherwise invisible once the thread ends.
+fn note(message: &str) {
+    use std::io::Write as _;
+    let Ok(base) = std::env::var("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = std::path::Path::new(&base).join("Arc");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("play.log"))
+    {
+        let _ = writeln!(file, "{message}");
     }
-}
-
-fn link(q: &str) -> String {
-    format!("streamify-desktop://play?q={}", urlencode(q))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::link;
-
-    #[test]
-    fn link_encodes_the_query() {
-        assert_eq!(
-            link("Daft Punk & Pharrell"),
-            "streamify-desktop://play?q=Daft%20Punk%20%26%20Pharrell"
-        );
-    }
-
-
     /// Text of Spotify's bottom bar, e.g. "No Surprises by Radiohead".
     fn now_playing(hwnd: isize) -> String {
         use windows::Win32::UI::Accessibility::*;
@@ -469,7 +495,7 @@ mod tests {
     }
 
     /// Live: a query with no Spotify result must leave the player alone and
-    /// must not fall through to the Streamify handoff. Run with
+    /// must not open another player. Run with
     /// `cargo test spotify_no_result_does_not_play -- --ignored --nocapture`.
     #[test]
     #[ignore = "launches Spotify"]
@@ -490,7 +516,7 @@ mod tests {
         assert_eq!(super::spotify_playing(hwnd), Some(false), "gibberish played");
         assert_eq!(now_playing(hwnd), before, "bar changed");
         crate::platform::input::chord(&[], 0x1B);
-        eprintln!("no result -> nothing played, no handoff");
+        eprintln!("no result -> nothing played");
     }
 
     /// Live smoke test: search Spotify and play the top result. Run with
@@ -518,6 +544,9 @@ mod tests {
     fn spotify_launch_waits_for_ui() {
         let (hwnd, _) = super::spotify_window().expect("Spotify window");
         assert!(crate::platform::input::focus(hwnd), "focus");
-        assert!(super::spotify_loaded(hwnd, 20_000), "UI never loaded");
+        assert!(
+            super::spotify_loaded(20_000).is_some(),
+            "UI never loaded"
+        );
     }
 }

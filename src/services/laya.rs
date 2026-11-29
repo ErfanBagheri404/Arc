@@ -457,7 +457,7 @@ fn run(rx: &std::sync::mpsc::Receiver<String>, shared: &Arc<Mutex<LayaState>>) {
                     let t_load = std::time::Instant::now();
                     model = load(&dir);
                     if model.is_some() {
-                        eprintln!("laya: ready {} in {}ms", dir.display(), t_load.elapsed().as_millis());
+                        log::info!("laya: ready {} in {}ms", dir.display(), t_load.elapsed().as_millis());
                     } else {
                         log::warn!("laya: could not load {} (onnx + questions.json + tokenizer)", dir.display());
                     }
@@ -465,7 +465,7 @@ fn run(rx: &std::sync::mpsc::Receiver<String>, shared: &Arc<Mutex<LayaState>>) {
                 let t0 = std::time::Instant::now();
                 if let Some(m) = model.as_mut() {
                     if let Some(d) = decide(m, &phrase) {
-                        eprintln!("laya: decided {} ({:.4}) in {}ms", d.action, d.confidence, t0.elapsed().as_millis());
+                        log::info!("laya: decided {} ({:.4}) in {}ms", d.action, d.confidence, t0.elapsed().as_millis());
                         shared.lock().unwrap().decision = Some(d);
                     }
                 }
@@ -476,7 +476,7 @@ fn run(rx: &std::sync::mpsc::Receiver<String>, shared: &Arc<Mutex<LayaState>>) {
                 if let Some(m) = model.take() {
                     if last_use.elapsed() > IDLE_UNLOAD {
                         drop(m);
-                        eprintln!("laya: unloaded (idle {}s)", IDLE_UNLOAD.as_secs());
+                        log::info!("laya: unloaded (idle {}s)", IDLE_UNLOAD.as_secs());
                     } else {
                         model = Some(m);
                     }

@@ -11,12 +11,40 @@ use crate::app::timer::{Timer, PRESETS};
 use crate::core::geom::{CornerRadii, Rect, Rgba};
 use crate::core::scene::{Align, Node, TextStyle, Weight};
 use crate::ui::{
-    layout, line_height, measure, TimerRoll, PANEL_PAD, TIMER_ROLL_SECS, TIMER_ROLL_STAGGER,
+    layout, line_height, measure, TimerRoll, DIGIT_INK, PANEL_PAD, TIMER_ROLL_SECS,
+    TIMER_ROLL_STAGGER,
 };
 
 /// Clamp a rect inside the frame, as every ui module does before emitting.
 fn put(fw: f32, fh: f32, rect: Rect) -> Rect {
     layout::fit(rect, fw, fh)
+}
+
+/// A colon's ink sits 0.107em below a figure's (Inter: colon yMin/yMax
+/// -13/1066, figures -20/1510 over 2048 units), which reads as a colon sagging
+/// under the digits. Lift it by exactly that so both bands share a centre.
+const COLON_LIFT: f32 = 0.1066;
+
+/// One glyph of the countdown, placed on the cell grid. `a` multiplies the
+/// style's alpha, so a turning reel can fade the face it is dropping out and
+/// the one it is bringing in.
+fn face(x: f32, w: f32, digits: Rect, style: &TextStyle, ch: char, dy: f32, a: f32) -> Node {
+    let dy = if ch == ':' {
+        dy - COLON_LIFT * style.size
+    } else {
+        dy
+    };
+    Node::Text {
+        rect: Rect::new(x, digits.y + dy, w, digits.h),
+        text: ch.to_string(),
+        style: TextStyle {
+            color: Rgba {
+                a: style.color.a * a,
+                ..style.color
+            },
+            ..style.clone()
+        },
+    }
 }
 
 /// What a click on the timer column did.
@@ -165,15 +193,17 @@ pub fn content(fw: f32, fh: f32, top: f32, timer: &Timer, roll: Option<&TimerRol
         style: hint,
     });
 
-    // The big countdown: thin, wide, tabular so it never jitters.
+    // The big countdown: thin and wide. Every character gets a fixed cell, the
+    // same grid at rest and mid-roll. A resting single Text is centred by
+    // DirectWrite's true advance while a reel is placed by `measure`'s
+    // approximation, so the row used to jump sideways the moment a roll began
+    // and back when it ended; equal cells also make the columns tabular, so a
+    // figure can never drift into its neighbour.
     let dstyle = TextStyle {
         size: DIGIT_H,
         color: Rgba::rgba(1.0, 1.0, 1.0, 0.85),
-        tabular: true,
-        weight: Weight::Regular,
-        // The box is the whole column: `measure` only approximates the advance
-        // width, so a shrink-wrapped box un-centres the digits by a few px.
-        // DirectWrite is authoritative, and it centres on the true width.
+        tabular: false,
+        weight: Weight::Bold,
         align: Align::Center,
         ..Default::default()
     };
@@ -182,19 +212,34 @@ pub fn content(fw: f32, fh: f32, top: f32, timer: &Timer, roll: Option<&TimerRol
         fh,
         Rect::new(PANEL_PAD, p.digits.y, fw - PANEL_PAD * 2.0, p.digits.h),
     );
+    let label = timer.label();
+    let chars: Vec<char> = label.chars().collect();
+    let cell = (0..=9)
+        .map(|d| measure(&d.to_string(), &dstyle))
+        .fold(0.0f32, f32::max);
+    let row_x = digits.x + (digits.w - cell * chars.len() as f32) * 0.5;
+    let cell_x = |i: usize| row_x + cell * i as f32;
+    // The reel's window is the whole text box, so a turning face is faded by
+    // its alpha instead of being sliced by the clip the moment it moves: a
+    // window only as tall as the ink (0.75em of the 1.30em box) cut both faces
+    // down to slivers, and the crossfade only read near the end of the turn.
+    // The step is still the ink height, so the incoming face lands exactly
+    // where the outgoing one's ink was and the two never show a gap.
+    let ink = DIGIT_INK * DIGIT_H;
+    let mut children = Vec::with_capacity(chars.len());
     match roll {
-        None => out.push(Node::Text {
-            rect: digits,
-            text: timer.label(),
-            style: dstyle,
-        }),
+        None => {
+            for (i, ch) in chars.iter().enumerate() {
+                children.push(face(cell_x(i), cell, digits, &dstyle, *ch, 0.0, 1.0));
+            }
+        }
         Some(r) => {
             // Odometer roll, one reel per column. Only columns whose glyph
             // actually changed move; the colon and untouched figures stay
-            // put. Each reel is clipped to its own advance box, so the old
-            // and new glyphs can never spill into a neighbour.
-            let label = timer.label();
-            let chars: Vec<char> = label.chars().collect();
+            // put. Each reel is clipped to its own cell, so the old and new
+            // glyphs can never spill into a neighbour, and both faces fade —
+            // out for the one leaving, in for the one arriving — so the
+            // overlap in the window reads as motion, not a ghost.
             let from: Vec<char> = r.from.chars().collect();
             // A countdown wheel turns backwards: the old glyph drops away and
             // the next one arrives from above. A jump to a longer time rolls
@@ -218,54 +263,37 @@ pub fn content(fw: f32, fh: f32, top: f32, timer: &Timer, roll: Option<&TimerRol
                     reels += 1;
                 }
             }
-            let mut x = digits.x + (digits.w - measure(&label, &dstyle)) * 0.5;
-            let mut children = Vec::with_capacity(chars.len());
             for (i, ch) in chars.iter().enumerate() {
-                let w = measure(&ch.to_string(), &dstyle);
+                let x = cell_x(i);
                 let t = ((r.t - delay[i]) / TIMER_ROLL_SECS).clamp(0.0, 1.0);
-                let t = t * t * (3.0 - 2.0 * t);
-                let dy = t * digits.h;
+                let e = t * t * (3.0 - 2.0 * t);
+                let dy = e * ink;
                 let (old_dy, new_dy) = if down {
-                    (dy, dy - digits.h)
+                    (dy, dy - ink)
                 } else {
-                    (-dy, digits.h - dy)
+                    (-dy, ink - dy)
                 };
                 match from.get(i) {
                     // Still waiting its turn: show the face it has now.
-                    Some(old) if *old != *ch && r.t < delay[i] => children.push(Node::Text {
-                        rect: Rect::new(x, digits.y, w, digits.h),
-                        text: old.to_string(),
-                        style: dstyle.clone(),
-                    }),
-                    Some(old) if *old != *ch && t < 1.0 => children.push(Node::Clip {
-                        rect: Rect::new(x - 1.0, digits.y, w + 2.0, digits.h),
+                    Some(old) if *old != *ch && r.t < delay[i] => {
+                        children.push(face(x, cell, digits, &dstyle, *old, 0.0, 1.0))
+                    }
+                    Some(old) if *old != *ch && e < 1.0 => children.push(Node::Clip {
+                        rect: Rect::new(x, digits.y, cell, digits.h),
                         children: vec![
-                            Node::Text {
-                                rect: Rect::new(x - 1.0, digits.y + old_dy, w + 2.0, digits.h),
-                                text: old.to_string(),
-                                style: dstyle.clone(),
-                            },
-                            Node::Text {
-                                rect: Rect::new(x - 1.0, digits.y + new_dy, w + 2.0, digits.h),
-                                text: ch.to_string(),
-                                style: dstyle.clone(),
-                            },
+                            face(x, cell, digits, &dstyle, *old, old_dy, 1.0 - e),
+                            face(x, cell, digits, &dstyle, *ch, new_dy, e),
                         ],
                     }),
-                    _ => children.push(Node::Text {
-                        rect: Rect::new(x, digits.y, w, digits.h),
-                        text: ch.to_string(),
-                        style: dstyle.clone(),
-                    }),
+                    _ => children.push(face(x, cell, digits, &dstyle, *ch, 0.0, 1.0)),
                 }
-                x += w;
             }
-            out.push(Node::Group {
-                rect: digits,
-                children,
-            });
         }
     }
+    out.push(Node::Group {
+        rect: digits,
+        children,
+    });
 
     // Start pill: white, black label + play/pause glyph.
     out.push(Node::RoundRect {
@@ -462,9 +490,14 @@ mod tests {
             })
             .collect();
         assert_eq!(still, [":", "0", "0"]);
-        // At rest there is no clip: the digits are one plain Text node.
+        // At rest there is no clip, and the row sits on exactly the same cells
+        // as a turning one — the jump the old single-Text rest state caused.
         let rest = content(FW, FH, TOP, &Timer::default(), None);
         assert!(!rest.iter().any(|n| matches!(n, Node::Clip { .. })));
+        assert_eq!(digits_row(&rest), "25:00");
+        let rest_xs = cell_xs(&rest);
+        let roll_xs = cell_xs(&nodes);
+        assert_eq!(rest_xs, roll_xs, "the resting row must not jump");
     }
 
     #[test]
@@ -504,9 +537,7 @@ mod tests {
     #[test]
     fn the_idle_tab_shows_the_selected_preset_and_the_running_tab_counts_down() {
         let idle = content(FW, FH, TOP, &Timer::default(), None);
-        assert!(idle
-            .iter()
-            .any(|n| matches!(n, Node::Text { text, .. } if text == "25:00")));
+        assert_eq!(digits_row(&idle), "25:00");
         let running = content(
             FW,
             FH,
@@ -520,14 +551,136 @@ mod tests {
             },
             None,
         );
-        assert!(running
-            .iter()
-            .any(|n| matches!(n, Node::Text { text, .. } if text == "02:00")));
+        assert_eq!(digits_row(&running), "02:00");
         assert!(idle
             .iter()
             .any(|n| matches!(n, Node::Text { text, .. } if text == "Start")));
         assert!(running
             .iter()
             .any(|n| matches!(n, Node::Text { text, .. } if text == "Pause")));
+    }
+
+    /// The countdown row as it reads on screen: the digits group's glyphs,
+    /// left to right, each node being one cell.
+    fn digits_row(nodes: &[Node]) -> String {
+        nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Group { children, .. } => Some(children),
+                _ => None,
+            })
+            .expect("no digits group")
+            .iter()
+            .filter_map(|n| match n {
+                Node::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The cell grid: every child of the digits group, whether a plain glyph
+    /// or a reel, starts on its column.
+    fn cell_xs(nodes: &[Node]) -> Vec<u32> {
+        nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Group { children, .. } => Some(children),
+                _ => None,
+            })
+            .expect("no digits group")
+            .iter()
+            .map(|n| match n {
+                Node::Text { rect, .. } | Node::Clip { rect, .. } => rect.x.to_bits(),
+                _ => 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reel_windows_the_whole_cell_and_steps_by_the_ink_height() {
+        // What this pins: a window only as tall as the ink sliced both faces
+        // the moment they moved, so the crossfade only read at the end of the
+        // turn. The container must stay full height; ink stays the step so
+        // the two faces still meet at their seam with no void.
+        let roll = TimerRoll {
+            from: "25:00".into(),
+            t: 0.05,
+        };
+        let running = Timer {
+            remaining: 120,
+            preset: 1,
+            running: true,
+            total: 0,
+            editing: false,
+        };
+        let nodes = content(FW, FH, TOP, &running, Some(&roll));
+        let (digits, children) = nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Group { rect, children } => Some((rect, children)),
+                _ => None,
+            })
+            .expect("no group in the rolled frame");
+        let ink = DIGIT_INK * DIGIT_H;
+        let mut clips = 0;
+        for (rect, faces) in children.iter().filter_map(|n| match n {
+            Node::Clip { rect, children } => Some((rect, children)),
+            _ => None,
+        }) {
+            clips += 1;
+            assert!(
+                (rect.h - digits.h).abs() < 1e-3,
+                "the window must be the full cell {}, not the ink band {ink}",
+                rect.h
+            );
+            assert!(
+                (rect.y - digits.y).abs() < 1e-3,
+                "the window must be centred on the digits"
+            );
+            let ys: Vec<f32> = faces
+                .iter()
+                .filter_map(|n| match n {
+                    Node::Text { rect, .. } => Some(rect.y),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ys.len(), 2);
+            assert!(
+                ((ys[0] - ys[1]).abs() - ink).abs() < 1e-3,
+                "the faces must be one ink apart so they meet at the seam: {ys:?}"
+            );
+        }
+        assert!(clips > 0, "the rolled frame has no reels");
+    }
+
+    #[test]
+    fn the_colon_ink_is_centred_on_the_digit_ink() {
+        let idle = Timer {
+            remaining: 150,
+            preset: 0,
+            running: false,
+            total: 0,
+            editing: false,
+        };
+        let nodes = content(FW, FH, TOP, &idle, None);
+        let children = nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Group { children, .. } => Some(children),
+                _ => None,
+            })
+            .expect("no digits group");
+        let rect_for = |want: &str| {
+            children.iter().find_map(|n| match n {
+                Node::Text { rect, text, .. } if text == want => Some(rect),
+                _ => None,
+            })
+        };
+        let colon = rect_for(":").expect("no colon");
+        let digit = rect_for("2").expect("no digit");
+        assert!(
+            (colon.y - (digit.y - COLON_LIFT * DIGIT_H)).abs() < 1e-3,
+            "the colon must be lifted by the gap between its ink and a figure's"
+        );
     }
 }

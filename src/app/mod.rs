@@ -434,7 +434,6 @@ static DBG_POLLS_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 static DBG_PRE_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DBG_POST_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-
 pub fn dbg_reason(i: usize) {
     DBG_REASON.fetch_or(1 << i, std::sync::atomic::Ordering::Relaxed);
 }
@@ -741,11 +740,11 @@ fn apply_slider(view: &mut ui::ViewState, audio: &Audio, i: usize, frac: f32) {
 
 pub fn run() -> std::process::ExitCode {
     let Some(mut overlay) = Overlay::new() else {
-        eprintln!("arc: could not create the overlay window");
+        log::info!("arc: could not create the overlay window");
         return std::process::ExitCode::FAILURE;
     };
     let Some(mut renderer) = Renderer::new(overlay.hwnd()) else {
-        eprintln!("arc: could not create the render device chain");
+        log::info!("arc: could not create the render device chain");
         return std::process::ExitCode::FAILURE;
     };
 
@@ -1962,6 +1961,10 @@ pub fn run() -> std::process::ExitCode {
                 // and the banner says what actually happened.
                 let mut run_cancelled = false;
                 let mut speak_answer = false;
+                // Action commands already act; a pill restating the action
+                // name and a made-up confidence says nothing. Only answers,
+                // failures and cancellations get a banner.
+                let mut quiet = false;
                 let (mut title, mut body) = match done {
                     Some(d) if d.action != "none" => {
                         vlm_busy = false;
@@ -1982,9 +1985,9 @@ pub fn run() -> std::process::ExitCode {
                             // step's effects are computed but not yet run, so
                             // stopping here leaves at most the previous step
                             // on screen — the honest "partial" cut.
-                            if run_token
-                                .is_some_and(|t| t != run_gen.load(std::sync::atomic::Ordering::SeqCst))
-                            {
+                            if run_token.is_some_and(|t| {
+                                t != run_gen.load(std::sync::atomic::Ordering::SeqCst)
+                            }) {
                                 run_cancelled = true;
                                 break;
                             }
@@ -2001,6 +2004,10 @@ pub fn run() -> std::process::ExitCode {
                                 "open_app" => crate::services::actions::open_app_effect(q),
                                 "open_settings" => crate::services::actions::settings_effect(q),
                                 "open_website" => crate::services::actions::website_effect(q),
+                                "play_music" => {
+                                    crate::services::play::start(q);
+                                    None
+                                }
                                 "volume_set" => crate::services::actions::volume_effect(q),
                                 "brightness_set" => crate::services::actions::brightness_effect(q),
                                 "focus_app" => crate::services::actions::focus_effect(q),
@@ -2117,10 +2124,10 @@ pub fn run() -> std::process::ExitCode {
                                 "check timer".into(),
                                 answers::timer(timer.view.remaining, timer.view.running),
                             ),
-                            _ => (
-                                d.action.clone(),
-                                format!("{} · {:.0}%", slots.join(" / "), d.confidence * 100.0),
-                            ),
+                            _ => {
+                                quiet = true;
+                                (d.action.clone(), String::new())
+                            }
                         }
                     }
                     Some(_) => {
@@ -2139,18 +2146,19 @@ pub fn run() -> std::process::ExitCode {
                     title = "cancelled".into();
                     body = "stopped — the rest was not done".into();
                 }
-                if speak_answer {
-                }
+                if speak_answer {}
                 state.set_listen(false);
                 mark_listen_out(&mut view);
-                hud.arm(
-                    hud::Hud::Notification {
-                        app: "Arc".into(),
-                        title,
-                        body,
-                    },
-                    now,
-                );
+                if !quiet || run_cancelled {
+                    hud.arm(
+                        hud::Hud::Notification {
+                            app: "Arc".into(),
+                            title,
+                            body,
+                        },
+                        now,
+                    );
+                }
                 view.hud = hud.current();
                 view.hud_alpha = hud.fade;
                 view.hud_pct = hud.display_pct();
@@ -2599,8 +2607,7 @@ pub fn run() -> std::process::ExitCode {
         audio.set_spectrum(view.media.playing || std::env::var_os("ARC_SPECTRUM_ALWAYS").is_some());
         let levels = a.bands.unwrap_or_else(|| {
             let p = a.peak.unwrap_or(0.0);
-            let lvl = |i: usize| (p * (1.0 - 0.12 * i as f32)).max(0.0);
-            [lvl(0), lvl(1), lvl(2), lvl(3)]
+            std::array::from_fn(|i| (p * (1.0 - 0.12 * i as f32)).max(0.0))
         });
         let viz_busy = view.viz.step(dt.as_secs_f32(), levels, view.media.playing);
         // ARC_DBG_VIZ: sample peak/playing/busy so a stuck rest state is
@@ -2612,14 +2619,11 @@ pub fn run() -> std::process::ExitCode {
             if N.fetch_add(1, Ordering::Relaxed) % 15 == 0 {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "VIZ p={:.3} bands={:?} playing={} busy={viz_busy} t=[{:.2},{:.2},{:.2},{:.2}]",
+                    "VIZ p={:.3} bands={:?} playing={} busy={viz_busy} t={:?}",
                     a.peak.unwrap_or(0.0),
                     a.bands,
                     view.media.playing,
-                    levels[0],
-                    levels[1],
-                    levels[2],
-                    levels[3],
+                    levels,
                 );
             }
         }

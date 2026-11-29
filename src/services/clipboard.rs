@@ -128,7 +128,6 @@ pub fn image_label() -> Option<String> {
 /// clipboard holds text, or nothing recognisable.
 /// The name an image copy wears in the history row and in the copied HUD.
 
-
 /// A one-line preview: control characters and newlines collapsed, then
 /// truncated so the panel never has to wrap. Free fn so one-off reads (the
 /// copied-HUD head with consent off) share the exact same shape.

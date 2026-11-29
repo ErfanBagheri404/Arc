@@ -850,7 +850,8 @@ impl Renderer {
                 radii,
                 opacity,
                 blur,
-            } => self.draw_image(target, *rect, *handle, *radii, *opacity, *blur),
+                cover,
+            } => self.draw_image(target, *rect, *handle, *radii, *opacity, *blur, *cover),
             Node::Frame {
                 rect,
                 radii,
@@ -1399,6 +1400,7 @@ impl Renderer {
         radii: CornerRadii,
         opacity: f32,
         blur: f32,
+        cover: bool,
     ) {
         if rect.w <= 0.0 || rect.h <= 0.0 {
             return;
@@ -1418,6 +1420,30 @@ impl Renderer {
         let Some(bitmap) = self.bitmap_for(target, handle) else {
             self.fill_squircle(target, rect, radii, placeholder);
             return;
+        };
+        // Cover crops the source to the tile's aspect, so a wide picture fills
+        // a square tile without stretching; the layer mask rounds the corners.
+        let crop = if cover {
+            let size = unsafe { bitmap.GetSize() };
+            let (w, h) = (size.width, size.height);
+            if w <= 0.0 || h <= 0.0 {
+                None
+            } else {
+                let dest = rect.w / rect.h;
+                let (sw, sh) = if w / h > dest {
+                    (h * dest, h)
+                } else {
+                    (w, w / dest)
+                };
+                Some(D2D_RECT_F {
+                    left: (w - sw) * 0.5,
+                    top: (h - sh) * 0.5,
+                    right: (w + sw) * 0.5,
+                    bottom: (h + sh) * 0.5,
+                })
+            }
+        } else {
+            None
         };
 
         // Art is not a fill: a squircle mask needs a geometry layer, because a
@@ -1457,7 +1483,7 @@ impl Renderer {
                     Some(&to_rect(rect)),
                     opacity.clamp(0.0, 1.0),
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    None,
+                    crop.as_ref().map(|c| c as *const _),
                 )
             };
             return;
@@ -1485,7 +1511,7 @@ impl Renderer {
                 Some(&to_rect(rect)),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
+                crop.as_ref().map(|c| c as *const _),
             );
             target.PopLayer();
         }
@@ -1788,7 +1814,7 @@ impl Renderer {
             let mut tx = 0.0f32;
             let mut ty = 0.0f32;
             unsafe { target.GetDpi(&mut tx, &mut ty) };
-            eprintln!(
+            log::info!(
                 "DBGTEXT rect=({:.1},{:.1},{:.1},{:.1}) align={:?} size_px=({:.1},{:.1}) dpi=({:.1},{:.1})",
                 rect.x, rect.y, rect.w, rect.h, style.align, size.width, size.height, tx, ty
             );
@@ -1798,7 +1824,7 @@ impl Renderer {
             let mut tx = 0.0f32;
             let mut ty = 0.0f32;
             unsafe { target.GetDpi(&mut tx, &mut ty) };
-            eprintln!(
+            log::info!(
                 "DBGTEXT rect=({:.1},{:.1},{:.1},{:.1}) align={:?} size_px=({:.1},{:.1}) dpi=({:.1},{:.1})",
                 rect.x, rect.y, rect.w, rect.h, style.align, size.width, size.height, tx, ty
             );

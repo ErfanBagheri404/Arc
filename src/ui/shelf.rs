@@ -305,13 +305,13 @@ pub fn content(
             });
         }
         if item.thumb.0 != 0 {
-            // The tile stays square and the grid stays a grid; the picture
-            // fits inside it at its own ratio rather than being stretched to
-            // fill, so a wide shot reads as a wide shot.
+            // A grid of letterboxed slivers reads as a broken grid, so the
+            // picture covers the square and the renderer crops the overflow.
             out.push(Node::Image {
                 opacity: 1.0,
                 blur: 0.0,
-                rect: put(fw, fh, fit_ratio(r, item.aspect)),
+                cover: true,
+                rect: put(fw, fh, r),
                 handle: item.thumb,
                 radii: CornerRadii::uniform(8.0),
             });
@@ -412,21 +412,6 @@ pub fn content(
     out
 }
 
-/// Contain a tile-sized box's picture at its own ratio: centred, letterboxed,
-/// never cropped and never stretched. Extreme ratios clamp so a panorama or a
-/// column strip is still a visible sliver instead of a hairline.
-fn fit_ratio(r: Rect, aspect: f32) -> Rect {
-    let aspect = aspect.clamp(0.25, 4.0);
-    if (aspect - 1.0).abs() < 0.01 {
-        return r;
-    }
-    let (w, h) = if aspect > 1.0 {
-        (r.w, r.w / aspect)
-    } else {
-        (r.h * aspect, r.h)
-    };
-    Rect::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h)
-}
 
 /// Scale `r` about its own centre by `p`: a tile born at zero, popping past
 /// full size on its way in.
@@ -496,10 +481,6 @@ mod tests {
     use crate::core::scene::ImageHandle;
 
     fn item(path: &str, thumb: bool) -> Item {
-        item_ratio(path, thumb, 1.0)
-    }
-
-    fn item_ratio(path: &str, thumb: bool, aspect: f32) -> Item {
         Item {
             path: path.into(),
             thumb: if thumb {
@@ -507,7 +488,6 @@ mod tests {
             } else {
                 ImageHandle::default()
             },
-            aspect,
         }
     }
 
@@ -573,32 +553,29 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_picture_keeps_its_ratio_inside_the_square_tile() {
+    fn a_wide_picture_covers_the_square_tile() {
         let nodes = content(
             400.0,
             300.0,
             0.0,
-            &[item_ratio("a.png", true, 16.0 / 9.0)],
+            &[item("a.png", true)],
             &[],
             None,
             &[],
             crate::ui::CameraState::Off,
             None,
         );
-        let art = nodes
+        let (art, cover) = nodes
             .iter()
             .find_map(|n| match n {
-                Node::Image { rect, .. } => Some(*rect),
+                Node::Image { rect, cover, .. } => Some((*rect, *cover)),
                 _ => None,
             })
             .expect("a thumbnail");
         let tile = thumb_rects(400.0, 0.0, 1)[0];
-        assert!((art.w - tile.w).abs() < 0.01, "fills the tile's width");
-        assert!(
-            (art.w / art.h - 16.0 / 9.0).abs() < 0.01,
-            "drawn at its own ratio"
-        );
-        assert!(art.h < tile.h, "letterboxed, not stretched");
+        // Cover crops the source in the renderer; the node fills the tile.
+        assert!(cover, "crop instead of letterbox");
+        assert!((art.w - tile.w).abs() < 0.01 && (art.h - tile.h).abs() < 0.01);
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod media;
 pub mod metrics;
 pub mod net;
 pub mod pet;
+pub mod play;
 pub mod power;
 pub mod processes;
 pub mod settings;
