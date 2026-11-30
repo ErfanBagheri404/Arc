@@ -7,10 +7,10 @@
 
 use super::{put, ControlHit, ViewState, PANEL_PAD};
 use crate::core::geom::{CornerRadii, Rect, Rgba};
-use crate::core::scene::{Node, TextStyle, Weight};
+use crate::core::scene::{Align, Node, TextStyle, Weight};
 
 /// Tile height for the 2x2 grid.
-const TILE_H: f32 = 38.0;
+const TILE_H: f32 = 36.0;
 const TILE_COL_GAP: f32 = 8.0;
 const TILE_ROW_GAP: f32 = 8.0;
 const TILE_ICON: f32 = 14.0;
@@ -19,15 +19,18 @@ const TILE_CHEVRON: f32 = 9.0;
 const CIRCLE_D: f32 = 28.0;
 /// Gap between blocks (tiles, circles, sliders).
 ///
-/// 8, not 10: the content band ends at the dock, and the lower slider row's
-/// label is the block's lowest ink — at 10 it ran under the dock icons.
-const BLOCK_GAP: f32 = 8.0;
-/// Vertical pitch of the two slider tracks (label sits inline).
-const SLIDER_PITCH: f32 = 16.0;
+/// 6, not 10: the slider rows now carry a label line above each track, so the
+/// block is taller; the 4 px saved per gap keep the last track off the dock.
+const BLOCK_GAP: f32 = 6.0;
+/// Vertical pitch of the two slider rows: label line above, track under it,
+/// then air before the next row's label.
+const SLIDER_PITCH: f32 = 21.0;
 /// Track thickness of the two sliders.
 const TRACK_H: f32 = 4.0;
 /// Slider icon size.
-const SLIDER_ICON: f32 = 13.0;
+const SLIDER_ICON: f32 = 12.0;
+/// Height of the label line above each track.
+const SLIDER_LABEL_H: f32 = 13.0;
 
 /// The four tiles' rects in panel space: `[wifi, dock, bluetooth, notch]`.
 pub fn tiles(fw: f32, top: f32) -> [Rect; 4] {
@@ -74,38 +77,32 @@ pub fn circles_bottom(top: f32) -> f32 {
 }
 
 /// The two slider tracks' rects in panel space: `[volume, brightness]`.
+///
+/// Each row is two lines — icon, name and value on the label line, the track
+/// spanning the full content width below it — so the bar uses every pixel the
+/// panel has instead of stopping short of the value column.
 pub fn sliders(fw: f32, top: f32) -> [Rect; 2] {
     let inner_w = (fw - PANEL_PAD * 2.0).max(0.0);
-    // Icon + label left, value right, track between: the track takes the rest.
-    let lead_w = 20.0 + 58.0;
-    let value_w = 44.0;
-    let track_x = PANEL_PAD + lead_w + 8.0;
-    let track_w = (inner_w - lead_w - 8.0 - value_w - 6.0).max(40.0);
-    [
-        Rect::new(
-            track_x,
-            top + (SLIDER_PITCH - TRACK_H) / 2.0,
-            track_w,
-            TRACK_H,
-        ),
-        Rect::new(
-            track_x,
-            top + SLIDER_PITCH + (SLIDER_PITCH - TRACK_H) / 2.0,
-            track_w,
-            TRACK_H,
-        ),
-    ]
-}
-
-/// The value text rects, right of each track.
-fn slider_values(fw: f32, top: f32) -> [Rect; 2] {
-    let tracks = sliders(fw, top);
     [0, 1].map(|i| {
         Rect::new(
-            tracks[i].x + tracks[i].w + 6.0,
-            tracks[i].y - 5.0,
-            44.0,
-            14.0,
+            PANEL_PAD,
+            top + i as f32 * SLIDER_PITCH + SLIDER_LABEL_H,
+            inner_w,
+            TRACK_H,
+        )
+    })
+}
+
+/// The label line's rect for slider `i`: icon at the left edge, name after it,
+/// value right-aligned on the same line.
+fn slider_labels(fw: f32, top: f32) -> [Rect; 2] {
+    let inner_w = (fw - PANEL_PAD * 2.0).max(0.0);
+    [0, 1].map(|i| {
+        Rect::new(
+            PANEL_PAD,
+            top + i as f32 * SLIDER_PITCH,
+            inner_w,
+            SLIDER_LABEL_H,
         )
     })
 }
@@ -260,10 +257,11 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
         });
     }
 
-    // Sliders.
+    // Sliders: one full-width track per row, its icon/name/value on the line
+    // above it.
     let slider_top = circles_bottom(circle_top) + BLOCK_GAP;
     let tracks = sliders(fw, slider_top);
-    let value_rects = slider_values(fw, slider_top);
+    let labels = slider_labels(fw, slider_top);
     let values = [
         state.volume_pct as f32 / 100.0,
         state.bright_pct.unwrap_or(0) as f32 / 100.0,
@@ -290,8 +288,8 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
                 fw,
                 fh,
                 Rect::new(
-                    PANEL_PAD,
-                    tracks[i].y - (SLIDER_ICON - TRACK_H) / 2.0,
+                    labels[i].x,
+                    labels[i].y + (SLIDER_LABEL_H - SLIDER_ICON) / 2.0,
                     SLIDER_ICON,
                     SLIDER_ICON,
                 ),
@@ -303,13 +301,27 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
             rect: put(
                 fw,
                 fh,
-                Rect::new(PANEL_PAD + 20.0, tracks[i].y - 5.0, 58.0, 14.0),
+                Rect::new(
+                    labels[i].x + SLIDER_ICON + 6.0,
+                    labels[i].y,
+                    (labels[i].w - SLIDER_ICON - 6.0 - 52.0).max(0.0),
+                    SLIDER_LABEL_H,
+                ),
             ),
             text: names[i].to_string(),
-            style: lst,
+            style: lst.clone(),
+        });
+        let mut vst = lst.clone();
+        vst.tabular = true;
+        vst.align = Align::End;
+        vst.color = dim;
+        out.push(Node::Text {
+            rect: put(fw, fh, labels[i]),
+            text: texts[i].clone(),
+            style: vst,
         });
         if state.bright_pct.is_none() && i == 1 {
-            // No DDC brightness on this display: dim track, no value.
+            // No DDC brightness on this display: dim track, no fill.
             out.push(Node::Bar {
                 rect: put(fw, fh, tracks[i]),
                 progress: 0.0,
@@ -326,16 +338,6 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
             track: Rgba::rgba(1.0, 1.0, 1.0, if hover { 0.24 } else { 0.14 }),
             fill: Rgba::rgba(0.91, 0.91, 0.91, 0.9),
             radii: CornerRadii::uniform(2.0),
-        });
-        let mut vst = st.clone();
-        vst.size = 10.0;
-        vst.weight = Weight::Regular;
-        vst.tabular = true;
-        vst.color = dim;
-        out.push(Node::Text {
-            rect: put(fw, fh, value_rects[i]),
-            text: texts[i].clone(),
-            style: vst,
         });
     }
     out
@@ -368,13 +370,16 @@ pub fn slider_frac(fw: f32, top: f32, i: usize, x: f32) -> Option<f32> {
 
 /// Which slider a panel-space point lands on, with the fraction of the track
 /// the x maps to: `Some((0, frac))` = volume, `Some((1, frac))` = brightness.
+///
+/// The hit band is the whole row — label line and track together — so a
+/// drag can start on the text above the bar too.
 pub fn slider_at(fw: f32, top: f32, x: f32, y: f32) -> Option<(usize, f32)> {
     let ct = tiles_bottom(top) + BLOCK_GAP;
     let slider_top = circles_bottom(ct) + BLOCK_GAP;
     let tracks = sliders(fw, slider_top);
     for (i, r) in tracks.iter().enumerate() {
-        // Generous vertical pad: the track is 4 px and needs a wider target.
-        if x >= r.x - 4.0 && x <= r.x + r.w + 4.0 && y >= r.y - 8.0 && y <= r.y + r.h + 8.0 {
+        let band_top = slider_top + i as f32 * SLIDER_PITCH;
+        if y >= band_top && y <= band_top + SLIDER_PITCH && x >= r.x - 4.0 && x <= r.x + r.w + 4.0 {
             let frac = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
             return Some((i, frac));
         }
