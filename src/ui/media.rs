@@ -88,9 +88,10 @@ pub fn content(
     let art_out = put(fw, fh, art);
     let fading = art_prev.filter(|&p| Some(p) != state.art);
 
-    // The dynamic background for the open media notch is a plain colour wash
-    // on the body (see `MEDIA_TINT` in `build`), painted under every element.
-    // No blurred cover layer here: it stacked above the tab rows on swap.
+    // The dynamic background for the open media notch is a three-stop cover
+    // gradient on the panel (see `MEDIA_GRADIENT` in `build`), painted under
+    // every element. No blurred cover layer here: it stacked above the tab
+    // rows on swap.
 
     if let Some(prev) = fading {
         out.push(Node::Image {

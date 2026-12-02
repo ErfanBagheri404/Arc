@@ -80,7 +80,6 @@ pub fn item_for(path: &Path) -> Item {
     }
 }
 
-
 /// Open a path with the user's default handler. Best effort: an exe missing
 /// its App Paths hit fails quietly here instead of raising the OS error
 /// dialog, which blocked the app thread until Windows killed the hang.
@@ -232,7 +231,6 @@ mod tests {
         };
         assert!(!it.exists());
     }
-
 
     #[test]
     fn non_image_items_get_no_thumbnail() {

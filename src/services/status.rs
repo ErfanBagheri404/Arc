@@ -1,13 +1,7 @@
-//! System-status probes: focus mode and display brightness.
+//! System-status probes: display brightness and removable drives.
 //!
-//! Both answer a question the OS already tracks, in one call each, so there is
+//! Each answers a question the OS already tracks, in one call, so there is
 //! no worker here — the app polls them alongside the network sample.
-//!
-//! *Focus* maps onto Windows' own notion of "do not interrupt me":
-//! `SHQueryUserNotificationState` reports whether the shell is suppressing
-//! notifications (a running full-screen app, a presentation, or the user's own
-//! Do Not Disturb). DynamicNotch has a Focus live activity; this is the
-//! Windows equivalent without inventing a parallel settings store.
 //!
 //! *Brightness* is the monitor's own value: DDC/CI (`GetMonitorBrightness`)
 //! first, then the WMI backlight store (`services::brightness`) for panels
@@ -29,23 +23,6 @@ use windows::Win32::Devices::Display::{
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT};
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
-use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_QUIET_TIME,
-};
-
-/// Is the user in a do-not-disturb context right now?
-pub fn focus_on() -> bool {
-    // SAFETY: no pointers — the binding returns the state by value.
-    match unsafe { SHQueryUserNotificationState() } {
-        Ok(state) => {
-            let s = state.0;
-            s == QUNS_BUSY.0 || s == QUNS_QUIET_TIME.0 || s == QUNS_NOT_PRESENT.0
-        }
-        // No answer: assume the user *can* be interrupted, never the reverse.
-        Err(_) => false,
-    }
-}
-
 /// Current brightness of the primary panel as 0..=100: DDC/CI when the
 /// monitor speaks it, otherwise the WMI backlight value. `None` when neither
 /// answers — no HUD, never a fake 0 %.
@@ -160,9 +137,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn focus_and_brightness_answer_without_panicking() {
+    fn brightness_answers_without_panicking() {
         // Values depend on the machine; the contract is "never panics".
-        let _ = focus_on();
         let _ = brightness();
     }
 

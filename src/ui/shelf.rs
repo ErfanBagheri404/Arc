@@ -36,6 +36,8 @@ pub const LABEL_CHARS: usize = 12;
 const ZONE_FILL: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.09);
 /// The dashed border's ink.
 const DASH_INK: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.22);
+/// The drop zone's corner radius; the border rides the same curve.
+const ZONE_RADIUS: f32 = 16.0;
 /// The track a text-only thumbnail sits on.
 const TILE_TRACK: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.05);
 /// A missing file's track: red-tinted, so a stale pin is visible at a glance.
@@ -87,33 +89,115 @@ pub fn thumb_rects(fw: f32, top: f32, count: usize) -> Vec<Rect> {
         .collect()
 }
 
-/// Dashes along the four edges of `rect` — the reference's drop-zone border.
-/// The scene has no stroke node, so each dash is a one-pixel rounded bar.
-fn dashed_border(rect: Rect) -> Vec<Node> {
+/// Dashes along the outline of `rect`'s rounded edge — the reference's
+/// drop-zone border. The scene has no stroke node, so each dash is a one-pixel
+/// rounded bar.
+///
+/// The outline is walked by arc length rather than by edge, so the dashes bend
+/// through the corners with the fill instead of squaring them off. A dash on a
+/// straight run collapses into one bar; only a corner dash pays per pixel,
+/// which is what lets it follow the radius.
+fn dashed_border(rect: Rect, radius: f32) -> Vec<Node> {
     const DASH_LEN: f32 = 5.0;
     const PITCH: f32 = 11.0;
+    let r = radius.min(rect.w / 2.0).min(rect.h / 2.0);
+    let straight_x = (rect.w - 2.0 * r).max(0.0);
+    let straight_y = (rect.h - 2.0 * r).max(0.0);
+    let arc = std::f32::consts::FRAC_PI_2 * r;
+    let total = 2.0 * (straight_x + straight_y) + 4.0 * arc;
+
+    // Point at arc length `s` along the outline, clockwise from `(x + r, y)`,
+    // the top edge's start.
+    let point_at = |s: f32| -> (f32, f32) {
+        let mut s = s;
+        if s < straight_x {
+            return (rect.x + r + s, rect.y);
+        }
+        s -= straight_x;
+        if s < arc {
+            let a = s / r - std::f32::consts::FRAC_PI_2;
+            return (rect.x + rect.w - r + r * a.cos(), rect.y + r + r * a.sin());
+        }
+        s -= arc;
+        if s < straight_y {
+            return (rect.x + rect.w, rect.y + r + s);
+        }
+        s -= straight_y;
+        if s < arc {
+            let a = s / r;
+            return (
+                rect.x + rect.w - r + r * a.cos(),
+                rect.y + rect.h - r + r * a.sin(),
+            );
+        }
+        s -= arc;
+        if s < straight_x {
+            return (rect.x + rect.w - r - s, rect.y + rect.h);
+        }
+        s -= straight_x;
+        if s < arc {
+            let a = s / r + std::f32::consts::FRAC_PI_2;
+            return (rect.x + r + r * a.cos(), rect.y + rect.h - r + r * a.sin());
+        }
+        s -= arc;
+        if s < straight_y {
+            return (rect.x, rect.y + rect.h - r - s);
+        }
+        s -= straight_y;
+        let a = s / r + std::f32::consts::PI;
+        (rect.x + r + r * a.cos(), rect.y + r + r * a.sin())
+    };
+
     let mut out = Vec::new();
-    let mut x = rect.x;
-    while x + DASH_LEN <= rect.x + rect.w {
-        for y in [rect.y, rect.y + rect.h - 1.0] {
-            out.push(Node::RoundRect {
-                rect: Rect::new(x, y, DASH_LEN, 1.0),
-                radii: CornerRadii::uniform(0.5),
-                fill: DASH_INK,
-            });
+    let mut s = 0.0;
+    while s < total {
+        // Sample the dash a pixel at a time so a corner dash curves with it.
+        let end = (s + DASH_LEN).min(total);
+        let mut pts: Vec<(i32, i32)> = Vec::new();
+        let mut t = s;
+        while t < end {
+            let (px, py) = point_at(t);
+            let key = (px.round() as i32, py.round() as i32);
+            if pts.last() != Some(&key) {
+                pts.push(key);
+            }
+            t += 1.0;
         }
-        x += PITCH;
-    }
-    let mut y = rect.y + PITCH;
-    while y + DASH_LEN <= rect.y + rect.h {
-        for x in [rect.x, rect.x + rect.w - 1.0] {
-            out.push(Node::RoundRect {
-                rect: Rect::new(x, y, 1.0, DASH_LEN),
-                radii: CornerRadii::uniform(0.5),
-                fill: DASH_INK,
-            });
+        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+            // The walk runs clockwise, so the bottom and left edges arrive
+            // right-to-left and bottom-to-top: normalise or the bar's width
+            // (or height) comes out negative and the side never draws.
+            let bar = if first.1 == last.1 && pts.len() > 1 {
+                Some(Rect::new(
+                    first.0.min(last.0) as f32,
+                    first.1 as f32,
+                    (last.0 - first.0).unsigned_abs() as f32 + 1.0,
+                    1.0,
+                ))
+            } else if first.0 == last.0 && pts.len() > 1 {
+                Some(Rect::new(
+                    first.0 as f32,
+                    first.1.min(last.1) as f32,
+                    1.0,
+                    (last.1 - first.1).unsigned_abs() as f32 + 1.0,
+                ))
+            } else {
+                None
+            };
+            match bar {
+                Some(rect) => out.push(Node::RoundRect {
+                    rect,
+                    radii: CornerRadii::uniform(0.5),
+                    fill: DASH_INK,
+                }),
+                None => out.extend(pts.iter().map(|&(px, py)| Node::RoundRect {
+                    rect: Rect::new(px as f32, py as f32, 1.0, 1.0),
+                    radii: CornerRadii::uniform(0.5),
+                    fill: DASH_INK,
+                })),
+            }
         }
-        y += PITCH;
+        s += PITCH;
     }
     out
 }
@@ -245,10 +329,10 @@ pub fn content(
     // Dashed drop zone.
     out.push(Node::RoundRect {
         rect: put(fw, fh, zone),
-        radii: CornerRadii::uniform(16.0),
+        radii: CornerRadii::uniform(ZONE_RADIUS),
         fill: ZONE_FILL,
     });
-    out.extend(dashed_border(zone));
+    out.extend(dashed_border(zone, ZONE_RADIUS));
 
     if items.is_empty() && clips.is_empty() {
         // Empty zone: tray glyph over the hint, the pair centred as a block —
@@ -412,7 +496,6 @@ pub fn content(
     out
 }
 
-
 /// Scale `r` about its own centre by `p`: a tile born at zero, popping past
 /// full size on its way in.
 fn grow(r: Rect, p: f32) -> Rect {
@@ -489,6 +572,65 @@ mod tests {
                 ImageHandle::default()
             },
         }
+    }
+
+    #[test]
+    fn the_dashed_border_bends_round_the_zone_corners() {
+        let zone = zone_rect(400.0, 0.0);
+        let dashes = dashed_border(zone, ZONE_RADIUS);
+        assert!(!dashes.is_empty());
+        // The old border ran on the bounding box, so its first dash sat on the
+        // square corner. On the rounded outline the corner's dash pixels stay
+        // inside the radius.
+        let r = ZONE_RADIUS;
+        for n in &dashes {
+            let Node::RoundRect { rect, .. } = n else {
+                panic!("every dash is a bar");
+            };
+            for (px, py) in [
+                (rect.x, rect.y),
+                (rect.x + rect.w - 1.0, rect.y + rect.h - 1.0),
+            ] {
+                let cx = px.clamp(zone.x + r, zone.x + zone.w - r);
+                let cy = py.clamp(zone.y + r, zone.y + zone.h - r);
+                let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+                assert!(
+                    d <= r + 1.0,
+                    "dash at ({px}, {py}) leaves the rounded outline"
+                );
+            }
+        }
+        assert!(
+            !dashes
+                .iter()
+                .any(|n| matches!(n, Node::RoundRect { rect, .. }
+                if rect.x <= zone.x + 0.5 && rect.y <= zone.y + 0.5)),
+            "the square corner stays empty"
+        );
+    }
+
+    #[test]
+    fn the_dashed_border_runs_round_all_four_sides() {
+        let zone = Rect::new(10.0, 10.0, 500.0, 78.0);
+        let dashes = dashed_border(zone, ZONE_RADIUS);
+        for n in &dashes {
+            let Node::RoundRect { rect, .. } = n else {
+                panic!("every dash is a bar");
+            };
+            assert!(rect.w > 0.0 && rect.h > 0.0, "dash has no area: {rect:?}");
+        }
+        // A dash on each straight edge, not just the two the clockwise walk
+        // happens to emit forwards.
+        let on = |edge: &dyn Fn(f32, f32) -> bool| {
+            dashes.iter().any(|n| {
+                matches!(n, Node::RoundRect { rect, .. }
+                    if edge(rect.x, rect.y))
+            })
+        };
+        assert!(on(&|_, y| (y - zone.y).abs() < 1.0), "top edge");
+        assert!(on(&|_, y| (y - zone.y - zone.h).abs() < 1.0), "bottom edge");
+        assert!(on(&|x, _| (x - zone.x).abs() < 1.0), "left edge");
+        assert!(on(&|x, _| (x - zone.x - zone.w).abs() < 1.0), "right edge");
     }
 
     #[test]

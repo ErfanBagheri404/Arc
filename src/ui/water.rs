@@ -2,6 +2,7 @@
 //! measured "I drank" action, and an hourly intake chart. Pure builder — draw
 //! and hit-testing both go through [`parts`].
 
+use crate::core::anim::Spring;
 use crate::core::geom::{CornerRadii, Rect, Rgba};
 use crate::core::scene::{Align, Node, TextStyle, Weight};
 use crate::services::water::{fmt_time, Snapshot};
@@ -19,6 +20,63 @@ pub enum Hit {
     Goal(i32),
     Bottle(i32),
     Interval(i32),
+}
+
+/// How far the settings sheet starts below its resting spot, in logical px.
+/// It rises that distance while it fades up, so the panel slides in.
+const PANEL_RISE: f32 = 16.0;
+
+/// Eased motion the Water tab draws from. The app thread owns and steps these
+/// each frame; the pure builders here only read the settled values, which
+/// keeps the tab stateless and the split, sheet and bars in one place.
+#[derive(Debug, Clone, Default)]
+pub struct Motion {
+    /// 0 = one full-width add pill; 1 = split add/undo pair.
+    pub actions: Spring,
+    /// 0..1 reveal of the settings sheet.
+    pub sheet: Spring,
+    /// Eased hourly chart bar heights, each 0..1 of the chart's peak.
+    pub bars: [f32; 24],
+    /// Press feedback: 1 while a control is held, so it sinks under the
+    /// pointer instead of acting on release with no acknowledgment.
+    pub press: Spring,
+    /// Drink kick: rung once per logged drink, the ring and total surge.
+    pub pulse: Spring,
+    /// Fill surge: rung once per logged drink, the chart overshoots then
+    /// settles into its new heights.
+    pub ml: Spring,
+    /// 0 = reminder stopped, 1 = running; tints the timer pill live.
+    pub run: Spring,
+    /// Which control the pointer is holding, if any.
+    pub pressed: Option<Hit>,
+}
+
+impl Motion {
+    /// Ring the drink springs: a quick pulse plus a slow liquid surge.
+    pub fn kick_drink(&mut self) {
+        self.pulse.set_velocity(26.0);
+        self.ml.set_velocity(18.0);
+    }
+
+    /// The scale a control draws at: sinks while held, springs back on
+    /// release because the press spring carries the overshoot.
+    pub fn sink(&self, hit: Hit) -> f32 {
+        if self.pressed == Some(hit) {
+            1.0 - 0.06 * self.press.value()
+        } else {
+            1.0
+        }
+    }
+}
+
+/// Shrink a rect about its centre, for press feedback.
+fn sunk(r: Rect, s: f32) -> Rect {
+    Rect::new(
+        r.x + r.w * (1.0 - s) * 0.5,
+        r.y + r.h * (1.0 - s) * 0.5,
+        r.w * s,
+        r.h * s,
+    )
 }
 
 const BLUE: Rgba = Rgba {
@@ -202,6 +260,7 @@ fn rounded(fw: f32, fh: f32, rect: Rect, r: f32, fill: Rgba, out: &mut Vec<Node>
     });
 }
 
+#[allow(clippy::too_many_arguments)] // one flat helper beats a builder for twelve call sites
 fn text(fw: f32, fh: f32, x: f32, y: f32, w: f32, s: &str, st: TextStyle, out: &mut Vec<Node>) {
     let lh = line_height(&st);
     out.push(Node::Text {
@@ -230,27 +289,32 @@ fn pill(fw: f32, fh: f32, rect: Rect, label: &str, st: TextStyle, fill: Rgba, ou
     centered(fw, fh, rect, label, st, out);
 }
 
-fn ring(fw: f32, fh: f32, r: Rect, water: &Snapshot, pct: f32, out: &mut Vec<Node>) {
+fn ring(fw: f32, fh: f32, r: Rect, water: &Snapshot, pct: f32, m: &Motion, out: &mut Vec<Node>) {
     let d = r.w.min(r.h);
     let cx = r.x + r.w * 0.5;
     let cy = r.y + r.h * 0.5;
     let rad = d * 0.5 - 3.0;
     let dots = 40usize;
-    let active = (pct * dots as f32).round() as usize;
+    let filled = pct * dots as f32;
+    let pulse = m.pulse.value();
     let dot = 3.6;
     for i in 0..dots {
+        // A dot fills as the water rises past it: the tail dot grows from
+        // the track size instead of snapping to blue on the next drink.
+        let fill = (filled - i as f32).clamp(0.0, 1.0);
+        let size = dot * (0.72 + 0.4 * fill) * (1.0 + 0.5 * pulse * fill);
         let a = -std::f32::consts::FRAC_PI_2 + i as f32 / dots as f32 * TAU;
-        let x = cx + a.cos() * rad - dot * 0.5;
-        let y = cy + a.sin() * rad - dot * 0.5;
-        let fill = if i < active {
-            BLUE
+        let x = cx + a.cos() * rad - size * 0.5;
+        let y = cy + a.sin() * rad - size * 0.5;
+        let c = if fill > 0.0 {
+            Rgba::rgba(0.28, 0.62, 1.0, 0.55 + 0.45 * fill)
         } else {
             Rgba::rgba(1.0, 1.0, 1.0, 0.13)
         };
-        rounded(fw, fh, Rect::new(x, y, dot, dot), dot * 0.5, fill, out);
+        rounded(fw, fh, Rect::new(x, y, size, size), size * 0.5, c, out);
     }
 
-    let big = style(24.0, Weight::Bold, Rgba::WHITE);
+    let big = style(24.0 + 4.0 * m.pulse.value().max(0.0), Weight::Bold, Rgba::WHITE);
     let bh = line_height(&big);
     let label = format!("{}%", (pct * 100.0).round() as u32);
     text(
@@ -283,11 +347,10 @@ fn ring(fw: f32, fh: f32, r: Rect, water: &Snapshot, pct: f32, out: &mut Vec<Nod
     );
 }
 
-fn chart(fw: f32, fh: f32, p: &Parts, water: &Snapshot, out: &mut Vec<Node>) {
-    let c = p.chart;
-    let base = c.y + c.h;
-
-    // 24 hourly buckets, measured from the per-drink log.
+/// Hourly intake as a fraction of the chart's peak, one value per hour. The
+/// frame loop eases toward this, so a logged drink grows its bar into place
+/// instead of popping to full height (and a last-drink undo shrinks it back).
+pub fn bars(water: &Snapshot) -> [f32; 24] {
     let mut buckets = [0u32; 24];
     for d in &water.log {
         buckets[(d.minute as usize / 60).min(23)] += d.ml;
@@ -299,6 +362,28 @@ fn chart(fw: f32, fh: f32, p: &Parts, water: &Snapshot, out: &mut Vec<Node>) {
         .unwrap_or(0)
         .max(water.bottle_ml)
         .max(1) as f32;
+    std::array::from_fn(|h| buckets[h] as f32 / peak)
+}
+
+fn chart(
+    fw: f32,
+    fh: f32,
+    p: &Parts,
+    bars: &[f32; 24],
+    water: &Snapshot,
+    m: &Motion,
+    out: &mut Vec<Node>,
+) {
+    let c = p.chart;
+    let base = c.y + c.h;
+    // A drink lands in the hour that was current when it was logged, so the
+    // column of that hour glows while the rest stay quiet.
+    let now_h = water
+        .log
+        .last()
+        .map(|d| (d.minute as f32 / 60.0).round() as usize % 24)
+        .unwrap_or(24);
+    let surge = 1.0 + 0.15 * m.ml.value();
 
     // Three faint grid lines, then the baseline.
     for k in 1..=3 {
@@ -314,7 +399,7 @@ fn chart(fw: f32, fh: f32, p: &Parts, water: &Snapshot, out: &mut Vec<Node>) {
     }
     rounded(fw, fh, Rect::new(c.x, base, c.w, 1.0), 0.5, HAIRLINE, out);
 
-    if water.log.is_empty() {
+    if bars.iter().all(|f| *f <= 0.0) {
         text(
             fw,
             fh,
@@ -331,18 +416,44 @@ fn chart(fw: f32, fh: f32, p: &Parts, water: &Snapshot, out: &mut Vec<Node>) {
     } else {
         let slot = c.w / 24.0;
         let bw = (slot * 0.55).clamp(3.0, 10.0);
-        for (h, &ml) in buckets.iter().enumerate() {
-            if ml == 0 {
+        let pulse = m.pulse.value();
+        for (h, &f) in bars.iter().enumerate() {
+            if f <= 0.0 {
                 continue;
             }
-            let bh = (ml as f32 / peak * (c.h - 4.0)).max(2.0);
+            let lift = (surge * (1.0 + 0.08 * pulse * f)).clamp(0.0, 1.15);
+            let bh = (f * (c.h - 6.0) * lift).min(c.h - 4.0).max(2.0);
             let x = c.x + h as f32 * slot + (slot - bw) * 0.5;
+            let hot = h == now_h;
+            let tint = if hot {
+                Rgba::rgba(0.52, 0.78, 1.0, 0.95)
+            } else {
+                Rgba::rgba(0.28, 0.62, 1.0, 0.7)
+            };
+            // Tall columns get a bead above them: the chart reads as liquid
+            // rising, not a histogram.
+            if bh > 10.0 {
+                let bead = 2.6;
+                rounded(
+                    fw,
+                    fh,
+                    Rect::new(
+                        c.x + h as f32 * slot + (slot - bead) * 0.5,
+                        base - bh - bead - 2.0,
+                        bead,
+                        bead,
+                    ),
+                    bead * 0.5,
+                    Rgba::rgba(0.52, 0.78, 1.0, 0.5),
+                    out,
+                );
+            }
             rounded(
                 fw,
                 fh,
                 Rect::new(x, base - bh, bw, bh),
                 (bw * 0.3).min(3.0),
-                Rgba::rgba(0.28, 0.62, 1.0, 0.85),
+                tint,
                 out,
             );
         }
@@ -363,7 +474,7 @@ fn chart(fw: f32, fh: f32, p: &Parts, water: &Snapshot, out: &mut Vec<Node>) {
     }
 }
 
-fn settings_panel(fw: f32, fh: f32, p: &Parts, water: &Snapshot, out: &mut Vec<Node>) {
+fn settings_panel(fw: f32, fh: f32, p: &Parts, water: &Snapshot, m: &Motion, out: &mut Vec<Node>) {
     let r = p.panel;
     rounded(
         fw,
@@ -396,7 +507,7 @@ fn settings_panel(fw: f32, fh: f32, p: &Parts, water: &Snapshot, out: &mut Vec<N
     centered(
         fw,
         fh,
-        p.close,
+        sunk(p.close, m.sink(Hit::Close)),
         "Done",
         style(9.5, Weight::Semibold, BLUE),
         out,
@@ -455,6 +566,11 @@ fn settings_panel(fw: f32, fh: f32, p: &Parts, water: &Snapshot, out: &mut Vec<N
             },
             out,
         );
+        let hits = match i {
+            0 => (Hit::Goal(-250), Hit::Goal(250)),
+            1 => (Hit::Bottle(-50), Hit::Bottle(50)),
+            _ => (Hit::Interval(-5), Hit::Interval(5)),
+        };
         for (rect, sign) in [(minus, "−"), (plus, "+")] {
             rounded(
                 fw,
@@ -464,10 +580,14 @@ fn settings_panel(fw: f32, fh: f32, p: &Parts, water: &Snapshot, out: &mut Vec<N
                 Rgba::rgba(1.0, 1.0, 1.0, 0.07),
                 out,
             );
+            // The glyph rides the same press spring as the hit rect so the
+            // label and the button never drift apart.
+            let (hit, other) = hits;
+            let press = if sign == "−" { hit } else { other };
             centered(
                 fw,
                 fh,
-                rect,
+                sunk(rect, m.sink(press)),
                 sign,
                 style(12.0, Weight::Semibold, Rgba::rgba(0.9, 0.9, 0.92, 1.0)),
                 out,
@@ -477,12 +597,12 @@ fn settings_panel(fw: f32, fh: f32, p: &Parts, water: &Snapshot, out: &mut Vec<N
 }
 
 /// Build the scene nodes for the water tab.
-pub fn content(fw: f32, fh: f32, top: f32, water: &Snapshot, pct: f32, actions: f32) -> Vec<Node> {
-    let p = parts(fw, fh, top, actions);
+pub fn content(fw: f32, fh: f32, top: f32, water: &Snapshot, pct: f32, m: &Motion) -> Vec<Node> {
+    let p = parts(fw, fh, top, m.actions.value());
 
     // Left: progress ring.
     let mut ring_nodes = Vec::new();
-    ring(fw, fh, p.ring, water, pct, &mut ring_nodes);
+    ring(fw, fh, p.ring, water, pct, m, &mut ring_nodes);
 
     // Reminder timer + start/pause toggle.
     let mut timer_nodes = Vec::new();
@@ -493,14 +613,31 @@ pub fn content(fw: f32, fh: f32, top: f32, water: &Snapshot, pct: f32, actions: 
         p.toggle.h,
     );
     let running = water.running;
+    let run = m.run.value().clamp(0.0, 1.0);
     rounded(
         fw,
         fh,
         timer,
         timer.h * 0.5,
-        Rgba::rgba(1.0, 1.0, 1.0, 0.05),
+        Rgba::rgba(1.0, 1.0, 1.0, 0.05 + 0.04 * run),
         &mut timer_nodes,
     );
+    // A thin liquid strip drains with the countdown, so the pill reads as a
+    // glass with a waterline instead of plain text.
+    if water.interval_secs > 0.0 {
+        let frac = (water.remaining / water.interval_secs).clamp(0.0, 1.0);
+        if frac > 0.0 {
+            let strip = Rect::new(timer.x + 1.0, timer.y + timer.h - 2.0, (timer.w - 2.0) * frac, 1.6);
+            rounded(
+                fw,
+                fh,
+                strip,
+                strip.h * 0.5,
+                Rgba::rgba(0.28, 0.62, 1.0, 0.25 + 0.5 * run),
+                &mut timer_nodes,
+            );
+        }
+    }
     let clock = if water.expired {
         "Time to drink".to_string()
     } else {
@@ -515,7 +652,11 @@ pub fn content(fw: f32, fh: f32, top: f32, water: &Snapshot, pct: f32, actions: 
         &clock,
         TextStyle {
             tabular: true,
-            color: if water.expired { BLUE } else { Rgba::WHITE },
+            color: if water.expired {
+                BLUE
+            } else {
+                Rgba::rgba(1.0, 1.0, 1.0, 0.82 + 0.18 * run)
+            },
             ..style(11.0, Weight::Semibold, Rgba::WHITE)
         },
         &mut timer_nodes,
@@ -523,11 +664,11 @@ pub fn content(fw: f32, fh: f32, top: f32, water: &Snapshot, pct: f32, actions: 
     pill(
         fw,
         fh,
-        p.toggle,
+        sunk(p.toggle, m.sink(Hit::Toggle)),
         if running { "Pause" } else { "Start" },
         style(9.5, Weight::Semibold, Rgba::WHITE),
         if running {
-            Rgba::rgba(1.0, 1.0, 1.0, 0.10)
+            Rgba::rgba(0.28, 0.62, 1.0, 0.18 + 0.14 * run)
         } else {
             Rgba::rgba(0.28, 0.62, 1.0, 0.28)
         },
@@ -537,22 +678,25 @@ pub fn content(fw: f32, fh: f32, top: f32, water: &Snapshot, pct: f32, actions: 
     // Drink + undo. At rest the add pill owns the column; pressing it springs
     // the pair apart and the undo pill fades in behind the split.
     let mut action_nodes = Vec::new();
+    let pulse = m.pulse.value().max(0.0);
+    // The add pill brightens with the drink kick, then settles back to blue.
+    let glow = |a: f32| Rgba::rgba(0.28 + 0.34 * a, 0.62 + 0.24 * a, 1.0, 1.0);
     pill(
         fw,
         fh,
-        p.drink,
+        sunk(p.drink, m.sink(Hit::Drink)),
         &format!("{} ml", water.bottle_ml),
         style(11.0, Weight::Semibold, Rgba::WHITE),
-        BLUE,
+        glow(pulse.min(1.0)),
         &mut action_nodes,
     );
     let can_undo = !water.log.is_empty();
-    let appear = actions.clamp(0.0, 1.0);
+    let appear = m.actions.value().clamp(0.0, 1.0);
     if appear > 0.001 {
         pill(
             fw,
             fh,
-            p.undo,
+            sunk(p.undo, m.sink(Hit::Undo)),
             "Undo",
             style(
                 9.0,
@@ -586,7 +730,7 @@ pub fn content(fw: f32, fh: f32, top: f32, water: &Snapshot, pct: f32, actions: 
     pill(
         fw,
         fh,
-        p.settings,
+        sunk(p.settings, m.sink(Hit::Settings)),
         "Settings",
         style(9.0, Weight::Semibold, TEXT_DIM),
         Rgba::rgba(1.0, 1.0, 1.0, 0.05),
@@ -598,11 +742,13 @@ pub fn content(fw: f32, fh: f32, top: f32, water: &Snapshot, pct: f32, actions: 
         ..style(21.0, Weight::Bold, Rgba::WHITE)
     };
     let tw = crate::ui::text::measure(&total, &total_style);
+    // The number lifts a hair on every logged drink, like the scale settling.
+    let lift = 2.0 * m.pulse.value().max(0.0);
     text(
         fw,
         fh,
         p.right_x,
-        top + 13.0,
+        top + 13.0 - lift,
         p.right_w,
         &total,
         total_style,
@@ -620,7 +766,7 @@ pub fn content(fw: f32, fh: f32, top: f32, water: &Snapshot, pct: f32, actions: 
     );
 
     let mut chart_nodes = Vec::new();
-    chart(fw, fh, &p, water, &mut chart_nodes);
+    chart(fw, fh, &p, &m.bars, water, m, &mut chart_nodes);
 
     // One top-level node per section: the swap cascade then reads as five
     // distinct beats instead of a queue of leaves.
@@ -632,42 +778,50 @@ pub fn content(fw: f32, fh: f32, top: f32, water: &Snapshot, pct: f32, actions: 
         section(chart_nodes),
     ];
 
-    if water.settings_open {
+    // The sheet rides its own spring: it rises from below the panel edge and
+    // fades up, so opening settings slides over the column instead of swapping.
+    let sheet = m.sheet.value().clamp(0.0, 1.0);
+    if sheet > 0.001 {
         let mut panel_nodes = Vec::new();
-        settings_panel(fw, fh, &p, water, &mut panel_nodes);
-        nodes.push(section(panel_nodes));
+        settings_panel(fw, fh, &p, water, m, &mut panel_nodes);
+        let mut panel = section(panel_nodes);
+        panel.translate(0.0, (1.0 - sheet) * PANEL_RISE);
+        crate::ui::fade_node(&mut panel, sheet);
+        nodes.push(panel);
     }
     nodes
 }
 
 /// Hit-test a click against the water tab's controls.
-pub fn hit(x: f32, y: f32, fw: f32, fh: f32, top: f32, open: bool, actions: f32) -> Option<Hit> {
+pub fn hit(x: f32, y: f32, fw: f32, fh: f32, top: f32, open: bool, m: &Motion) -> Option<Hit> {
+    let actions = m.actions.value();
     let p = parts(fw, fh, top, actions);
     let inside = |r: Rect| x >= r.x && x <= r.max_x() && y >= r.y && y <= r.max_y();
-    if open
-        && p.panel.w > 0.0
-        && x >= p.panel.x
-        && x <= p.panel.max_x()
-        && y >= p.panel.y
-        && y <= p.panel.max_y()
-    {
-        // The overlay owns every click inside it.
-        if inside(p.close) {
-            return Some(Hit::Close);
-        }
-        for (rect, hit) in [
-            (p.goal_minus, Hit::Goal(-250)),
-            (p.goal_plus, Hit::Goal(250)),
-            (p.bottle_minus, Hit::Bottle(-50)),
-            (p.bottle_plus, Hit::Bottle(50)),
-            (p.interval_minus, Hit::Interval(-5)),
-            (p.interval_plus, Hit::Interval(5)),
-        ] {
-            if inside(rect) {
-                return Some(hit);
+    // The sheet only takes clicks once it is more than halfway up, and its
+    // rect follows the draw offset so late-slide clicks still land.
+    let sheet = m.sheet.value().clamp(0.0, 1.0);
+    if open && sheet > 0.5 && p.panel.w > 0.0 {
+        let slide = (1.0 - sheet) * PANEL_RISE;
+        let lifted = |r: Rect| Rect::new(r.x, r.y + slide, r.w, r.h);
+        if inside(lifted(p.panel)) {
+            // The overlay owns every click inside it.
+            if inside(lifted(p.close)) {
+                return Some(Hit::Close);
             }
+            for (rect, hit) in [
+                (p.goal_minus, Hit::Goal(-250)),
+                (p.goal_plus, Hit::Goal(250)),
+                (p.bottle_minus, Hit::Bottle(-50)),
+                (p.bottle_plus, Hit::Bottle(50)),
+                (p.interval_minus, Hit::Interval(-5)),
+                (p.interval_plus, Hit::Interval(5)),
+            ] {
+                if inside(lifted(rect)) {
+                    return Some(hit);
+                }
+            }
+            return None;
         }
-        return None;
     }
     if inside(p.drink) {
         return Some(Hit::Drink);
@@ -687,6 +841,15 @@ pub fn hit(x: f32, y: f32, fw: f32, fh: f32, top: f32, open: bool, actions: f32)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::water::Drink;
+
+    /// Motion snapped to a fixed value, so tests read one settled frame.
+    fn motion(actions: f32, sheet: f32) -> Motion {
+        let mut m = Motion::default();
+        m.actions.snap(actions);
+        m.sheet.snap(sheet);
+        m
+    }
 
     #[test]
     fn the_add_pill_owns_the_column_until_it_splits_for_undo() {
@@ -701,7 +864,7 @@ mod tests {
                 600.0,
                 100.0,
                 false,
-                0.0
+                &motion(0.0, 0.0)
             ),
             Some(Hit::Undo),
             "undo must not be clickable before the split"
@@ -719,7 +882,7 @@ mod tests {
                 600.0,
                 100.0,
                 false,
-                1.0
+                &motion(1.0, 0.0)
             ),
             Some(Hit::Undo)
         );
@@ -727,15 +890,75 @@ mod tests {
 
     #[test]
     fn the_tab_cascades_as_a_handful_of_rows() {
-        let closed = content(900.0, 600.0, 100.0, &Snapshot::default(), 0.5, 1.0);
+        let closed = content(
+            900.0,
+            600.0,
+            100.0,
+            &Snapshot::default(),
+            0.5,
+            &motion(1.0, 0.0),
+        );
         assert!(closed.len() <= 6, "{} top-level nodes", closed.len());
         assert!(closed.iter().all(|n| matches!(n, Node::Group { .. })));
 
-        let open = Snapshot {
-            settings_open: true,
-            ..Snapshot::default()
-        };
-        let opened = content(900.0, 600.0, 100.0, &open, 0.5, 1.0);
+        let opened = content(
+            900.0,
+            600.0,
+            100.0,
+            &Snapshot::default(),
+            0.5,
+            &motion(1.0, 1.0),
+        );
         assert!(opened.len() <= 6, "{} top-level nodes", opened.len());
+    }
+
+    #[test]
+    fn the_settings_sheet_slides_up_and_fades_in() {
+        let at = |sheet| {
+            content(
+                900.0,
+                600.0,
+                100.0,
+                &Snapshot::default(),
+                0.5,
+                &motion(0.0, sheet),
+            )
+        };
+        let hidden = at(0.0);
+        let up = at(1.0);
+        let mid = at(0.5);
+        assert_eq!(up.len(), hidden.len() + 1, "open sheet adds one section");
+        assert_eq!(mid.len(), up.len());
+        // Mid-rise the sheet sits half a lift below where it rests, proving it
+        // slides over the column instead of appearing in place.
+        let rest_y = up.last().unwrap().rect().y;
+        let mid_y = mid.last().unwrap().rect().y;
+        assert!(
+            (mid_y - rest_y - PANEL_RISE * 0.5).abs() < 0.5,
+            "{mid_y} vs {rest_y}"
+        );
+    }
+
+    #[test]
+    fn bars_scale_to_the_tallest_hour() {
+        assert_eq!(bars(&Snapshot::default()), [0.0; 24]);
+        let w = Snapshot {
+            bottle_ml: 250,
+            log: vec![
+                Drink {
+                    minute: 8 * 60,
+                    ml: 500,
+                },
+                Drink {
+                    minute: 9 * 60,
+                    ml: 250,
+                },
+            ],
+            ..Default::default()
+        };
+        let b = bars(&w);
+        assert_eq!(b[8], 1.0);
+        assert_eq!(b[9], 0.5);
+        assert_eq!(b[0], 0.0);
     }
 }

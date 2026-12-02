@@ -549,7 +549,6 @@ mod tests {
         assert_eq!(state.progress(), None);
     }
 
-
     #[test]
     fn has_session_needs_a_title_or_source() {
         assert!(!MediaState::default().has_session());

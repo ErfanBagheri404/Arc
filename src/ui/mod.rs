@@ -168,8 +168,8 @@ const VIZ_N: usize = crate::services::audio::BANDS_N;
 /// Row width, used for the glyph slot reservation and the flank geometry.
 const VIZ_W: f32 = VIZ_BAR_W * VIZ_N as f32 + VIZ_GAP * (VIZ_N as f32 - 1.0);
 // Collapsed-pill now-playing strip (MusicNotch pattern): art + title.
-const PILL_ART: f32 = 16.0;
-const PILL_ART_RADIUS: f32 = 4.5;
+const PILL_ART: f32 = 19.0;
+const PILL_ART_RADIUS: f32 = 5.5;
 #[allow(dead_code)]
 const PILL_MEDIA_GAP: f32 = 6.0;
 /// Now-playing flanks (cover, spectrum) sit where the copy banner's text
@@ -297,6 +297,14 @@ pub struct ViewState {
     /// `art_prev` is `None` at rest; the app owns the spring.
     pub art_prev: Option<u64>,
     pub art_t: f32,
+    /// Tab-swap spring for Media's cover wash, 0..1. The app eases this toward
+    /// 1 when Media opens and 0 when it closes, so the gradient joins and
+    /// leaves with the tab instead of snapping. 0 everywhere else.
+    pub media_bg_t: f32,
+    /// Seconds of ambient drift on the resting Media tab. The app advances it
+    /// and wraps on [`AMBIENT_LOOP`], so the field clocks never lose float
+    /// precision and the loop point is seamless.
+    pub media_t: f32,
     /// The outgoing cover accent while the colour morphs with the art. The
     /// app holds this; `build` only sees `media.accent` already blended.
     pub accent_prev: Option<crate::core::geom::Rgba>,
@@ -372,6 +380,10 @@ pub struct ViewState {
     /// Eased 0..1 ring progress for the Water tab; the frame loop chases the
     /// snapshot's actual ratio so a drink sweeps the dots instead of jumping.
     pub water_ring: f32,
+    /// Water tab motion (add/undo split, settings sheet, eased chart bars).
+    /// Springs live here so the draw path stays stateless; the app thread
+    /// steps them each frame like `water_ring`.
+    pub water_motion: water::Motion,
     /// Content swap motion for the iOS-style tab transition: fades out
     /// then the new tab rises in. Settled (rise = 1) when idle.
     pub tab_swap: TabSwap,
@@ -746,7 +758,7 @@ impl ViewState {
             self.island_height,
             row_band_top(),
             self.content_visible(),
-            1.0,
+            &self.water_motion,
         )
     }
 
@@ -822,15 +834,24 @@ fn tab_boxes(fw: f32, active: usize, prev: usize, reveal: f32) -> Vec<(f32, f32)
 /// silhouette, and everything outside it is the layered window's transparency.
 pub const BODY_ALPHA: f32 = 1.0;
 
-/// How far the open Media panel's body leans toward the album-art accent. The
-/// panel stays a dark surface; the cover only warms it. Multiplied by the open
-/// spring so the tint arrives with the panel, never on the collapsed pill.
-pub const MEDIA_TINT: f32 = 0.18;
+/// Cover accent at the top of the open Media panel. The wash runs as a
+/// seven-stop gradient — accent lightening and cooling as it falls, with an
+/// eased alpha ramp so colour still reads past the halfway line — and clears
+/// only at the very bottom edge. Scaled by the open spring AND `media_bg_t`,
+/// the app's tab-swap spring, so it eases in on the way to Media and out on
+/// the way away.
+pub const MEDIA_GRADIENT: f32 = 0.30;
 
-/// Extra cover accent at the top of the open media panel, fading to clear at
-/// the bottom: the body reads as a wash with depth, not one solid light.
-/// Rides the same `open` gate as `MEDIA_TINT` so the pill stays plain.
-pub const MEDIA_GRADIENT: f32 = 0.16;
+/// Cover-coloured shadow layers behind the playing pill's art. The accent is
+/// lifted to a light luminance first, so even a near-black cover glows instead
+/// of bruising the body; the layers are rounded SQUARES hugging the cover —
+/// the art's own corner family — not circles, and stay inside the pill.
+pub const PILL_GLOW_RINGS: usize = 3;
+
+/// Luminance floor for the cover-derived shadow and spectrum bars: below this
+/// a colour stops reading as light on the black island. The shadow and the bars
+/// share it, so a dark cover still gets a LIGHT halo of the exact bar colour.
+pub const PILL_LIGHT_MIN: f32 = 0.7;
 
 /// Where the cover colour sits on its crossfade: `k` is the art spring's
 /// 0..1 progress, so colour and cover morph together.
@@ -841,6 +862,115 @@ pub fn blend_accent(prev: Rgba, cur: Rgba, k: f32) -> Rgba {
         prev.g + (cur.g - prev.g) * k,
         prev.b + (cur.b - prev.b) * k,
     )
+}
+
+/// Lift a cover colour toward white before using it as light. A dark album
+/// cover keeps its hue, but stops reading as a bruise when used as a wash or
+/// a glow on the dark island. 0 leaves the accent alone, 1 goes white.
+pub fn light_accent(c: Rgba, k: f32) -> Rgba {
+    let k = k.clamp(0.0, 1.0);
+    Rgba::rgb(
+        c.r + (1.0 - c.r) * k,
+        c.g + (1.0 - c.g) * k,
+        c.b + (1.0 - c.b) * k,
+    )
+}
+
+/// A cover colour bright enough to read as light on the black island: lifted
+/// toward white until its luminance clears `min`. A near-black cover keeps its
+/// hue, but can no longer paint a shadow or a 2 px spectrum bar nobody sees.
+/// Bounded, so a `min` of 1.0 cannot spin forever on float stall.
+pub fn ensure_light(c: Rgba, min: f32) -> Rgba {
+    let mut out = c;
+    for _ in 0..24 {
+        if out.luminance() >= min {
+            break;
+        }
+        out = light_accent(out, 0.12);
+    }
+    out
+}
+
+/// Peak alpha of one ambient light field. Kept low: these are washes under
+/// text, not features.
+const AMBIENT_PEAK: f32 = 0.09;
+
+/// The ambient clocks all close on this loop, so `media_t` can wrap without a
+/// visible jump.
+pub const AMBIENT_LOOP: f32 = 512.0;
+
+/// Whether the Media tab's ambient light should keep the frame loop awake:
+/// only on the fully open tab with a cover accent. A resting panel is
+/// otherwise event-driven, so this is the one thing that keeps it painting.
+pub fn media_ambient(state: &ViewState) -> bool {
+    state.active_tab == MEDIA_TAB
+        && state.media_bg_t > 0.99
+        && state.media.accent.is_some()
+        && layout::openness(state.island_width, state.island_height) > 0.99
+}
+
+/// Ambient cover light for the resting Media tab: three wide fields that drift
+/// in from the left, the right and the bottom on incommensurate clocks and
+/// dissolve. Each is a gaussian bump across the gradient stops, clipped to the
+/// body, so it reads as colour pooling in from an edge — no shape, no hard
+/// edge — and none is bright enough to fight the text over it.
+fn ambient_fields(accent: Rgba, frame: Rect, radii: CornerRadii, t: f32, k: f32) -> Vec<Node> {
+    let clock = |n: f32, phase: f32| (t * std::f32::consts::TAU * n / AMBIENT_LOOP + phase).sin();
+    // Two clocks beating against each other: the field swells and fades on a
+    // rhythm the eye cannot count.
+    let pulse = |n: f32, phase: f32| {
+        let s = 0.5 + 0.35 * clock(n, phase) + 0.15 * clock(n * 2.0 + 3.0, phase * 1.7);
+        s.clamp(0.0, 1.0).powi(2)
+    };
+    let band = |angle: f32, n: f32, drift: f32, width: f32, tint: Rgba, peak: f32, phase: f32| {
+        let env = pulse(n, phase) * k;
+        if env < 0.001 {
+            return None;
+        }
+        // The bump starts just off one edge, crosses the face and leaves by
+        // the other, so the light comes and goes instead of orbiting a point.
+        let centre = 0.5 + 0.62 * clock(drift, phase);
+        let colors = (0..9)
+            .map(|i| {
+                let u = i as f32 / 8.0;
+                let d = (u - centre) / width;
+                layout::fade(tint, AMBIENT_PEAK * peak * env * (-d * d).exp())
+            })
+            .collect();
+        Some(Node::GradientFill {
+            rect: frame,
+            radii,
+            angle: angle + 0.10 * clock(n * 3.0, phase * 2.0),
+            colors,
+        })
+    };
+    [
+        // Warm cover light in from the left.
+        band(0.0, 8.0, 17.0, 0.20, light_accent(accent, 0.40), 1.0, 0.0),
+        // A cooler echo from the right.
+        band(
+            std::f32::consts::PI,
+            11.0,
+            23.0,
+            0.26,
+            blend_accent(light_accent(accent, 0.30), Rgba::rgb(0.55, 0.72, 1.0), 0.45),
+            0.8,
+            2.1,
+        ),
+        // A pale bloom rising off the bottom edge.
+        band(
+            -std::f32::consts::FRAC_PI_2,
+            7.0,
+            15.0,
+            0.32,
+            light_accent(accent, 0.65),
+            0.65,
+            4.4,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Build one frame. Pure: same input, same output.
@@ -898,20 +1028,12 @@ pub fn build(state: &ViewState) -> Frame {
         bottom_right: bottom_r,
     }
     .clamped(fw, fh);
-    let mut body_fill = Rgba {
+    let body_fill = Rgba {
         a: state.notch_bg.a * BODY_ALPHA,
         ..state.notch_bg
     };
-    // Media tab: wash the panel with the cover's dominant colour. `open` gates
-    // it so the collapsed pill keeps the plain notch background.
-    if state.active_tab == MEDIA_TAB {
-        if let Some(accent) = state.media.accent {
-            let k = MEDIA_TINT * open;
-            body_fill.r += (accent.r - body_fill.r) * k;
-            body_fill.g += (accent.g - body_fill.g) * k;
-            body_fill.b += (accent.b - body_fill.b) * k;
-        }
-    }
+    // The body stays the plain notch surface on every tab. Media's colour is
+    // the gradient below — never a flat tint of the island itself.
     scene.push(Node::RoundRect {
         rect: frame,
         radii: body_radii,
@@ -927,19 +1049,36 @@ pub fn build(state: &ViewState) -> Frame {
         };
     }
 
-    // 1a. Media depth: over the flat wash, the cover colour pools at the top
-    //     of the panel and fades out toward the bottom. Same `open` gate as
-    //     the wash, so the collapsed pill keeps its plain body.
-    if state.active_tab == MEDIA_TAB {
-        if let Some(accent) = state.media.accent {
-            let k = MEDIA_GRADIENT * open;
-            if k > 0.0 {
-                scene.push(Node::GradientFill {
-                    rect: frame,
-                    radii: body_radii,
-                    angle: std::f32::consts::FRAC_PI_2,
-                    colors: vec![layout::fade(accent, k), Rgba::TRANSPARENT],
-                });
+    // 1a. Media depth: a light cover wash from the top of the panel to clear
+    //     at the bottom. The ramp is eased, so the colour still reads past the
+    //     halfway line instead of dying out mid-tab, and the stops drift a
+    //     little lighter and cooler on the way down. `media_bg_t` is the app's
+    //     tab-swap spring: the wash eases in on the way to Media and out on
+    //     the way away. `open` keeps the collapsed pill plain.
+    if let Some(accent) = state.media.accent {
+        let k = open * state.media_bg_t;
+        if k > 0.001 {
+            const STOPS: usize = 7;
+            let colors = (0..STOPS)
+                .map(|i| {
+                    let t = i as f32 / (STOPS - 1) as f32;
+                    let tint = light_accent(accent, 0.35 + 0.20 * t);
+                    let tint = blend_accent(tint, Rgba::rgb(0.55, 0.75, 1.0), 0.18 * t);
+                    layout::fade(tint, MEDIA_GRADIENT * k * (1.0 - t).powf(0.8))
+                })
+                .collect();
+            scene.push(Node::GradientFill {
+                rect: frame,
+                radii: body_radii,
+                angle: std::f32::consts::FRAC_PI_2,
+                colors,
+            });
+            // 1a2. Ambient light: the resting tab keeps breathing — wide fields
+            //      of cover colour drift in from the left, the right and the
+            //      bottom, each on its own clock, and dissolve. They ride the
+            //      same springs as the wash and sit under the content.
+            for field in ambient_fields(accent, frame, body_radii, state.media_t, k) {
+                scene.push(field);
             }
         }
     }
@@ -963,7 +1102,7 @@ pub fn build(state: &ViewState) -> Frame {
         })
         .unwrap_or(1.0);
     // 1c0. Working glow: while Claude Code is mid-turn (thinking, running a
-    //      tool, responding) the same underlight rides the resting silhouette,
+    //      tool, responding) the same aurora ring rides the resting silhouette,
     //      so the island proves the agent is alive without opening the panel.
     //      A listen run owns the light whenever it is up.
     if state.listen.is_none() && state.work_glow > 0.0 {
@@ -1014,15 +1153,13 @@ pub fn build(state: &ViewState) -> Frame {
                 // Crossfade floor: alpha at 0 hides the HUD entirely, the
                 // glyph/spectrum takes the slot back.
                 Some(_) => {}
-                None => {
-                    if state.media.playing {
-                        // Same surface as the resting pill: cover left with an
-                        // accent glow, cover-coloured viz right — no title, by
-                        // design ("no song title or artist in pill at all").
-                        for n in pill_media(fw, fh, state, opacity) {
-                            scene.push(n);
-                        }
-                    } else if let Some(pet) = state.pet {
+                // Cover + spectrum is drawn once for BOTH states (3a): this
+                // branch and the resting one below used to push the same
+                // geometry at `peek_t` and `1 - peek_t`, and two identical
+                // layers composite to 1-(1-a)(1-b), which dips ~25 % at the
+                // midpoint — the flicker on hover.
+                None if !state.media.playing => {
+                    if let Some(pet) = state.pet {
                         let (sx, sy, sw, sh) = crate::services::pet::frame_rect(pet.frame);
                         let h = (crate::ui::layout::PILL_H_REF - PILL_PET_PAD * 2.0)
                             * state.pet_scale();
@@ -1042,6 +1179,8 @@ pub fn build(state: &ViewState) -> Frame {
                         });
                     }
                 }
+                // A playing track draws nothing here: 3a owns the cover.
+                None => {}
             }
         }
     }
@@ -1076,16 +1215,13 @@ pub fn build(state: &ViewState) -> Frame {
                 }
             }
             Some(_) => {}
-            None => {
-                // Atoll swaps the collapsed glyph for its four-bar spectrum
-                // while a track plays; paused, the plain resting glyph is back.
-                // The idle pet wins over the glyph: a live mascot is the whole
-                // point of the notch, and the sprite already IS a centered mark.
-                if state.media.playing {
-                    for n in pill_media(fw, fh, state, glyph_opacity) {
-                        scene.push(n);
-                    }
-                } else if let Some(pet) = state.pet {
+            // The cover + spectrum pair stands down here for 3a, which
+            // owns it for both states; see the peek branch above.
+            None if !state.media.playing => {
+                // The idle pet wins over the glyph: a live mascot is the
+                // whole point of the notch, and the sprite already IS a
+                // centered mark.
+                if let Some(pet) = state.pet {
                     let (sx, sy, sw, sh) = crate::services::pet::frame_rect(pet.frame);
                     // Fit the cell inside the pill's height minus its padding,
                     // preserving the sprite's aspect. The height is the COLLAPSED
@@ -1114,6 +1250,24 @@ pub fn build(state: &ViewState) -> Frame {
                     });
                 }
             }
+            // A playing track draws nothing here: 3a owns the cover.
+            None => {}
+        }
+    }
+
+    // 3a. Cover + spectrum: drawn ONCE, owning the slot the way the glyph
+    //     does. Both the peek branch and the resting branch above used to push
+    //     this same geometry weighted by `peek_t` and `1 - peek_t`; identical
+    //     layers composite as 1-(1-a)(1-b), which bottoms out at 0.75 in the
+    //     middle of the morph — a visible flicker on the shadow and the bars
+    //     as the cursor arrives. Nothing to crossfade: the resting and hover
+    //     surfaces show the SAME art, so the pair rides `slot_fade` (the
+    //     panel-open fade) alone and never `peek_t`.
+    if state.media.playing && slot_fade > 0.0 && state.listen.is_none() && state.hud.is_none() {
+        // Cover left with a light accent shadow, cover-coloured viz right —
+        // no title, by design ("no song title or artist in pill at all").
+        for n in pill_media(fw, fh, state, slot_fade) {
+            scene.push(n);
         }
     }
 
@@ -1358,13 +1512,15 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
             crate::services::usage::now_secs() as i64,
         )
     } else if tab == WATER_TAB {
+        // Draw the eased ring, not the raw ratio: the frame loop chases the
+        // real percentage, so the dots and label sweep on a drink or undo.
         water::content(
             fw,
             fh,
             tab_bottom,
             &state.water,
-            water_pct(&state.water),
-            1.0,
+            state.water_ring.clamp(0.0, 1.0),
+            &state.water_motion,
         )
     } else if tab == HOME_TAB {
         control::content(fw, fh, tab_bottom, state)
@@ -1912,11 +2068,6 @@ fn pill_hud(
             },
             None,
         ),
-        Hud::Focus(on) => (
-            if *on { PILL_AMBER } else { PILL_GREY },
-            if *on { "focus on" } else { "focus off" }.to_string(),
-            None,
-        ),
         Hud::Brightness(bp) => (
             PILL_GREEN,
             format!("{} %", eased(*bp).round() as u8),
@@ -2213,8 +2364,25 @@ fn pill_media(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
 
     let accent = state.media.accent.unwrap_or(Rgba::rgb(0.8, 0.2, 0.3));
 
-    // No halo behind the cover: the accent wash lives on the panel body now
-    // (see `MEDIA_TINT`), not as rings spilling past the pill.
+    // Cover-coloured shadow behind the art: lightened concentric rounded
+    // SQUARES that hug the cover's own corners, inside the pill rather than
+    // spilling past it. Painted first so they read as a soft shadow under the
+    // art and spectrum, not a badge on top. The SAME light cover colour the
+    // spectrum bars use, and completely still — it does not ride the springs.
+    let halo = ensure_light(accent, PILL_LIGHT_MIN);
+    let cx = x_art + art * 0.5;
+    let cy = fh * 0.5;
+    for i in 0..PILL_GLOW_RINGS {
+        let f = (i + 1) as f32 / PILL_GLOW_RINGS as f32;
+        // Pad past the cover edge, so the shadow reads as square as the art.
+        let pad = 1.0 + 2.0 * f;
+        let r = art * 0.5 + pad;
+        out.push(Node::RoundRect {
+            rect: put(fw, fh, Rect::new(cx - r, cy - r, r * 2.0, r * 2.0)),
+            radii: CornerRadii::uniform(PILL_ART_RADIUS + pad),
+            fill: layout::fade(halo, alpha * (0.26 - 0.06 * f)),
+        });
+    }
 
     // Art thumbnail.
     out.push(Node::Image {
@@ -2248,7 +2416,7 @@ fn pill_media(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
                 ),
             ),
             radii: CornerRadii::uniform(VIZ_BAR_W / 2.0),
-            fill: layout::fade(accent, alpha * 0.95),
+            fill: layout::fade(ensure_light(accent, PILL_LIGHT_MIN), alpha * 0.95),
         });
     }
     out
@@ -2315,7 +2483,7 @@ fn scale_about_top(node: &mut Node, factor: f32) {
 }
 
 /// Multiply a node's opacity by `opacity`, recursively.
-fn fade_node(node: &mut Node, opacity: f32) {
+pub(crate) fn fade_node(node: &mut Node, opacity: f32) {
     match node {
         Node::RoundRect { fill, .. } => *fill = layout::fade(*fill, opacity),
         Node::EdgeGradient { colors, .. } | Node::GradientFill { colors, .. } => {
@@ -2599,6 +2767,7 @@ mod tests {
             island_height: PANEL_H_REF,
             active_tab,
             hover_tab,
+            media_bg_t: if active_tab == MEDIA_TAB { 1.0 } else { 0.0 },
             clock: "10:30".to_string(),
             ..Default::default()
         }
@@ -2669,14 +2838,14 @@ mod tests {
                 .any(|n| matches!(n, Node::Text { text, .. } if text == "Late Night Drive")),
             "the pill carries no track title — cover + visualizer only"
         );
-        // With no duration there is no progress group: 1 body + the cover and
-        // one spectrum bar per band. No halo rings.
+        // With no duration there is no progress group: 1 body + the cover,
+        // its square shadow layers, and one spectrum bar per band.
         v.media.duration = None;
-        assert_eq!(all_nodes(&build(&v)).len(), 1 + 1 + VIZ_N);
+        assert_eq!(all_nodes(&build(&v)).len(), 1 + 1 + PILL_GLOW_RINGS + VIZ_N);
     }
 
     #[test]
-    fn media_tab_washes_the_body_with_the_cover_accent() {
+    fn media_tab_keeps_the_body_plain_under_its_wash() {
         let accent = Rgba::rgb(0.9, 0.1, 0.2);
         let body_fill = |v: &ViewState| {
             let Node::RoundRect { fill, .. } = &build(v).scene.nodes[0] else {
@@ -2687,30 +2856,18 @@ mod tests {
 
         let mut media = view(MEDIA_TAB, None);
         media.media.accent = Some(accent);
-        let tinted = body_fill(&media);
-        let plain = media.notch_bg;
-        let k = MEDIA_TINT;
-        for (got, want) in [
-            (tinted.r, plain.r + (accent.r - plain.r) * k),
-            (tinted.g, plain.g + (accent.g - plain.g) * k),
-            (tinted.b, plain.b + (accent.b - plain.b) * k),
-        ] {
-            assert!(
-                (got - want).abs() < 1e-6,
-                "media body must blend {k} of the accent: {tinted:?} vs {plain:?}"
-            );
-        }
+        let base = body_fill(&view(HOME_TAB, None));
+        assert_eq!(body_fill(&media), base, "media never tints the body itself");
 
-        let mut home = media;
-        home.active_tab = HOME_TAB;
-        assert_eq!(body_fill(&home), plain, "home panel keeps the plain body");
+        media.active_tab = HOME_TAB;
+        assert_eq!(body_fill(&media), base, "home keeps the plain body");
 
         let mut pill = view_sized(PILL_W_REF, PILL_H_REF);
         pill.active_tab = MEDIA_TAB;
         pill.media.accent = Some(accent);
         assert_eq!(
             body_fill(&pill),
-            plain,
+            base,
             "collapsed pill keeps the plain body"
         );
     }
@@ -2718,46 +2875,119 @@ mod tests {
     #[test]
     fn media_panel_pools_the_cover_colour_at_the_top() {
         let accent = Rgba::rgb(0.9, 0.1, 0.2);
+        let light = light_accent(accent, 0.35);
         let gradient = |v: &ViewState| {
             build(v).scene.nodes.iter().find_map(|n| match n {
-                Node::GradientFill { colors, angle, .. } => {
-                    Some((colors.clone(), *angle))
-                }
+                Node::GradientFill { colors, angle, .. } => Some((colors.clone(), *angle)),
                 _ => None,
             })
         };
 
-        // Open panel: full accent at the top, clear at the bottom, top-to-bottom.
+        // Open panel: light cover at the top, eased alpha falling past the
+        // halfway line, clear at the very bottom. Top-to-bottom, never sideways.
         let mut open = view(MEDIA_TAB, None);
         open.media.accent = Some(accent);
-        let (colors, angle) =
-            gradient(&open).expect("open media panel pools the cover colour");
-        assert_eq!(colors.len(), 2);
-        assert!((colors[0].r - accent.r).abs() < 1e-6, "{colors:?}");
+        let (colors, angle) = gradient(&open).expect("open media panel pools the cover colour");
+        assert_eq!(colors.len(), 7, "{colors:?}");
+        assert!((colors[0].r - light.r).abs() < 1e-6, "{colors:?}");
         assert!((colors[0].a - MEDIA_GRADIENT).abs() < 1e-6, "{colors:?}");
-        assert_eq!(colors[1], Rgba::TRANSPARENT, "{colors:?}");
+        assert!(colors.windows(2).all(|w| w[0].a > w[1].a), "{colors:?}");
+        assert!(
+            colors[3].a > MEDIA_GRADIENT * 0.4,
+            "colour must still read past the halfway line: {colors:?}"
+        );
+        assert!(colors[6].a < 1e-6, "{colors:?}");
         assert!(
             (angle - std::f32::consts::FRAC_PI_2).abs() < 1e-6,
             "the wash must run top to bottom, not sideways: {angle}"
         );
 
-        // Same gates as the flat wash: home stays flat, the pill stays plain.
-        let mut home = open.clone();
-        home.active_tab = HOME_TAB;
-        assert!(gradient(&home).is_none(), "home panel stays flat");
+        // Leaving Media eases the wash away with the tab-swap spring.
+        let mut leaving = open.clone();
+        leaving.active_tab = HOME_TAB;
+        leaving.media_bg_t = 0.5;
+        let (fading, _) = gradient(&leaving).expect("the wash fades out, not snaps off");
+        assert!(
+            (fading[0].a - MEDIA_GRADIENT * 0.5).abs() < 1e-6,
+            "{fading:?}"
+        );
+        leaving.media_bg_t = 0.0;
+        assert!(gradient(&leaving).is_none(), "home panel stays flat");
+
+        // The collapsed pill is plain even with the swap spring fully open.
         let mut pill = view_sized(PILL_W_REF, PILL_H_REF);
         pill.active_tab = MEDIA_TAB;
+        pill.media_bg_t = 1.0;
         pill.media.accent = Some(accent);
         assert!(gradient(&pill).is_none(), "collapsed pill stays plain");
 
         // The colour crossfade itself: `k` is the art spring, so the wash
         // morphs with the cover instead of snapping.
-        let mid = blend_accent(
-            Rgba::rgb(0.0, 0.0, 0.0),
-            Rgba::rgb(1.0, 1.0, 1.0),
-            0.5,
-        );
+        let mid = blend_accent(Rgba::rgb(0.0, 0.0, 0.0), Rgba::rgb(1.0, 1.0, 1.0), 0.5);
         assert!((mid.r - 0.5).abs() < 1e-6, "{mid:?}");
+        let lifted = light_accent(Rgba::rgb(0.1, 0.2, 0.3), 0.5);
+        assert!(
+            lifted.r > 0.1 && lifted.g > 0.2 && lifted.b > 0.3,
+            "{lifted:?}"
+        );
+    }
+
+    #[test]
+    fn resting_media_tab_breathes_with_ambient_light() {
+        let accent = Rgba::rgb(0.2, 0.6, 0.9);
+        let mut v = view(MEDIA_TAB, None);
+        v.media.accent = Some(accent);
+        let fields = |v: &ViewState| {
+            build(v)
+                .scene
+                .nodes
+                .iter()
+                .filter_map(|n| match n {
+                    Node::GradientFill { colors, .. } => Some(colors.clone()),
+                    _ => None,
+                })
+                .skip(1) // the cover wash
+                .collect::<Vec<_>>()
+        };
+
+        // The resting tab with a cover keeps painting, and the fields come and
+        // go on their own clocks: across the loop all three are seen, and no
+        // two samples draw the same light.
+        assert!(media_ambient(&v), "open media tab with a cover stays awake");
+        let mut seen = 0;
+        let mut sample: Option<Vec<Rgba>> = None;
+        for i in 0..32 {
+            v.media_t = i as f32 * (AMBIENT_LOOP / 32.0);
+            let f = fields(&v);
+            seen = seen.max(f.len());
+            if let Some(first) = f.first() {
+                if let Some(prev) = &sample {
+                    assert_ne!(prev, first, "the light must drift, not hold");
+                }
+                sample = Some(first.clone());
+            }
+        }
+        assert_eq!(seen, 3, "all three fields light up over a loop");
+        // None outshines the wash: the text stays readable over them.
+        for f in fields(&v) {
+            assert!(
+                f.iter().all(|c| c.a <= AMBIENT_PEAK + 1e-6),
+                "ambient light must stay under the text: {f:?}"
+            );
+        }
+        // Closed tab, missing accent, collapsed pill: no light, no wake.
+        v.media_bg_t = 0.0;
+        assert!(fields(&v).is_empty());
+        assert!(!media_ambient(&v));
+        v.media_bg_t = 1.0;
+        v.active_tab = HOME_TAB;
+        assert!(!media_ambient(&v));
+        let mut pill = view_sized(PILL_W_REF, PILL_H_REF);
+        pill.active_tab = MEDIA_TAB;
+        pill.media_bg_t = 1.0;
+        pill.media.accent = Some(accent);
+        assert!(fields(&pill).is_empty(), "collapsed pill stays plain");
+        assert!(!media_ambient(&pill));
     }
 
     #[test]
@@ -2779,6 +3009,80 @@ mod tests {
                 .any(|n| matches!(n, Node::Arc { .. })),
             "the playing pill must not ring itself"
         );
+    }
+
+    #[test]
+    fn the_playing_pill_glows_with_a_still_light_cover_shadow() {
+        let accent = Rgba::rgb(0.12, 0.04, 0.08);
+        let mut v = view_sized(PILL_W_REF, PILL_H_REF);
+        v.media.playing = true;
+        v.media.accent = Some(accent);
+        // The shadow layers: squares (NOT circles — radius != half width),
+        // unlike the spectrum bars, whose radius is exactly half their width.
+        let rings = |v: &ViewState| {
+            all_nodes(&build(v))
+                .into_iter()
+                .filter_map(|n| match n {
+                    Node::RoundRect {
+                        rect, radii, fill, ..
+                    } if rect.w == rect.h && (rect.w * 0.5 - radii.top_left).abs() > 1e-6 => {
+                        Some((rect.w, fill))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let quiet = rings(&v);
+        assert_eq!(quiet.len(), PILL_GLOW_RINGS, "{quiet:?}");
+        for (w, fill) in &quiet {
+            assert!(
+                *w <= PILL_H_REF + 1e-6,
+                "the ring spills out of the pill: {w}"
+            );
+            assert!(fill.a > 0.0 && fill.r > accent.r, "{fill:?}");
+            assert!(
+                fill.luminance() >= 0.7,
+                "the shadow must be LIGHT even for a near-black cover: {fill:?}"
+            );
+        }
+
+        // The spectrum bars take the same floor: a dark cover must not paint
+        // bars the eye can't find on the black island.
+        let bars = all_nodes(&build(&v))
+            .into_iter()
+            .filter_map(|n| match n {
+                Node::RoundRect { rect, fill, .. }
+                    if (rect.w - VIZ_BAR_W).abs() < 1e-6 && (rect.h - rect.w).abs() > 1e-6 =>
+                {
+                    Some(fill)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(bars.len(), VIZ_N, "{bars:?}");
+        for fill in &bars {
+            assert!(
+                fill.luminance() >= PILL_LIGHT_MIN - 1e-6,
+                "the spectrum must be LIGHT: {fill:?}"
+            );
+        }
+        // The shadow is the spectrum's own colour, not a paler cousin.
+        for (_, fill) in &quiet {
+            assert_eq!(
+                (fill.r, fill.g, fill.b),
+                (bars[0].r, bars[0].g, bars[0].b),
+                "halo must use the exact spectrum colour: {fill:?} vs {:?}",
+                bars[0]
+            );
+        }
+
+        // The halo is still: louder bands may move the spectrum, never the
+        // shadow. Same cover, same pill — same rings.
+        v.viz.step(0.5, [1.0; VIZ_N], true);
+        let loud = rings(&v);
+        assert_eq!(loud, quiet, "the halo must not pulse with the music");
+        assert_eq!(loud.len(), PILL_GLOW_RINGS);
     }
 
     #[test]
@@ -3654,10 +3958,29 @@ mod tests {
     }
 
     /// The companion of the test above: on hover-out the mode flag drops first,
-    /// so the hover surface must ride `peek_t` down frame by frame instead of
-    /// disappearing in one — that single-frame hole is the missing fade.
+    /// so the cover + spectrum must stay up the whole way instead of fading out
+    /// in one frame or (the flicker) being drawn twice — once weighted by
+    /// `peek_t`, once by `1 - peek_t` — which composited to a dip at the
+    /// midpoint. Both states show the SAME art, so the pair is drawn exactly
+    /// once per frame at a constant alpha through the entire morph.
     #[test]
-    fn peek_surface_fades_out_on_the_spring_after_the_mode_drops() {
+    fn the_media_surface_is_drawn_once_and_constant_through_the_morph() {
+        let bars_of = |f: &Frame| -> Vec<f32> {
+            f.scene
+                .nodes
+                .iter()
+                .filter_map(|n| match n {
+                    // The viz bars: VIZ_BAR_W wide, never square (hh >= 3).
+                    Node::RoundRect { rect, fill, .. }
+                        if (rect.w - VIZ_BAR_W).abs() < 1e-6 && (rect.h - rect.w).abs() > 1e-6 =>
+                    {
+                        Some(fill.a)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
         let mut alphas = Vec::new();
         for i in 0..=10 {
             let peek_t = 1.0 - i as f32 / 10.0;
@@ -3666,52 +3989,20 @@ mod tests {
             v.peek_t = peek_t;
             v.media.playing = true;
             v.media.title = "Reference".to_string();
-            let f = build(&v);
-            // The hover surface is the cover-only media pill (no title text to
-            // probe), so the fade is read off its tinted fills: the viz bars
-            // carry the accent at 95 % of the surface's opacity, the strongest
-            // alpha any peek node reaches.
-            let _lo: Vec<f32> = f
-                .scene
-                .nodes
-                .iter()
-                .filter_map(|n| match n {
-                    Node::RoundRect { fill, .. } if fill.a < 1.0 => Some(fill.a),
-                    _ => None,
-                })
-                .collect();
-            // Both the peek surface and the collapsed pill's own media block are
-            // the cover-only pill now, so the peek surface's contribution is
-            // isolated by alpha: its viz bars score the accent at 95 % of
-            // peek_t, while the glyph's group scores 95 % of (1 - peek_t). A
-            // rect meeting the peek value proves the surface is drawn weighted
-            // by the spring — none at peek_t 0 is the "popped content" bug.
-            let expect = 0.95 * peek_t;
-            let alpha = if f.scene.nodes.iter().any(
-                |n| matches!(n, Node::RoundRect { fill, .. } if (fill.a - expect).abs() < 1e-3),
-            ) {
-                expect
-            } else {
-                0.0
-            };
-            alphas.push((peek_t, alpha));
+            let bars = bars_of(&build(&v));
+            // Exactly ONE copy of the spectrum: a second block is the bug.
+            assert_eq!(bars.len(), VIZ_N, "one spectrum only at peek_t {peek_t}");
+            alphas.push((peek_t, bars[0]));
         }
-        let rising = alphas.windows(2).all(|w| w[0].1 >= w[1].1 - 1e-6);
-        assert!(
-            rising,
-            "surface alpha must fall as peek_t falls: {alphas:?}"
-        );
-        assert!(
-            alphas[0].1 > 0.9 && alphas.last().unwrap().1 < 0.05,
-            "hover surface must go from full to gone: {alphas:?}"
-        );
-        // Mid-fade both surfaces exist: that overlap IS the crossfade.
-        let mut mid = view_sized(layout::PEEK_W_REF, layout::PEEK_H_REF);
-        mid.peek = false;
-        mid.peek_t = 0.5;
-        mid.media.playing = true;
-        mid.media.title = "Reference".to_string();
-        assert!(build(&mid).scene.count() >= 2, "both surfaces at mid-fade");
+        // Constant through the morph (no mid-fade dip) at the full slot fade.
+        for (peek_t, a) in &alphas {
+            assert!(
+                (a - 0.95).abs() < 1e-3,
+                "surface alpha must not ride peek_t: peek_t {peek_t} -> {a}"
+            );
+        }
+        // And it really is the whole morph: full at both ends.
+        assert!(alphas[0].1 > 0.9 && alphas.last().unwrap().1 > 0.9);
     }
 
     #[test]
@@ -4421,12 +4712,4 @@ mod tests {
         assert_eq!(v.shelf_pop[0].value(), 1.0);
         assert_eq!(v.shelf_pop[1].value(), 0.0);
     }
-}
-
-/// Goal progress in 0..=1, for the ring.
-fn water_pct(w: &crate::services::water::Snapshot) -> f32 {
-    if w.goal_ml == 0 {
-        return 0.0;
-    }
-    (w.ml as f32 / w.goal_ml as f32).clamp(0.0, 1.0)
 }

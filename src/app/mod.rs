@@ -770,7 +770,6 @@ pub fn run() -> std::process::ExitCode {
     let mut last_net = Instant::now() - NET_POLL;
     let mut last_net_state: Option<NetState> = None;
     let mut next_notif = Instant::now();
-    let mut last_focus: Option<bool> = None;
     let mut last_brightness: Option<u8> = None;
     // drives: outer None = first reading, inner None = nothing plugged in
     let mut last_drive: Option<Option<String>> = None;
@@ -835,6 +834,17 @@ pub fn run() -> std::process::ExitCode {
     // draws nothing on the next launch.
     view.set_shelf(shelf.items().to_vec(), false);
     view.water = water.state();
+    // Seed the Water tab's motion to the loaded day: a restart with drinks
+    // already logged must start split, not animate the pills apart, and the
+    // chart bars must not grow from zero on the first frame.
+    view.water_motion
+        .actions
+        .snap(if view.water.log.is_empty() { 0.0 } else { 1.0 });
+    view.water_motion.sheet.snap(0.0);
+    view.water_motion
+        .run
+        .snap(if view.water.running { 1.0 } else { 0.0 });
+    view.water_motion.bars = ui::water::bars(&view.water);
     if std::env::var("ARC_DBG_LISTEN").is_ok() {
         // Debug/verification: hold the listening pill open so its edge can be
         // captured without a live mic run.
@@ -852,6 +862,9 @@ pub fn run() -> std::process::ExitCode {
     let mut knob_springs: [Spring; 3] =
         std::array::from_fn(|_| Spring::new(0.0, SpringConfig::GENERIC));
     let mut art_fade = Spring::new(1.0, SpringConfig::SWAP);
+    // Media's cover wash joins and leaves with the tab instead of snapping.
+    // Target is retargeted from `view.active_tab` on every frame.
+    let mut media_bg_s = Spring::new(0.0, SpringConfig::SWAP);
     // The idle-notch pet: settings decide whether it shows and which petdex
     // install it uses. Only the selected sheet is read and interned; the
     // Settings picker needs the install count and the current name, nothing more.
@@ -1307,6 +1320,11 @@ pub fn run() -> std::process::ExitCode {
                         let frac = view.slider_frac(i, lx).unwrap_or(0.0);
                         apply_slider(&mut view, &audio, i, frac);
                         redraw = true;
+                    } else {
+                        // Water controls sink while held: latch what the pointer
+                        // went down on so draw can press it before release.
+                        view.water_motion.pressed = view.water_hit(lx, ly);
+                        redraw |= view.water_motion.pressed.is_some();
                     }
                 }
                 Event::LeftClick { x, y } => {
@@ -1314,9 +1332,11 @@ pub fn run() -> std::process::ExitCode {
                     // not fall through and hit whatever control is under the
                     // pointer now.
                     if sliding.take().is_some() {
+                        view.water_motion.pressed = None;
                         redraw = true;
                         continue;
                     }
+                    view.water_motion.pressed = None;
                     // The window is the fixed max frame; the body sits centred
                     // inside it. Translate into body space and ignore clicks on
                     // the transparent ear margins — they look like desktop and
@@ -1396,6 +1416,9 @@ pub fn run() -> std::process::ExitCode {
                             Hit::Interval(d) => WaterCmd::SetInterval(d),
                         };
                         water.apply(&cmd, Instant::now());
+                        if hit == Hit::Drink {
+                            view.water_motion.kick_drink();
+                        }
                         view.water = water.state();
                         dbg_reason(5);
                         redraw = true;
@@ -2278,13 +2301,6 @@ pub fn run() -> std::process::ExitCode {
             // so is the Bluetooth radio state on its tile.
             view.ssid = net_state.ssid.clone();
             view.bluetooth = net_state.bluetooth;
-            // Focus: transition-only, same rule as the other HUDs.
-            let focus = status::focus_on();
-            STAGE.store(25, std::sync::atomic::Ordering::Relaxed);
-            if last_focus.replace(focus) == Some(!focus) {
-                hud.arm(hud::Hud::Focus(focus), now);
-                armed = true;
-            }
             // Removable drives: appear/eject transitions only, same rule.
             let drive = status::removable_drive();
             STAGE.store(27, std::sync::atomic::Ordering::Relaxed);
@@ -2662,13 +2678,17 @@ pub fn run() -> std::process::ExitCode {
         for s in &mut view.shelf_pop {
             pop_busy |= s.step(dt.as_secs_f32());
         }
-        // A tile that just landed bubbles in: its spring rides the frame
-        // until it settles, and the island keeps repainting until then.
-        let mut pop_busy = false;
-        for s in &mut view.shelf_pop {
-            pop_busy |= s.step(dt.as_secs_f32());
-        }
         let art_busy = view.art_prev.is_some() && art_fade.step(dt.as_secs_f32());
+        media_bg_s.set_target(if view.active_tab == ui::MEDIA_TAB {
+            1.0
+        } else {
+            0.0
+        });
+        let media_bg_busy = media_bg_s.step(dt.as_secs_f32());
+        view.media_bg_t = media_bg_s.value().clamp(0.0, 1.0);
+        // The ambient light's own clock; wrapping on its loop keeps the sines
+        // precise and the seam invisible.
+        view.media_t = (view.media_t + dt.as_secs_f32()) % ui::AMBIENT_LOOP;
         if view.art_prev.is_some() && !art_busy {
             view.art_prev = None;
             view.accent_prev = None;
@@ -2688,11 +2708,7 @@ pub fn run() -> std::process::ExitCode {
             match view.media.accent {
                 Some(cur) => {
                     let k = view.art_t;
-                    view.media.accent = Some(ui::blend_accent(
-                        prev,
-                        cur,
-                        k,
-                    ));
+                    view.media.accent = Some(ui::blend_accent(prev, cur, k));
                 }
                 // Accent gone (media stopped): no incoming colour to morph
                 // toward, fall back at once with the art.
@@ -2728,6 +2744,54 @@ pub fn run() -> std::process::ExitCode {
         } else {
             view.water_ring = water_pct;
         }
+        // Water tab motion rides the same frame: the add pill splits apart as
+        // soon as something is logged (and merges back when the last drink is
+        // undone), the settings sheet slides in/out, and each hourly bar eases
+        // toward its measured height so a drink grows a bar instead of popping
+        // one. Targets come from the snapshot, so they survive a tab swap.
+        view.water_motion
+            .actions
+            .set_target(if view.water.log.is_empty() { 0.0 } else { 1.0 });
+        view.water_motion
+            .sheet
+            .set_target(if view.water.settings_open { 1.0 } else { 0.0 });
+        // Press sinks follow the latched control, the drink kick decays back to
+        // rest, and the timer pill reads live from the service.
+        view.water_motion
+            .press
+            .set_target(if view.water_motion.pressed.is_some() {
+                1.0
+            } else {
+                0.0
+            });
+        view.water_motion.pulse.set_target(0.0);
+        view.water_motion.ml.set_target(0.0);
+        view.water_motion
+            .run
+            .set_target(if view.water.running { 1.0 } else { 0.0 });
+        view.water_motion.actions.step(dt.as_secs_f32());
+        view.water_motion.sheet.step(dt.as_secs_f32());
+        view.water_motion.press.step(dt.as_secs_f32());
+        view.water_motion.pulse.step(dt.as_secs_f32());
+        view.water_motion.ml.step(dt.as_secs_f32());
+        view.water_motion.run.step(dt.as_secs_f32());
+        let water_bars = ui::water::bars(&view.water);
+        let bar_tau = (-dt.as_secs_f32() / 0.20).exp();
+        for (shown, next) in view.water_motion.bars.iter_mut().zip(water_bars) {
+            let d = next - *shown;
+            if d.abs() > 0.002 {
+                *shown += d * (1.0 - bar_tau);
+            } else {
+                *shown = next;
+            }
+        }
+        let water_motion_busy = view.water_motion.actions.is_animating()
+            || view.water_motion.sheet.is_animating()
+            || view.water_motion.press.is_animating()
+            || view.water_motion.pulse.is_animating()
+            || view.water_motion.ml.is_animating()
+            || view.water_motion.run.is_animating()
+            || view.water_motion.bars != water_bars;
         STAGE.store(17, std::sync::atomic::Ordering::Relaxed);
         let morph_dt = if hover_changed { 0.0 } else { dt.as_secs_f32() };
         let animating = state.step_dt(morph_dt)
@@ -2736,8 +2800,11 @@ pub fn run() -> std::process::ExitCode {
             || pop_busy
             || hud.in_flight()
             || art_busy
+            || media_bg_busy
+            || ui::media_ambient(&view)
             || scroll_busy
             || ring_busy
+            || water_motion_busy
             || (knob_busy && settings_win.as_ref().is_some_and(|w| w.visible()));
 
         if std::env::var("ARC_DBG_SKIP")

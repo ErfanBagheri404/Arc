@@ -38,8 +38,6 @@ pub enum Hud {
     Online(bool, Option<String>),
     /// VPN indicator with the tunnel adapter's display name.
     Vpn(Option<String>),
-    /// Focus / windowless mode entered or left.
-    Focus(bool),
     /// Brightness changed: the OSD number, 0..=100.
     Brightness(u8),
     /// A removable drive appeared (`Some(label)`) or was unplugged (`None`).

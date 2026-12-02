@@ -55,16 +55,17 @@ fn spotify(q: &str) -> bool {
     // player bar and retry once instead of trusting the keystroke.
     // The transport can already show Pause from the previous track, so the
     // bar's title is the only proof that this query started.
-    let started = || {
-        spotify_playing(hwnd) == Some(true) && bar_matches(&spotify_now_playing(hwnd), q)
-    };
+    let started =
+        || spotify_playing(hwnd) == Some(true) && bar_matches(&spotify_now_playing(hwnd), q);
     for attempt in 1..=2 {
         input::chord(&[0x10], 0x0D);
         if wait_until(2_500, started) {
             note(&format!("playing {q:?} -> {:?}", spotify_now_playing(hwnd)));
             return true;
         }
-        note(&format!("Shift+Enter did not start {q:?} (attempt {attempt})"));
+        note(&format!(
+            "Shift+Enter did not start {q:?} (attempt {attempt})"
+        ));
     }
     note(&format!(
         "bar still {:?} after {q:?}",
@@ -87,7 +88,10 @@ fn spotify_playing(hwnd: isize) -> Option<bool> {
     use windows::Win32::UI::Accessibility::*;
     with_root(hwnd, |automation, root| unsafe {
         let all = root
-            .FindAll(TreeScope_Descendants, &automation.CreateTrueCondition().ok()?)
+            .FindAll(
+                TreeScope_Descendants,
+                &automation.CreateTrueCondition().ok()?,
+            )
             .ok()?;
         let bottom = root.CurrentBoundingRectangle().ok()?.bottom - 120;
         for i in 0..all.Length().unwrap_or(0) {
@@ -219,7 +223,10 @@ fn spotify_search_value(hwnd: isize) -> Option<String> {
             let Ok(name) = edit.CurrentName() else {
                 continue;
             };
-            if !name.to_string().eq_ignore_ascii_case("What do you want to play?") {
+            if !name
+                .to_string()
+                .eq_ignore_ascii_case("What do you want to play?")
+            {
                 continue;
             }
             let Ok(value) =
@@ -255,10 +262,10 @@ fn spotify_search_focused(hwnd: isize) -> bool {
             let Ok(edit) = boxes.GetElement(i) else {
                 continue;
             };
-            if edit
-                .CurrentName()
-                .is_ok_and(|n| n.to_string().eq_ignore_ascii_case("What do you want to play?"))
-            {
+            if edit.CurrentName().is_ok_and(|n| {
+                n.to_string()
+                    .eq_ignore_ascii_case("What do you want to play?")
+            }) {
                 focused = edit.CurrentHasKeyboardFocus().is_ok_and(|f| f.as_bool());
             }
         }
@@ -273,7 +280,10 @@ fn spotify_now_playing(hwnd: isize) -> String {
     use windows::Win32::UI::Accessibility::*;
     with_root(hwnd, |automation, root| unsafe {
         let all = root
-            .FindAll(TreeScope_Descendants, &automation.CreateTrueCondition().ok()?)
+            .FindAll(
+                TreeScope_Descendants,
+                &automation.CreateTrueCondition().ok()?,
+            )
             .ok()?;
         for i in 0..all.Length().unwrap_or(0) {
             let Ok(element) = all.GetElement(i) else {
@@ -357,12 +367,10 @@ fn spotify_results(hwnd: isize, q: &str, max_ms: u64) -> bool {
     // Rhapsody" while the row is just the track title. This only gates on the
     // results being fresh — Shift+Enter always plays the top row.
     wait_until(max_ms, || {
-        spotify_rows(hwnd)
-            .iter()
-            .any(|name| {
-                let name = name.to_lowercase();
-                tokens.iter().any(|token| name.contains(token))
-            })
+        spotify_rows(hwnd).iter().any(|name| {
+            let name = name.to_lowercase();
+            tokens.iter().any(|token| name.contains(token))
+        })
     })
 }
 
@@ -541,9 +549,7 @@ mod tests {
                 "not playing {q:?}"
             );
             assert!(
-                super::wait_until(6_000, || {
-                    now_playing(hwnd).to_lowercase().contains(key)
-                }),
+                super::wait_until(6_000, || { now_playing(hwnd).to_lowercase().contains(key) }),
                 "bar does not show {key:?} for {q:?} (bar {:?})",
                 now_playing(hwnd)
             );
@@ -570,7 +576,11 @@ mod tests {
         let before = now_playing(hwnd);
         assert!(super::spotify("zzzqqqxywv"));
         std::thread::sleep(std::time::Duration::from_secs(3));
-        assert_eq!(super::spotify_playing(hwnd), Some(false), "gibberish played");
+        assert_eq!(
+            super::spotify_playing(hwnd),
+            Some(false),
+            "gibberish played"
+        );
         assert_eq!(now_playing(hwnd), before, "bar changed");
         crate::platform::input::chord(&[], 0x1B);
         eprintln!("no result -> nothing played");
@@ -626,9 +636,6 @@ mod tests {
     fn spotify_launch_waits_for_ui() {
         let (hwnd, _) = super::spotify_window().expect("Spotify window");
         assert!(crate::platform::input::focus(hwnd), "focus");
-        assert!(
-            super::spotify_loaded(20_000).is_some(),
-            "UI never loaded"
-        );
+        assert!(super::spotify_loaded(20_000).is_some(), "UI never loaded");
     }
 }
