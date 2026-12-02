@@ -19,12 +19,12 @@ const TILE_CHEVRON: f32 = 9.0;
 const CIRCLE_D: f32 = 28.0;
 /// Gap between blocks (tiles, circles, sliders).
 ///
-/// 6, not 10: the slider rows now carry a label line above each track, so the
-/// block is taller; the 4 px saved per gap keep the last track off the dock.
-const BLOCK_GAP: f32 = 6.0;
+/// Fills the leftover band height: 4 left a 26 px hole between the last track
+/// and the dock while the blocks above sat shoulder to shoulder.
+const BLOCK_GAP: f32 = 11.0;
 /// Vertical pitch of the two slider rows: label line above, track under it,
 /// then air before the next row's label.
-const SLIDER_PITCH: f32 = 21.0;
+const SLIDER_PITCH: f32 = 19.0;
 /// Track thickness of the two sliders.
 const TRACK_H: f32 = 4.0;
 /// Slider icon size.
@@ -448,13 +448,13 @@ mod tests {
     /// both sliders end above the footer dock, or the last row is clipped.
     #[test]
     fn home_block_fits_the_content_band() {
-        let band_top = 48.0;
+        let band_top = super::super::row_band_top();
         let band_bottom = super::super::PANEL_H_REF - super::super::FOOTER_BOTTOM_PAD;
         let slider_top = circles_bottom(tiles_bottom(band_top) + BLOCK_GAP) + BLOCK_GAP;
         let tracks = sliders(FW, slider_top);
         assert!(
-            tracks[1].max_y() <= band_bottom,
-            "sliders end at {}, band ends at {}",
+            tracks[1].max_y() <= band_bottom - 4.0,
+            "sliders end at {}, band ends at {} (need 4 px air)",
             tracks[1].max_y(),
             band_bottom
         );
