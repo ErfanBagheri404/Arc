@@ -35,7 +35,7 @@ pub const LABEL_CHARS: usize = 12;
 /// The dashed zone's fill: the reference's charcoal tray, a lift off pure black.
 const ZONE_FILL: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.09);
 /// The dashed border's ink.
-const DASH_INK: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.22);
+const DASH_INK: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.45);
 /// The drop zone's corner radius; the border rides the same curve.
 const ZONE_RADIUS: f32 = 16.0;
 /// The track a text-only thumbnail sits on.
@@ -43,38 +43,52 @@ const TILE_TRACK: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.05);
 /// A missing file's track: red-tinted, so a stale pin is visible at a glance.
 const GONE_FILL: Rgba = Rgba::rgba(0.95, 0.35, 0.35, 0.12);
 
-/// The whole row: Camera tile, gap, then the zone out to the right edge.
+/// The feed shape to fall back on before the first frame lands.
+pub const FEED_ASPECT: f32 = 16.0 / 9.0;
+
+/// The live frame's width/height from the wire header; [`FEED_ASPECT`] until
+/// a real frame arrives, so the tile never jumps to a placeholder ratio.
+pub fn feed_aspect(frame: Option<&[u8]>) -> f32 {
+    frame
+        .and_then(crate::services::camera::frame_size)
+        .map(|(w, h)| w as f32 / h.max(1) as f32)
+        .filter(|a| a.is_finite() && *a > 0.1)
+        .unwrap_or(FEED_ASPECT)
+}
+
+/// The whole row: the Camera tile at the leading edge, gap, then the dashed
+/// zone out to the right pad.
 pub fn row_rect(fw: f32, top: f32) -> Rect {
     Rect::new(PANEL_PAD, top + TOP_PAD, fw - PANEL_PAD * 2.0, SEND_TILE)
 }
 
-/// The dashed drop zone, after the Camera tile.
-pub fn zone_rect(fw: f32, top: f32) -> Rect {
+/// The dashed drop zone, spanning the row from the Camera tile to the right.
+pub fn zone_rect(fw: f32, top: f32, aspect: f32) -> Rect {
     let row = row_rect(fw, top);
-    let cam = camera_rect(fw, top);
-    let x = cam.x + cam.w + ZONE_GAP;
-    let right = row.x + row.w;
-    Rect::new(x, row.y, (right - x).max(0.0), row.h)
+    let cam = camera_rect(fw, top, aspect);
+    let left = cam.x + cam.w + ZONE_GAP;
+    Rect::new(left, row.y, (row.x + row.w - left).max(0.0), row.h)
 }
 
-/// The Camera tile in the row's first cell — where Send used to sit, so it
-/// reads as the shelf's leading action. It lives on the shelf rather than
-/// the control tab's circle row: a seventh circle crowded the refresh
-/// toggle on narrow frames, and a shelf tile can show the live frame
-/// itself instead of a status word.
+/// The Camera tile in the row's first cell, ahead of the shelf. It lives on
+/// the shelf rather than the control tab's circle row: a seventh circle
+/// crowded the refresh toggle on narrow frames, and a shelf tile can show
+/// the live frame itself instead of a status word.
 ///
-/// A fixed square, whatever the feed's shape: the frame is cover-cropped
-/// into it, so the tile stays put when the camera changes resolution.
-pub fn camera_rect(fw: f32, top: f32) -> Rect {
+/// The tile wears the feed's own ratio at the row's full height, so the
+/// picture sits in it uncropped; `aspect` comes from [`feed_aspect`]. A
+/// portrait or absurd feed is clamped so the zone keeps a usable width.
+pub fn camera_rect(fw: f32, top: f32, aspect: f32) -> Rect {
     let row = row_rect(fw, top);
-    Rect::new(row.x, row.y, SEND_TILE, SEND_TILE)
+    let w = (row.h * aspect).clamp(row.h * 0.6, row.w * 0.55);
+    Rect::new(row.x, row.y, w, row.h)
 }
 
 /// Each thumbnail's rect inside the zone, in item order. Drawing and
 /// hit-testing both read this, so a click can never land on a different item
 /// than the one drawn.
-pub fn thumb_rects(fw: f32, top: f32, count: usize) -> Vec<Rect> {
-    let zone = zone_rect(fw, top);
+pub fn thumb_rects(fw: f32, top: f32, count: usize, aspect: f32) -> Vec<Rect> {
+    let zone = zone_rect(fw, top, aspect);
     let cols = (((zone.w - 24.0 + THUMB_GAP) / (THUMB + THUMB_GAP)).floor() as usize).max(1);
     (0..count)
         .map(|i| {
@@ -231,14 +245,15 @@ pub fn content(
     frame: Option<&std::sync::Arc<Vec<u8>>>,
 ) -> Vec<Node> {
     let mut out = Vec::new();
-    let zone = zone_rect(fw, top);
-    let cam = camera_rect(fw, top);
+    let aspect = feed_aspect(frame.map(|v| &v[..]));
+    let zone = zone_rect(fw, top, aspect);
+    let cam = camera_rect(fw, top, aspect);
     let cam_style = TextStyle::numeric(11.0);
     let cam_lh = line_height(&cam_style);
     let label_y = cam.y + cam.h - cam_lh - 9.0;
 
-    // Camera tile: a fixed square. The renderer centre-crops the 16:9 feed
-    // into it, so the frame keeps its proportions and fills the tile.
+    // Camera tile: the feed's own ratio, the renderer cover-fitting the
+    // frame into it so the picture fills the tile without letterboxing.
     out.push(Node::RoundRect {
         rect: put(fw, fh, cam),
         radii: CornerRadii::uniform(16.0),
@@ -367,7 +382,7 @@ pub fn content(
 
     let th = line_height(&TextStyle::numeric(10.0));
     let total = items.len() + clips.len();
-    let rects = thumb_rects(fw, top, total);
+    let rects = thumb_rects(fw, top, total, aspect);
     for (i, (item, base)) in items.iter().zip(rects.iter().copied()).enumerate() {
         let hot = hover == Some(i);
         // A tile that just landed bubbles in: it grows about its own centre
@@ -522,8 +537,16 @@ fn ring(r: Rect) -> Vec<Node> {
 
 /// What panel-space `(x, y)` hits: a thumbnail's index (files first, then
 /// `clips` entries).
-pub fn tile_at(fw: f32, top: f32, items: &[Item], clips: usize, x: f32, y: f32) -> Option<usize> {
-    thumb_rects(fw, top, items.len() + clips)
+pub fn tile_at(
+    fw: f32,
+    top: f32,
+    items: &[Item],
+    clips: usize,
+    x: f32,
+    y: f32,
+    aspect: f32,
+) -> Option<usize> {
+    thumb_rects(fw, top, items.len() + clips, aspect)
         .iter()
         .position(|r| r.contains(x, y))
 }
@@ -550,11 +573,19 @@ impl Hit {
 }
 
 /// The same geometry as [`tile_at`], resolved to what to act on.
-pub fn click(fw: f32, top: f32, items: &[Item], clips: usize, x: f32, y: f32) -> Option<Hit> {
-    if camera_rect(fw, top).contains(x, y) {
+pub fn click(
+    fw: f32,
+    top: f32,
+    items: &[Item],
+    clips: usize,
+    x: f32,
+    y: f32,
+    aspect: f32,
+) -> Option<Hit> {
+    if camera_rect(fw, top, aspect).contains(x, y) {
         return Some(Hit::Camera);
     }
-    let hit = tile_at(fw, top, items, clips, x, y)?;
+    let hit = tile_at(fw, top, items, clips, x, y, aspect)?;
     Some(Hit::Tile(hit))
 }
 
@@ -576,7 +607,7 @@ mod tests {
 
     #[test]
     fn the_dashed_border_bends_round_the_zone_corners() {
-        let zone = zone_rect(400.0, 0.0);
+        let zone = zone_rect(400.0, 0.0, FEED_ASPECT);
         let dashes = dashed_border(zone, ZONE_RADIUS);
         assert!(!dashes.is_empty());
         // The old border ran on the bounding box, so its first dash sat on the
@@ -662,10 +693,10 @@ mod tests {
 
     #[test]
     fn thumbnails_flow_left_to_right_inside_the_zone() {
-        let rects = thumb_rects(400.0, 0.0, 9);
+        let rects = thumb_rects(400.0, 0.0, 9, FEED_ASPECT);
         assert!(rects[0].x < rects[1].x, "same row, to the right");
         assert!(rects[9 - 1].y >= rects[0].y);
-        let zone = zone_rect(400.0, 0.0);
+        let zone = zone_rect(400.0, 0.0, FEED_ASPECT);
         assert!(rects
             .iter()
             .all(|r| r.x >= zone.x && r.x + r.w <= zone.x + zone.w));
@@ -714,7 +745,7 @@ mod tests {
                 _ => None,
             })
             .expect("a thumbnail");
-        let tile = thumb_rects(400.0, 0.0, 1)[0];
+        let tile = thumb_rects(400.0, 0.0, 1, FEED_ASPECT)[0];
         // Cover crops the source in the renderer; the node fills the tile.
         assert!(cover, "crop instead of letterbox");
         assert!((art.w - tile.w).abs() < 0.01 && (art.h - tile.h).abs() < 0.01);
@@ -723,24 +754,24 @@ mod tests {
     #[test]
     fn thumbnails_are_hit_tested_by_position() {
         let items = vec![item("a.png", true), item("b.png", true)];
-        let r = thumb_rects(400.0, 0.0, 2)[1];
+        let r = thumb_rects(400.0, 0.0, 2, FEED_ASPECT)[1];
         assert_eq!(
-            tile_at(400.0, 0.0, &items, 0, r.x + 2.0, r.y + 2.0),
+            tile_at(400.0, 0.0, &items, 0, r.x + 2.0, r.y + 2.0, FEED_ASPECT),
             Some(1)
         );
-        assert_eq!(tile_at(400.0, 0.0, &items, 0, -5.0, -5.0), None);
+        assert_eq!(tile_at(400.0, 0.0, &items, 0, -5.0, -5.0, FEED_ASPECT), None);
     }
 
     #[test]
     fn click_resolves_thumbnails_and_camera() {
         let items = vec![item("a.png", true), item("b.png", true)];
         let clips = 1; // a clipboard tile sits past the pinned files
-        let r = thumb_rects(400.0, 0.0, 3)[2];
+        let r = thumb_rects(400.0, 0.0, 3, FEED_ASPECT)[2];
         assert_eq!(
-            click(400.0, 0.0, &items, clips, r.x + 2.0, r.y + 2.0),
+            click(400.0, 0.0, &items, clips, r.x + 2.0, r.y + 2.0, FEED_ASPECT),
             Some(Hit::Tile(2))
         );
-        assert_eq!(click(400.0, 0.0, &items, clips, -5.0, -5.0), None);
+        assert_eq!(click(400.0, 0.0, &items, clips, -5.0, -5.0, FEED_ASPECT), None);
         assert_eq!(Hit::Tile(2).index(), 2);
     }
 
@@ -770,7 +801,7 @@ mod tests {
             None,
         );
         assert!(hot.len() > cold.len(), "hover adds a halo and a rim");
-        let base = thumb_rects(400.0, 0.0, 2)[1];
+        let base = thumb_rects(400.0, 0.0, 2, FEED_ASPECT)[1];
         let moved = hot.iter().filter_map(|n| match n {
             Node::RoundRect { rect, .. } => Some(*rect),
             _ => None,
@@ -864,25 +895,51 @@ mod tests {
     }
 
     #[test]
-    fn the_camera_tile_sits_at_the_row_left_end_and_claims_its_click() {
-        let cam = camera_rect(400.0, 0.0);
-        let zone = zone_rect(400.0, 0.0);
-        assert!(
-            cam.x + cam.w <= zone.x,
-            "the drop zone starts after the camera tile"
-        );
+    fn the_camera_tile_leads_the_row_and_claims_its_click() {
+        let cam = camera_rect(400.0, 0.0, FEED_ASPECT);
+        let zone = zone_rect(400.0, 0.0, FEED_ASPECT);
         assert_eq!(
-            click(400.0, 0.0, &[], 0, cam.x + cam.w * 0.5, cam.y + cam.h * 0.5,),
+            zone.x - (cam.x + cam.w),
+            ZONE_GAP,
+            "one even gap between the tile and the shelf"
+        );
+        let row = row_rect(400.0, 0.0);
+        assert_eq!(cam.x, row.x, "flush with the row's start");
+        assert_eq!(zone.x + zone.w, row.x + row.w, "the zone takes the rest");
+        assert_eq!(
+            click(
+                400.0,
+                0.0,
+                &[],
+                0,
+                cam.x + cam.w * 0.5,
+                cam.y + cam.h * 0.5,
+                FEED_ASPECT
+            ),
             Some(Hit::Camera)
         );
         assert_eq!(Hit::Camera.index(), usize::MAX, "no hover lift");
     }
 
     #[test]
-    fn the_camera_tile_is_a_fixed_square_whatever_the_feed_shape() {
-        let cam = camera_rect(400.0, 0.0);
-        assert_eq!((cam.w, cam.h), (SEND_TILE, SEND_TILE));
+    fn the_camera_tile_wears_the_feed_shape_within_limits() {
+        let cam = camera_rect(400.0, 0.0, FEED_ASPECT);
         assert_eq!(cam.h, row_rect(400.0, 0.0).h, "the tile fills the row");
+        assert!((cam.w - SEND_TILE * FEED_ASPECT).abs() < 0.01, "16:9 wide");
+        // A portrait feed cannot squeeze the zone to nothing.
+        let portrait = camera_rect(400.0, 0.0, 9.0 / 16.0);
+        assert!((portrait.w - SEND_TILE * 0.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_feed_aspect_comes_from_the_frame_header() {
+        assert_eq!(feed_aspect(None), FEED_ASPECT);
+        assert_eq!(feed_aspect(Some(&[0u8; 8])), FEED_ASPECT);
+        let mut wire = Vec::from(*b"ARCF");
+        wire.extend_from_slice(&4u32.to_le_bytes());
+        wire.extend_from_slice(&3u32.to_le_bytes());
+        wire.extend_from_slice(&vec![0u8; 4 * 3 * 4]);
+        assert!((feed_aspect(Some(&wire)) - 4.0 / 3.0).abs() < 0.001);
     }
 
     #[test]
