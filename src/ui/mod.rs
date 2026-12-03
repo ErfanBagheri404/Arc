@@ -355,6 +355,13 @@ pub struct ViewState {
     pub clock: String,
     /// The Wi-Fi network the capture endpoint reports, else offline.
     pub ssid: Option<String>,
+    /// The Wi-Fi picker is open over the Home tab; its body replaces the
+    /// tiles while set.
+    pub wifi_open: bool,
+    /// A background scan is in flight, mirrored from `services::net`.
+    pub wifi_scanning: bool,
+    /// Rows from the last scan, best first, mirrored from `services::net`.
+    pub wifi_aps: Vec<crate::services::net::Ap>,
     /// Master output volume 0..=100, and whether output is muted.
     pub volume_pct: u8,
     pub muted: bool,
@@ -697,7 +704,8 @@ impl ViewState {
             return None;
         }
         // Tiles run pinned files first, then one tile per clipboard entry; the
-        // Send tile is one past all of them.
+        // Send tile is one past all of them. The Camera tile's shape follows
+        // the live frame, so the hit test needs the same aspect the draw did.
         shelf::click(
             self.island_width,
             row_band_top(),
@@ -705,6 +713,7 @@ impl ViewState {
             self.clip_entries.len(),
             x,
             y,
+            shelf::feed_aspect(self.camera_frame.as_ref().map(|f| &f[..])),
         )
     }
 
@@ -717,6 +726,16 @@ impl ViewState {
             return None;
         }
         let top = row_band_top();
+        if self.wifi_open {
+            return control::wifi_hit(
+                self.island_width,
+                self.island_height,
+                top,
+                self.wifi_aps.len(),
+                x,
+                y,
+            );
+        }
         if let Some(i) = control::tile_at(self.island_width, top, x, y) {
             return Some(ControlHit::Tile(i));
         }
@@ -1271,7 +1290,7 @@ pub fn build(state: &ViewState) -> Frame {
         }
     }
 
-    // 4b. Standing pill rows: weather, downloads, shelf. Each is a small
+    // 4b. Standing pill rows: weather, downloads. Each is a small
     //     rounded track with a label, laid out left-to-right in that order.
     //     Skipped when a HUD owns the glyph slot or the panel is open. Order
     //     is fixed so rows never jump around as data arrives.
@@ -1300,14 +1319,9 @@ pub fn build(state: &ViewState) -> Frame {
                 rows.push(w.label());
             }
         }
-        rows.extend(
-            (state.downloads.delta > 0)
-                .then(|| state.downloads.label())
-                .into_iter()
-                .chain(
-                    (!state.shelf.is_empty()).then(|| format!("Shelf {} items", state.shelf.len())),
-                ),
-        );
+        if state.downloads.delta > 0 {
+            rows.push(state.downloads.label());
+        }
         for text in rows {
             let tw = measure(&text, &style);
             let w = (tw + 14.0).min(fw * 0.5);
@@ -1573,7 +1587,7 @@ struct BatteryPill {
     /// charge, where the remaining level is still shown as a fill.
     track: Rgba,
     text: Rgba,
-    /// Atoll's statusSymbol over the fill: `Some("bolt")` while charging,
+    /// Atoll's statusSymbol over the fill: `Some("battery-bolt")` while charging,
     /// `Some("plug")` on AC without charging, `None` on battery.
     glyph: Option<&'static str>,
     glyph_color: Rgba,
@@ -1589,12 +1603,11 @@ fn battery_pill(p: &Power) -> BatteryPill {
     let pct = p.percent.unwrap_or(100);
     let low = pct <= 20 && !p.charging && !p.plugged;
     let (color, text, glyph, glyph_color) = if p.saver {
-        (BATTERY_YELLOW, BATTERY_WHITE, None, BATTERY_WHITE)
+        (BATTERY_YELLOW, Rgba::BLACK, None, Rgba::BLACK)
     } else if low {
         (BATTERY_RED, BATTERY_WHITE, None, BATTERY_WHITE)
     } else if p.charging {
-        // The bolt sits on a green body: keep it black so it stays legible.
-        (BATTERY_GREEN, BATTERY_WHITE, Some("bolt"), Rgba::BLACK)
+        (BATTERY_GREEN, BATTERY_WHITE, Some("battery-bolt"), BATTERY_WHITE)
     } else if p.plugged {
         (BATTERY_GREEN, BATTERY_WHITE, Some("plug"), BATTERY_WHITE)
     } else if pct == 100 {
@@ -1626,13 +1639,13 @@ mod battery_pill_tests {
 
     #[test]
     fn palette_matches_reference_states() {
-        // Charging: green body, white figures, black bolt.
+        // Charging: green body, white figures and bolt.
         let c = battery_pill(&p(64, true, true, false));
         assert_eq!(c.color, BATTERY_GREEN);
         assert_eq!(c.track, BATTERY_GREEN);
         assert_eq!(c.text, BATTERY_WHITE);
-        assert_eq!(c.glyph, Some("bolt"));
-        assert_eq!(c.glyph_color, Rgba::BLACK);
+        assert_eq!(c.glyph, Some("battery-bolt"));
+        assert_eq!(c.glyph_color, BATTERY_WHITE);
         // Plugged, not charging: green body, white figures, plug.
         let a = battery_pill(&p(90, true, false, false));
         assert_eq!(a.color, BATTERY_GREEN);
@@ -1654,12 +1667,43 @@ mod battery_pill_tests {
             battery_pill(&p(15, true, false, false)).color,
             BATTERY_GREEN
         );
-        // Saver wins over everything.
-        assert_eq!(battery_pill(&p(15, true, true, true)).color, BATTERY_YELLOW);
+        // Saver wins over everything; yellow carries black figures.
+        let s = battery_pill(&p(15, true, true, true));
+        assert_eq!(s.color, BATTERY_YELLOW);
+        assert_eq!(s.text, Rgba::BLACK);
         // A full pill is green even off AC.
         assert_eq!(
             battery_pill(&p(100, false, false, false)).color,
             BATTERY_GREEN
+        );
+    }
+
+    /// The widest label the pill can hold ("100") plus its bolt must stay
+    /// inside the body: DrawText does not trim, so an overflow paints over the
+    /// nub and the pin.
+    #[test]
+    fn widest_label_fits_inside_the_body() {
+        let mut view = ViewState::default();
+        view.power = Some(p(100, true, true, false));
+        let nodes = header_block(460.0, 640.0, &view);
+        let rect_of = |pick: &dyn Fn(&Node) -> Option<Rect>| {
+            nodes.iter().find_map(pick).expect("battery node")
+        };
+        let body = rect_of(&|n| match n {
+            Node::Bar { rect, .. } => Some(*rect),
+            _ => None,
+        });
+        let text = rect_of(&|n| match n {
+            Node::Text { rect, text, .. } if text == "100" => Some(*rect),
+            _ => None,
+        });
+        let glyph = rect_of(&|n| match n {
+            Node::Glyph { rect, name, .. } if *name == "battery-bolt" => Some(*rect),
+            _ => None,
+        });
+        assert!(
+            text.x >= body.x - 0.01 && glyph.max_x() <= body.max_x() + 0.01,
+            "content overflows the pill: text {text:?} bolt {glyph:?} body {body:?}"
         );
     }
 }
@@ -1717,13 +1761,16 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
     if let Some(p) = &state.power {
         if let Some(pct) = p.percent {
             let pill = battery_pill(p);
-            let bw = 33.0;
-            let bh = 15.5;
-            let nub_w = 3.0;
-            let nub_h = 6.5;
-            let nub_gap = 1.5;
-            // Right edge sits just left of the pin.
-            let right = corner_icons_x(fw).1 - 10.0;
+            // Every length below is a ratio of the reference pill's height
+            // (87x46 raster): 2.0 wide, r 0.283, nub 0.13x0.315 with a 0.065
+            // gap, figures 0.78, bolt 0.77 tall at 0.62 aspect.
+            let bh = 13.5;
+            let bw = bh * 2.1;
+            let nub_w = bh * 0.13;
+            let nub_h = bh * 0.315;
+            let nub_gap = bh * 0.065;
+            // Nub tip sits a short, deliberate step left of the gear.
+            let right = corner_icons_x(fw).0 - 12.0;
             let body = Rect::new(right - nub_w - nub_gap - bw, y + (lh - bh) * 0.5, bw, bh);
 
             out.push(Node::Bar {
@@ -1731,7 +1778,7 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
                 progress: f32::from(pct) / 100.0,
                 track: pill.track,
                 fill: pill.color,
-                radii: CornerRadii::uniform(4.5),
+                radii: CornerRadii::uniform(bh * 0.283),
             });
             // The nub follows the body; only the low state has a gray body.
             let nub_fill = pill.track;
@@ -1741,25 +1788,24 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
                     fh,
                     Rect::new(right - nub_w, body.y + (bh - nub_h) * 0.5, nub_w, nub_h),
                 ),
-                radii: CornerRadii::uniform(1.2),
+                radii: CornerRadii::uniform(nub_w * 0.5),
                 fill: nub_fill,
             });
 
             let label = pct.to_string();
-            // Atoll: number 0.6 * bodyHeight, statusSymbol 0.42 * bodyHeight.
             let number_style = TextStyle {
-                size: 9.5,
+                size: bh * 0.78,
                 weight: Weight::Bold,
                 color: pill.text,
-                tabular: true,
+                // The renderer has no tnum hook, so proportional figures are
+                // what ships -- and they are what the reference draws.
+                tabular: false,
                 ..style.clone()
             };
-            // Tabular advances are wider than the plain metric; slack keeps
-            // DirectWrite from ellipsizing "100" inside the pill.
-            let tw = measure(&label, &number_style) + 2.0;
-            let bs = if pill.glyph.is_some() { 8.0 } else { 0.0 };
-            let gap = if bs > 0.0 { 1.0 } else { 0.0 };
-            let content_w = tw + if bs > 0.0 { bs + gap } else { 0.0 };
+            let tw = measure(&label, &number_style) + 0.5;
+            let bs = if pill.glyph.is_some() { bh * 0.94 } else { 0.0 };
+            let gap = if bs > 0.0 { bh * 0.06 } else { 0.0 };
+            let content_w = tw + if bs > 0.0 { bs * 0.62 + gap } else { 0.0 };
             let cx = body.x + (bw - content_w) * 0.5;
             out.push(Node::Text {
                 rect: put(fw, fh, Rect::new(cx, body.y, tw, bh)),
@@ -1767,11 +1813,12 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
                 style: number_style,
             });
             if let Some(name) = pill.glyph {
+                // The battery bolt is filled and taller than wide.
                 out.push(Node::Glyph {
                     rect: put(
                         fw,
                         fh,
-                        Rect::new(cx + tw + gap, body.y + (bh - bs) * 0.5, bs, bs),
+                        Rect::new(cx + tw + gap, body.y + (bh - bs) * 0.5, bs * 0.62, bs),
                     ),
                     name,
                     color: pill.glyph_color,
@@ -1795,6 +1842,12 @@ pub enum ControlHit {
     /// One of the four Home tiles: 0 Wi-Fi, 1 Dock Mode, 2 Bluetooth,
     /// 3 Notch Mode.
     Tile(usize),
+    /// A network row in the open Wi-Fi picker.
+    WifiRow(usize),
+    /// Rescan glyph in the picker header.
+    WifiScan,
+    /// Back chevron that closes the picker.
+    WifiBack,
     /// One of the six circular Home buttons.
     Circle(usize),
     Slider(usize, f32),

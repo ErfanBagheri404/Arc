@@ -31,6 +31,139 @@ const TRACK_H: f32 = 4.0;
 const SLIDER_ICON: f32 = 12.0;
 /// Height of the label line above each track.
 const SLIDER_LABEL_H: f32 = 13.0;
+/// Wi-Fi picker: one network row, and the header band the rows start under.
+const WIFI_ROW_H: f32 = 26.0;
+const WIFI_HEAD_H: f32 = 24.0;
+
+/// Top edge of the picker's row band, below its header.
+fn wifi_rows_top(top: f32) -> f32 {
+    top + WIFI_HEAD_H
+}
+
+/// How many network rows fit between the header and the panel's bottom edge.
+fn wifi_capacity(fh: f32, top: f32) -> usize {
+    ((fh - wifi_rows_top(top) - 6.0) / WIFI_ROW_H).max(0.0) as usize
+}
+
+fn wifi_row_rect(fw: f32, top: f32, i: usize) -> Rect {
+    Rect::new(
+        PANEL_PAD,
+        wifi_rows_top(top) + i as f32 * WIFI_ROW_H,
+        (fw - PANEL_PAD * 2.0).max(0.0),
+        WIFI_ROW_H,
+    )
+}
+
+fn wifi_back_rect(top: f32) -> Rect {
+    Rect::new(PANEL_PAD - 4.0, top - 2.0, 24.0, 18.0)
+}
+
+fn wifi_scan_rect(fw: f32, top: f32) -> Rect {
+    Rect::new(fw - PANEL_PAD - 18.0, top - 2.0, 22.0, 18.0)
+}
+
+/// Which picker target panel-space `(x, y)` hits while the sheet is open.
+/// `n` is the row count on screen; rows past the fold are unreachable.
+pub fn wifi_hit(fw: f32, fh: f32, top: f32, n: usize, x: f32, y: f32) -> Option<ControlHit> {
+    if wifi_back_rect(top).contains(x, y) {
+        return Some(ControlHit::WifiBack);
+    }
+    if wifi_scan_rect(fw, top).contains(x, y) {
+        return Some(ControlHit::WifiScan);
+    }
+    (0..n.min(wifi_capacity(fh, top)))
+        .find(|&i| wifi_row_rect(fw, top, i).contains(x, y))
+        .map(ControlHit::WifiRow)
+}
+
+/// The Wi-Fi picker body: a header (back, title, rescan) over one row per
+/// network, connected first. Replaces the tiles while `wifi_open`.
+fn wifi_sheet(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
+    let mut out = Vec::new();
+    let st = TextStyle {
+        size: 11.0,
+        weight: Weight::Semibold,
+        color: Rgba::rgba(0.91, 0.91, 0.91, 1.0),
+        ..Default::default()
+    };
+    let mut sub = st.clone();
+    sub.size = 9.5;
+    sub.weight = Weight::Regular;
+    sub.color = Rgba::rgba(0.62, 0.62, 0.66, 1.0);
+    let bright = st.color;
+
+    // Header: back chevron, title, rescan glyph — the same 22 px band the
+    // tiles start under, so opening the sheet doesn't shift the panel.
+    let head = top + 1.0;
+    out.push(Node::Glyph {
+        rect: put(fw, fh, Rect::new(PANEL_PAD - 2.0, head + 2.0, 11.0, 11.0)),
+        name: "chevron-left",
+        color: bright,
+    });
+    out.push(Node::Text {
+        rect: put(fw, fh, Rect::new(PANEL_PAD + 14.0, head, 90.0, 14.0)),
+        text: "Wi-Fi".into(),
+        style: st.clone(),
+    });
+    out.push(Node::Glyph {
+        rect: put(fw, fh, Rect::new(fw - PANEL_PAD - 12.0, head + 2.0, 12.0, 12.0)),
+        name: "refresh",
+        color: if state.wifi_scanning { sub.color } else { bright },
+    });
+
+    let rows_top = wifi_rows_top(top);
+    if state.wifi_aps.is_empty() {
+        out.push(Node::Text {
+            rect: put(fw, fh, Rect::new(PANEL_PAD, rows_top + 6.0, fw - PANEL_PAD * 2.0, 14.0)),
+            text: if state.wifi_scanning {
+                "Scanning…".into()
+            } else {
+                "No networks found".into()
+            },
+            style: sub,
+        });
+        return out;
+    }
+
+    let mut right = sub.clone();
+    right.align = Align::End;
+    for (i, ap) in state.wifi_aps.iter().take(wifi_capacity(fh, top)).enumerate() {
+        let r = wifi_row_rect(fw, top, i);
+        let lit = ap.connected || state.hover_ctl == Some(ControlHit::WifiRow(i));
+        if state.hover_ctl == Some(ControlHit::WifiRow(i)) {
+            out.push(Node::RoundRect {
+                rect: put(fw, fh, Rect::new(PANEL_PAD - 4.0, r.y, r.w + 8.0, r.h - 2.0)),
+                radii: CornerRadii::uniform(6.0),
+                fill: Rgba::rgba(1.0, 1.0, 1.0, 0.08),
+            });
+        }
+        out.push(Node::Glyph {
+            rect: put(fw, fh, Rect::new(PANEL_PAD, r.y + 6.0, 12.0, 12.0)),
+            name: "wifi",
+            color: if lit { bright } else { sub.color },
+        });
+        out.push(Node::Text {
+            rect: put(fw, fh, Rect::new(PANEL_PAD + 18.0, r.y + 5.0, r.w - 90.0, 14.0)),
+            text: ap.ssid.clone(),
+            style: st.clone(),
+        });
+        let (note, color) = if ap.connected {
+            ("Connected".to_string(), bright)
+        } else if ap.secure && ap.profile.is_none() {
+            ("Locked".to_string(), sub.color)
+        } else {
+            (format!("{}%", ap.signal), sub.color)
+        };
+        let mut rs = right.clone();
+        rs.color = color;
+        out.push(Node::Text {
+            rect: put(fw, fh, Rect::new(r.x + r.w - 60.0, r.y + 5.0, 60.0, 14.0)),
+            text: note,
+            style: rs,
+        });
+    }
+    out
+}
 
 /// The four tiles' rects in panel space: `[wifi, dock, bluetooth, notch]`.
 pub fn tiles(fw: f32, top: f32) -> [Rect; 4] {
@@ -108,6 +241,11 @@ fn slider_labels(fw: f32, top: f32) -> [Rect; 2] {
 }
 
 pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
+    // The picker owns the whole band while it is open: tiles, circles and
+    // sliders underneath would be both hidden and clickable otherwise.
+    if state.wifi_open {
+        return wifi_sheet(fw, fh, top, state);
+    }
     let mut out = Vec::new();
     let st = TextStyle {
         size: 11.0,

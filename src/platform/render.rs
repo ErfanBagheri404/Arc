@@ -2096,6 +2096,7 @@ mod tests {
             "clipboard",
             "drop",
             "bolt",
+            "battery-bolt",
             "calendar",
             "tray",
             "terminal",

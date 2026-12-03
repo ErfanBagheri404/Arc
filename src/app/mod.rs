@@ -768,6 +768,9 @@ pub fn run() -> std::process::ExitCode {
     // Deadline the next morph frame is paced to. Anchored on the first
     let mut last_power = Instant::now() - POWER_POLL;
     let mut last_net = Instant::now() - NET_POLL;
+    // The picker's scan result is polled far faster than `NET_POLL`: a scan
+    // finishes in about a second and the rows should appear the moment they do.
+    let mut last_scan_poll = Instant::now();
     let mut last_net_state: Option<NetState> = None;
     let mut next_notif = Instant::now();
     let mut last_brightness: Option<u8> = None;
@@ -1573,8 +1576,26 @@ pub fn run() -> std::process::ExitCode {
                         // the write failed.
                         match hit {
                             ui::ControlHit::Tile(0) => {
-                                crate::services::shelf::open_uri("ms-settings:network-wifi");
+                                view.wifi_open = true;
+                                view.wifi_scanning = true;
+                                crate::services::net::wifi_scan_now();
                             }
+                            ui::ControlHit::WifiRow(i) => {
+                                if let Some(ap) = view.wifi_aps.get(i) {
+                                    if !crate::services::net::wifi_join(ap) {
+                                        // Secure, no saved profile: only the
+                                        // OS flyout can take the password.
+                                        crate::services::shelf::open_uri(
+                                            "ms-settings:network-wifi",
+                                        );
+                                    }
+                                }
+                            }
+                            ui::ControlHit::WifiScan => {
+                                view.wifi_scanning = true;
+                                crate::services::net::wifi_scan_now();
+                            }
+                            ui::ControlHit::WifiBack => view.wifi_open = false,
                             ui::ControlHit::Tile(1) => {
                                 view.dock_fixed = !view.dock_fixed;
                                 let mut t = crate::services::settings::load();
@@ -2314,6 +2335,17 @@ pub fn run() -> std::process::ExitCode {
                 view.hud_alpha = hud.fade;
                 view.hud_pct = hud.display_pct();
                 dbg_reason(20);
+                redraw = true;
+            }
+        }
+        if view.wifi_open
+            && now.duration_since(last_scan_poll) >= std::time::Duration::from_millis(200)
+        {
+            last_scan_poll = now;
+            let (scanning, aps) = net::wifi_scan();
+            if view.wifi_scanning != scanning || view.wifi_aps != aps {
+                view.wifi_scanning = scanning;
+                view.wifi_aps = aps;
                 redraw = true;
             }
         }

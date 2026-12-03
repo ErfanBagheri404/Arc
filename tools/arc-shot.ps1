@@ -30,6 +30,7 @@ public class ArcShot {
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref PT p);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint f);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
   [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint d, IntPtr e);
@@ -83,12 +84,16 @@ if ($Click) {
   $r = Rect
 }
 
-# Grab the client area; a zero-size rect means the overlay is hidden -- say so, don't save a blank.
+# Grab the client area. PrintWindow(PW_RENDERFULLCONTENT) is the one that sees
+# the DirectComposition surface; CopyFromScreen captures whatever sits under the
+# transparent overlay (a desktop widget dashboard, not Arc).
 if ($r.W -le 0 -or $r.H -le 0) { throw "overlay has no client area ($($r.W)x$($r.H))" }
 $bmp = New-Object System.Drawing.Bitmap $r.W, $r.H
 $g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen($r.X, $r.Y, 0, 0, (New-Object System.Drawing.Size $r.W, $r.H))
-$g.Dispose()
+$hdc = $g.GetHdc()
+$ok = [ArcShot]::PrintWindow($r.Hwnd, $hdc, 2)
+$g.ReleaseHdc($hdc); $g.Dispose()
+if (-not $ok) { $bmp.Dispose(); throw 'PrintWindow failed' }
 
 if ($Crop) {
   $cx, $cy, $cw, $ch = $Crop -split ','

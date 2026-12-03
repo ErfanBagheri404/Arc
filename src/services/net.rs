@@ -17,6 +17,7 @@
 //! interface table in `Win32::NetworkManagement::IpHelper`.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
+use std::sync::Mutex;
 
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::Networking::WinInet::{
@@ -426,4 +427,261 @@ mod tests {
             assert!(looks_like_vpn(v), "{v}");
         }
     }
+
+    /// Real radio, real driver. Run with `cargo test scan_lists -- --ignored`.
+    #[test]
+    #[ignore = "needs a wireless radio"]
+    fn scan_lists_networks() {
+        let aps = scan_now();
+        assert!(!aps.is_empty(), "scan found no networks");
+        assert!(aps.iter().all(|a| !a.ssid.is_empty()));
+        assert!(aps.iter().all(|a| a.signal <= 100));
+    }
 }
+
+/// One row of the Wi-Fi picker. Scans list a row per BSSID, so the same SSID
+/// can arrive several times; `scan_now` keeps the best signal and whether any
+/// of its radios is the connected one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Ap {
+    pub ssid: String,
+    /// `wlanSignalQuality`, 0–100.
+    pub signal: u8,
+    /// WPA/WPA2/WPA3 — a fresh join needs a password.
+    pub secure: bool,
+    /// This is the network Windows is currently joined to.
+    pub connected: bool,
+    /// A saved profile exists, so `wifi_join` can connect without a prompt.
+    pub profile: Option<String>,
+}
+
+/// The last scan: rows, and whether a scan is still running.
+///
+/// Scanning is the one WLAN call that blocks for a second, so it runs on a
+/// worker and lands here; the picker polls this while it is open.
+static SCAN: Mutex<(bool, Vec<Ap>)> = Mutex::new((false, Vec::new()));
+
+/// The last completed scan. `true` while a new one is in flight.
+pub fn wifi_scan() -> (bool, Vec<Ap>) {
+    SCAN.lock().map(|s| (s.0, s.1.clone())).unwrap_or_default()
+}
+
+/// Kick a background scan; a second call while one runs is a no-op.
+pub fn wifi_scan_now() {
+    {
+        let Ok(mut s) = SCAN.lock() else { return };
+        if s.0 {
+            return;
+        }
+        s.0 = true;
+    }
+    std::thread::spawn(|| {
+        let aps = scan_now();
+        if let Ok(mut s) = SCAN.lock() {
+            *s = (false, aps);
+        }
+    });
+}
+
+/// Ask Windows to join `ap`. `false` means this sheet can't: a secure network
+/// with no saved profile needs a password, which only the OS flyout can take.
+pub fn wifi_join(ap: &Ap) -> bool {
+    let profile = ap.profile.clone();
+    let ssid = ap.ssid.clone();
+    match (profile, ap.secure) {
+        (Some(name), _) => {
+            std::thread::spawn(move || {
+                connect_profile(&name);
+            });
+            true
+        }
+        (None, false) => {
+            std::thread::spawn(move || {
+                // The profile is named after the SSID so the next scan reports
+                // it as saved and later joins skip this path entirely.
+                if add_open_profile(&ssid) {
+                    connect_profile(&ssid);
+                }
+            });
+            true
+        }
+        (None, true) => false,
+    }
+}
+
+/// Open a WLAN client handle, hand the first interface's GUID to `f`, then
+/// close and free everything. `None` when there is no client or no interface.
+fn with_wlan<T>(f: impl FnOnce(windows::Win32::Foundation::HANDLE, &windows::core::GUID) -> T) -> Option<T> {
+    use windows::Win32::NetworkManagement::WiFi::{
+        WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle,
+        WLAN_INTERFACE_INFO_LIST,
+    };
+
+    let mut handle = Default::default();
+    // SAFETY: plain out-param on a handle opened and closed in this scope.
+    if unsafe { WlanOpenHandle(2, None, &mut Default::default(), &mut handle) } != 0 {
+        return None;
+    }
+    let out = {
+        let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        // SAFETY: `list` is a live out-param written only on success.
+        if unsafe { WlanEnumInterfaces(handle, None, &mut list) } != 0 || list.is_null() {
+            None
+        } else {
+            // SAFETY: valid until the free below; the GUID is copied out first.
+            let r = unsafe {
+                let l = &*list;
+                (l.dwNumberOfItems > 0).then(|| f(handle, &l.InterfaceInfo[0].InterfaceGuid))
+            };
+            // SAFETY: `list` is the owned allocation from `WlanEnumInterfaces`.
+            unsafe { WlanFreeMemory(list as *const _) };
+            r
+        }
+    };
+    // SAFETY: the handle was opened above and is closed exactly once.
+    unsafe { WlanCloseHandle(handle, None) };
+    out
+}
+
+/// A blocking scan on the caller's thread. `WlanScan` returns as soon as the
+/// request is queued, so the sleep is what gives the driver time to fill the
+/// list — without it every scan after the first shows stale rows.
+fn scan_now() -> Vec<Ap> {
+    use windows::Win32::NetworkManagement::WiFi::{
+        WlanFreeMemory, WlanGetAvailableNetworkList, WlanScan, WLAN_AVAILABLE_NETWORK_LIST,
+    };
+
+    let mut aps = with_wlan(|handle, guid| {
+        // SAFETY: the GUID belongs to the open handle's interface.
+        unsafe { WlanScan(handle, guid, None, None, None) };
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let mut raw: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+        // SAFETY: out-param written only on success.
+        if unsafe { WlanGetAvailableNetworkList(handle, guid, 0, None, &mut raw) } != 0
+            || raw.is_null()
+        {
+            return Vec::new();
+        }
+        // SAFETY: the allocation is valid until the free below; rows are copied
+        // out, so nothing borrows it across the free.
+        let aps = unsafe {
+            let l = &*raw;
+            let mut aps: Vec<Ap> = Vec::new();
+            for i in 0..l.dwNumberOfItems as usize {
+                // `Network` is declared as a one-element array; the list is
+                // really `dwNumberOfItems` long, so index by pointer.
+                // SAFETY: `i` is inside the count the API just wrote.
+                let Some(ap) = ap_from(unsafe { &*l.Network.as_ptr().add(i) }) else {
+                    continue;
+                };
+                match aps.iter_mut().find(|a| a.ssid == ap.ssid) {
+                    Some(slot) => {
+                        slot.connected |= ap.connected;
+                        slot.signal = slot.signal.max(ap.signal);
+                        if slot.profile.is_none() {
+                            slot.profile = ap.profile;
+                        }
+                    }
+                    None => aps.push(ap),
+                }
+            }
+            aps
+        };
+        // SAFETY: owned allocation from `WlanGetAvailableNetworkList`.
+        unsafe { WlanFreeMemory(raw as *const _) };
+        aps
+    })
+    .unwrap_or_default();
+
+    // Connected first, then strongest: the row a user wants is at the top.
+    aps.sort_by(|a, b| b.connected.cmp(&a.connected).then(b.signal.cmp(&a.signal)));
+    aps
+}
+
+/// One `WLAN_AVAILABLE_NETWORK` as a picker row. Hidden networks (zero-length
+/// SSID) are dropped: there is nothing to label a row with, and joining one
+/// needs the name typed in.
+fn ap_from(n: &windows::Win32::NetworkManagement::WiFi::WLAN_AVAILABLE_NETWORK) -> Option<Ap> {
+    use windows::Win32::NetworkManagement::WiFi::WLAN_AVAILABLE_NETWORK_CONNECTED;
+
+    let len = (n.dot11Ssid.uSSIDLength as usize).min(n.dot11Ssid.ucSSID.len());
+    if len == 0 {
+        return None;
+    }
+    let ssid = ssid_string(&n.dot11Ssid.ucSSID[..len]);
+    if ssid.is_empty() {
+        return None;
+    }
+    Some(Ap {
+        ssid,
+        signal: n.wlanSignalQuality.min(100) as u8,
+        secure: n.bSecurityEnabled.as_bool(),
+        connected: n.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED != 0,
+        profile: wide_str(&n.strProfileName).filter(|p| !p.is_empty()),
+    })
+}
+
+/// A NUL-padded UTF-16 buffer as a `String`; `None` when it is empty.
+fn wide_str(buf: &[u16]) -> Option<String> {
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
+}
+
+/// Join a saved profile by name.
+fn connect_profile(name: &str) -> bool {
+    use windows::Win32::NetworkManagement::WiFi::{
+        dot11_BSS_type_any, wlan_connection_mode_profile, WlanConnect, WLAN_CONNECTION_PARAMETERS,
+    };
+
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let params = WLAN_CONNECTION_PARAMETERS {
+        wlanConnectionMode: wlan_connection_mode_profile,
+        strProfile: windows::core::PCWSTR(wide.as_ptr()),
+        pDot11Ssid: std::ptr::null_mut(),
+        pDesiredBssidList: std::ptr::null_mut(),
+        dot11BssType: dot11_BSS_type_any,
+        dwFlags: 0,
+    };
+    // SAFETY: `params` borrows `wide`, which outlives the call.
+    with_wlan(|handle, guid| unsafe { WlanConnect(handle, guid, &params, None) == 0 })
+        .unwrap_or(false)
+}
+
+/// Create (or overwrite) an all-user profile for an open network. Windows
+/// requires this before `WlanConnect` will touch a network it has never seen.
+fn add_open_profile(ssid: &str) -> bool {
+    use windows::Win32::NetworkManagement::WiFi::WlanSetProfile;
+
+    // SSIDs are user-controlled text; escape what would break the XML.
+    let esc = ssid
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let xml = format!(
+        "<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">\
+         <name>{esc}</name>\
+         <SSIDConfig><SSID><name>{esc}</name></SSID></SSIDConfig>\
+         <connectionType>ESS</connectionType>\
+         <connectionMode>auto</connectionMode>\
+         <MSM><security>\
+         <authEncryption><authentication>open</authentication>\
+         <encryption>none</encryption><useOneX>false</useOneX></authEncryption>\
+         </security></MSM></WLANProfile>"
+    );
+    let wide: Vec<u16> = xml.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `wide` outlives the call; the reason-code out-param is optional.
+    with_wlan(|handle, guid| unsafe {
+        WlanSetProfile(
+            handle,
+            guid,
+            0,
+            windows::core::PCWSTR(wide.as_ptr()),
+            windows::core::PCWSTR::null(),
+            true.into(),
+            None,
+            std::ptr::null_mut(),
+        ) == 0
+    })
+    .unwrap_or(false)
+}
+
