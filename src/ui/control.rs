@@ -261,6 +261,9 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
     let dark = Rgba::rgba(0.12, 0.12, 0.12, 1.0);
     let bright = Rgba::rgba(0.91, 0.91, 0.91, 1.0);
     let dim = Rgba::rgba(0.62, 0.62, 0.66, 1.0);
+    // Eased hover glow: the run loop drives it, so a control lights up over a
+    // few frames and fades back out instead of snapping under the cursor.
+    let hov = state.ctl_hover.value().clamp(0.0, 1.0);
 
     let ssid_text = state.ssid.clone().unwrap_or_else(|| "Offline".into());
     let wifi_on = state.ssid.is_some();
@@ -300,6 +303,7 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
     for (i, r) in tile_rects.iter().enumerate() {
         let (active, icon, label, value, chev) = &tile_data[i];
         let hover = state.hover_ctl == Some(ControlHit::Tile(i));
+        let h = if hover { hov } else { 0.0 };
         out.push(Node::RoundRect {
             rect: put(fw, fh, *r),
             radii: CornerRadii::uniform(12.0),
@@ -309,10 +313,8 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
                 1.0,
                 if *active {
                     0.92
-                } else if hover {
-                    0.16
                 } else {
-                    0.08
+                    0.08 + 0.08 * h
                 },
             ),
         });
@@ -382,7 +384,12 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
         out.push(Node::RoundRect {
             rect: put(fw, fh, *r),
             radii: CornerRadii::uniform(CIRCLE_D / 2.0),
-            fill: Rgba::rgba(1.0, 1.0, 1.0, if hover { 0.16 } else { 0.08 }),
+            fill: Rgba::rgba(
+                1.0,
+                1.0,
+                1.0,
+                0.08 + 0.08 * if hover { hov } else { 0.0 },
+            ),
         });
         out.push(Node::Glyph {
             rect: put(
@@ -400,10 +407,6 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
     let slider_top = circles_bottom(circle_top) + BLOCK_GAP;
     let tracks = sliders(fw, slider_top);
     let labels = slider_labels(fw, slider_top);
-    let values = [
-        state.volume_pct as f32 / 100.0,
-        state.bright_pct.unwrap_or(0) as f32 / 100.0,
-    ];
     let names = ["Volume", "Brightness"];
     let icons = ["speaker", "sun"];
     let texts = [
@@ -472,8 +475,13 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
         let hover = matches!(state.hover_ctl, Some(ControlHit::Slider(h, _)) if h == i);
         out.push(Node::Bar {
             rect: put(fw, fh, tracks[i]),
-            progress: values[i].clamp(0.0, 1.0),
-            track: Rgba::rgba(1.0, 1.0, 1.0, if hover { 0.24 } else { 0.14 }),
+            progress: state.ctl_fill[i].value().clamp(0.0, 1.0),
+            track: Rgba::rgba(
+                1.0,
+                1.0,
+                1.0,
+                0.14 + 0.10 * if hover { hov } else { 0.0 },
+            ),
             fill: Rgba::rgba(0.91, 0.91, 0.91, 0.9),
             radii: CornerRadii::uniform(2.0),
         });
@@ -553,6 +561,51 @@ mod tests {
             );
         }
         assert!(circle_at(FW, TOP, 0.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn hover_and_fill_ride_their_springs() {
+        use crate::core::anim::Spring;
+        let mut s = ViewState {
+            volume_pct: 40,
+            bright_pct: Some(70),
+            hover_ctl: Some(ControlHit::Tile(0)),
+            ..Default::default()
+        };
+        s.ctl_hover = Spring::new(1.0, crate::core::anim::SpringConfig::GENERIC);
+        s.ctl_fill[0] = Spring::new(0.25, crate::core::anim::SpringConfig::GENERIC);
+        s.ctl_fill[1] = Spring::new(0.5, crate::core::anim::SpringConfig::GENERIC);
+        let nodes = content(FW, 700.0, TOP, &s);
+        // The bars read the eased fill, so a volume key slides them; the raw
+        // 40% / 70% only ever reach the label.
+        let bars: Vec<f32> = nodes
+            .iter()
+            .filter_map(|n| match n {
+                Node::Bar { progress, .. } => Some(*progress),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bars.len(), 2);
+        assert!((bars[0] - 0.25).abs() < 1e-6);
+        assert!((bars[1] - 0.5).abs() < 1e-6);
+        // The hovered tile glows through the same spring.
+        let hovered = nodes.iter().find_map(|n| match n {
+            Node::RoundRect { rect, fill, .. } if (rect.y - tiles(FW, TOP)[0].y).abs() < 1e-3 => {
+                Some(*fill)
+            }
+            _ => None,
+        });
+        let mut plain = s.clone();
+        plain.hover_ctl = None;
+        plain.ctl_hover = Spring::new(0.0, crate::core::anim::SpringConfig::GENERIC);
+        let idle = content(FW, 700.0, TOP, &plain);
+        let dim = idle.iter().find_map(|n| match n {
+            Node::RoundRect { rect, fill, .. } if (rect.y - tiles(FW, TOP)[0].y).abs() < 1e-3 => {
+                Some(*fill)
+            }
+            _ => None,
+        });
+        assert!(hovered.unwrap().a > dim.unwrap().a);
     }
 
     #[test]

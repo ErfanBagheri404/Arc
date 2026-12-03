@@ -281,6 +281,12 @@ pub struct ViewState {
     /// Control-tab control under the cursor, if any. Recomputed from the same
     /// rects the tab draws, so a hover can never light a different control.
     pub hover_ctl: Option<ControlHit>,
+    /// Control-tab hover glow, 0..1. Eased by the loop so a control lights up
+    /// and fades instead of snapping under the cursor.
+    pub ctl_hover: crate::core::anim::Spring,
+    /// Eased slider fills (`[volume, brightness]`), 0..1. The raw values live
+    /// in `volume_pct` / `bright_pct`; these only lag them for the bar.
+    pub ctl_fill: [crate::core::anim::Spring; 2],
     /// Camera tile state; the run loop owns it, `build` only reads it.
     pub camera: CameraState,
     /// Newest camera frame for the current tile state, or `None`.

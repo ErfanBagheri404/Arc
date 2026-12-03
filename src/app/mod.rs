@@ -2824,6 +2824,18 @@ pub fn run() -> std::process::ExitCode {
             || view.water_motion.ml.is_animating()
             || view.water_motion.run.is_animating()
             || view.water_motion.bars != water_bars;
+        // Control tab: the hover glow and the slider fills chase their targets
+        // on a spring, so a control eases under the cursor and a volume key
+        // slides the bar instead of jumping it.
+        let dtf = dt.as_secs_f32();
+        view.ctl_hover
+            .set_target(if view.hover_ctl.is_some() { 1.0 } else { 0.0 });
+        view.ctl_fill[0].set_target(view.volume_pct as f32 / 100.0);
+        view.ctl_fill[1]
+            .set_target(view.bright_pct.unwrap_or(0) as f32 / 100.0);
+        let ctl_busy = view.ctl_hover.step(dtf)
+            | view.ctl_fill[0].step(dtf)
+            | view.ctl_fill[1].step(dtf);
         STAGE.store(17, std::sync::atomic::Ordering::Relaxed);
         let morph_dt = if hover_changed { 0.0 } else { dt.as_secs_f32() };
         let animating = state.step_dt(morph_dt)
@@ -2837,6 +2849,7 @@ pub fn run() -> std::process::ExitCode {
             || scroll_busy
             || ring_busy
             || water_motion_busy
+            || ctl_busy
             || (knob_busy && settings_win.as_ref().is_some_and(|w| w.visible()));
 
         if std::env::var("ARC_DBG_SKIP")
