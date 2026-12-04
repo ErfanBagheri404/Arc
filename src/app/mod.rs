@@ -2204,13 +2204,13 @@ pub fn run() -> std::process::ExitCode {
                             }
                         }
                     }
-                    Some(_) => {
+                    Some(_) | None => {
+                        // Nothing to say: a wake with no matching action (or no
+                        // transcript at all) just closes the capsule. A banner
+                        // for every empty run is noise over the notch.
                         vlm_busy = false;
-                        ("no command".into(), "not a command phrase".into())
-                    }
-                    None => {
-                        vlm_busy = false;
-                        ("no answer".into(), "nothing heard — mic muted?".into())
+                        quiet = true;
+                        (String::new(), String::new())
                     }
                 };
                 if run_cancelled {
@@ -2221,17 +2221,30 @@ pub fn run() -> std::process::ExitCode {
                     body = "stopped — the rest was not done".into();
                 }
                 if speak_answer {}
-                state.set_listen(false);
-                mark_listen_out(&mut view);
-                if !quiet || run_cancelled {
-                    hud.arm(
-                        hud::Hud::Notification {
-                            app: "Arc".into(),
-                            title,
-                            body,
-                        },
-                        now,
-                    );
+                // Answers stay on the pill: it holds the reply, types it in,
+                // then folds on its own clock. Action commands stay quiet,
+                // cancellations keep the banner.
+                if !quiet && !run_cancelled && !state.expanded() {
+                    let mut l = view.listen.take().unwrap_or_default();
+                    ui::listen::answer(&mut l, &body);
+                    if let Some(line) = l.lines.last() {
+                        state.set_listen_w(ui::listen::width_for(line, LISTEN_MAX_W));
+                    }
+                    view.listen = Some(l);
+                    state.set_listen(true);
+                } else {
+                    state.set_listen(false);
+                    mark_listen_out(&mut view);
+                    if !quiet || run_cancelled {
+                        hud.arm(
+                            hud::Hud::Notification {
+                                app: "Arc".into(),
+                                title,
+                                body,
+                            },
+                            now,
+                        );
+                    }
                 }
                 view.hud = hud.current();
                 view.hud_alpha = hud.fade;
@@ -2264,14 +2277,26 @@ pub fn run() -> std::process::ExitCode {
         // finishes even though nothing is transcribing anymore; only then does
         // the slot go away.
         let mut listen_done = false;
+        let mut listen_fold = false;
         if let Some(l) = view.listen.as_mut() {
             if l.out {
                 l.t += dt.as_secs_f32();
                 listen_done = l.t >= ui::listen::OUT_SECS;
+            } else if l.done {
+                // The answer's clock: typing runs off `hold`, and when it has
+                // been readable long enough the pill folds like any run end.
+                l.t += dt.as_secs_f32();
+                l.hold += dt.as_secs_f32();
+                listen_fold = l.hold >= ui::listen::HOLD_SECS;
+                redraw = true;
             } else if state.listening() {
                 l.t += dt.as_secs_f32();
                 redraw = true;
             }
+        }
+        if listen_fold {
+            state.set_listen(false);
+            mark_listen_out(&mut view);
         }
         if listen_done {
             view.listen = None;
