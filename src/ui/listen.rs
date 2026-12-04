@@ -6,7 +6,7 @@
 //! 2. `content` draws one frame: the words, centred in the capsule.
 //!
 //! A run does not open a second surface: it keeps the resting pill's height and
-//! only widens it, so the notch grows a little rather than popping a slab.
+//! widens with the words, so the notch grows sideways to fit the transcript.
 //!
 //! The edge light is Aurora's: a hue ring hugging the capsule that comes up on
 //! the wake, pops (a burst: thickness, brightness and hue speed all spike and

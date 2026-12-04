@@ -2270,7 +2270,10 @@ fn pill_notification(
     // measured run plus `NOTIF_SLACK`: the approximator under-reports, and a
     // rect sized exactly to it makes the renderer ellipsize its own text.
     const NOTIF_SLACK: f32 = 10.0;
-    let head = format!("{} \u{b7} {}", app, title);
+    // Fit both lines to the track: a long title or body must not run past the
+    // banner and paint half the screen. Silent cut, like the rest of the pill.
+    let avail = PILL_NOTIF_W - 2.0 * PILL_SIDE_PAD;
+    let head = fit_one_line(&format!("{} \u{b7} {}", app, title), &style, avail);
     let head_w = measure(&head, &style) + NOTIF_SLACK;
     out.push(Node::Text {
         rect: put(
@@ -2284,7 +2287,7 @@ fn pill_notification(
             ..style
         },
     });
-    let body_text = body.to_string();
+    let body_text = fit_one_line(body, &style, avail);
     let body_w = measure(&body_text, &style) + NOTIF_SLACK;
     out.push(Node::Text {
         rect: put(

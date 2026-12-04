@@ -22,17 +22,12 @@ const CIRCLE_D: f32 = 28.0;
 /// Fills the leftover band height: 4 left a 26 px hole between the last track
 /// and the dock while the blocks above sat shoulder to shoulder.
 const BLOCK_GAP: f32 = 11.0;
-/// Vertical pitch of the two slider rows: label line above, track under it,
-/// then air before the next row's label.
-const SLIDER_PITCH: f32 = 21.0;
-/// Air between a row's label line and its track.
-const SLIDER_LABEL_GAP: f32 = 2.0;
-/// Track thickness of the two sliders.
-const TRACK_H: f32 = 4.0;
+/// Height of each slider bar — an iOS-style pill, icon centred inside it.
+const SLIDER_H: f32 = 18.0;
+/// Air between the two slider bars.
+const SLIDER_GAP: f32 = 4.0;
 /// Slider icon size.
-const SLIDER_ICON: f32 = 12.0;
-/// Height of the label line above each track.
-const SLIDER_LABEL_H: f32 = 13.0;
+const SLIDER_ICON: f32 = 10.0;
 /// Wi-Fi picker: one network row, and the header band the rows start under.
 const SHEET_ROW_H: f32 = 26.0;
 const SHEET_HEAD_H: f32 = 24.0;
@@ -463,33 +458,18 @@ pub fn circles_bottom(top: f32) -> f32 {
     top + CIRCLE_D
 }
 
-/// The two slider tracks' rects in panel space: `[volume, brightness]`.
+/// The two slider bars' rects in panel space: `[volume, brightness]`.
 ///
-/// Each row is two lines — icon, name and value on the label line, the track
-/// spanning the full content width below it — so the bar uses every pixel the
-/// panel has instead of stopping short of the value column.
+/// Both are the same full-width pill; the icon sits in the middle of the bar,
+/// so there is no separate label row to steal height.
 pub fn sliders(fw: f32, top: f32) -> [Rect; 2] {
     let inner_w = (fw - PANEL_PAD * 2.0).max(0.0);
     [0, 1].map(|i| {
         Rect::new(
             PANEL_PAD,
-            top + i as f32 * SLIDER_PITCH + SLIDER_LABEL_H + SLIDER_LABEL_GAP,
+            top + i as f32 * (SLIDER_H + SLIDER_GAP),
             inner_w,
-            TRACK_H,
-        )
-    })
-}
-
-/// The label line's rect for slider `i`: icon at the left edge, name after it,
-/// value right-aligned on the same line.
-fn slider_labels(fw: f32, top: f32) -> [Rect; 2] {
-    let inner_w = (fw - PANEL_PAD * 2.0).max(0.0);
-    [0, 1].map(|i| {
-        Rect::new(
-            PANEL_PAD,
-            top + i as f32 * SLIDER_PITCH,
-            inner_w,
-            SLIDER_LABEL_H,
+            SLIDER_H,
         )
     })
 }
@@ -668,83 +648,60 @@ fn home_content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
         });
     }
 
-    // Sliders: one full-width track per row, its icon/name/value on the line
-    // above it.
+    // Sliders: two identical full-width pills, each icon centred in its bar.
+    // No label row above them — the icon and fill carry the meaning.
     let slider_top = circles_bottom(circle_top) + BLOCK_GAP;
     let tracks = sliders(fw, slider_top);
-    let labels = slider_labels(fw, slider_top);
-    let names = ["Volume", "Brightness"];
     let icons = ["speaker", "sun"];
-    let texts = [
-        if state.muted {
-            "muted".to_string()
-        } else {
-            format!("{}%", state.volume_pct)
-        },
-        match state.bright_pct {
-            Some(v) => format!("{v}%"),
-            None => "-".to_string(),
-        },
-    ];
     for i in 0..2 {
-        let mut lst = st.clone();
-        lst.size = 10.0;
-        lst.weight = Weight::Regular;
+        let disabled = state.bright_pct.is_none() && i == 1;
+        let progress = if disabled {
+            0.0
+        } else {
+            state.ctl_fill[i].value().clamp(0.0, 1.0)
+        };
+        let hover = matches!(state.hover_ctl, Some(ControlHit::Slider(h, _)) if h == i);
+        out.push(Node::Bar {
+            rect: put(fw, fh, tracks[i]),
+            progress,
+            track: Rgba::rgba(
+                1.0,
+                1.0,
+                1.0,
+                if disabled {
+                    0.08
+                } else {
+                    0.14 + 0.10 * if hover { hov } else { 0.0 }
+                },
+            ),
+            fill: if disabled {
+                Rgba::rgba(1.0, 1.0, 1.0, 0.0)
+            } else {
+                Rgba::rgba(0.91, 0.91, 0.91, 0.9)
+            },
+            radii: CornerRadii::uniform(6.0),
+        });
+        // Dark glyph once the fill has passed the centre, light before it.
+        let color = if disabled {
+            dim
+        } else if progress >= 0.5 {
+            Rgba::rgba(0.06, 0.06, 0.06, 0.78)
+        } else {
+            Rgba::rgba(1.0, 1.0, 1.0, 0.62)
+        };
         out.push(Node::Glyph {
             rect: put(
                 fw,
                 fh,
                 Rect::new(
-                    labels[i].x,
-                    labels[i].y + (SLIDER_LABEL_H - SLIDER_ICON) / 2.0,
+                    tracks[i].x + (tracks[i].w - SLIDER_ICON) / 2.0,
+                    tracks[i].y + (SLIDER_H - SLIDER_ICON) / 2.0,
                     SLIDER_ICON,
                     SLIDER_ICON,
                 ),
             ),
             name: icons[i],
-            color: dim,
-        });
-        out.push(Node::Text {
-            rect: put(
-                fw,
-                fh,
-                Rect::new(
-                    labels[i].x + SLIDER_ICON + 6.0,
-                    labels[i].y,
-                    (labels[i].w - SLIDER_ICON - 6.0 - 52.0).max(0.0),
-                    SLIDER_LABEL_H,
-                ),
-            ),
-            text: names[i].to_string(),
-            style: lst.clone(),
-        });
-        let mut vst = lst.clone();
-        vst.tabular = true;
-        vst.align = Align::End;
-        vst.color = dim;
-        out.push(Node::Text {
-            rect: put(fw, fh, labels[i]),
-            text: texts[i].clone(),
-            style: vst,
-        });
-        if state.bright_pct.is_none() && i == 1 {
-            // No DDC brightness on this display: dim track, no fill.
-            out.push(Node::Bar {
-                rect: put(fw, fh, tracks[i]),
-                progress: 0.0,
-                track: Rgba::rgba(1.0, 1.0, 1.0, 0.08),
-                fill: Rgba::rgba(1.0, 1.0, 1.0, 0.0),
-                radii: CornerRadii::uniform(2.0),
-            });
-            continue;
-        }
-        let hover = matches!(state.hover_ctl, Some(ControlHit::Slider(h, _)) if h == i);
-        out.push(Node::Bar {
-            rect: put(fw, fh, tracks[i]),
-            progress: state.ctl_fill[i].value().clamp(0.0, 1.0),
-            track: Rgba::rgba(1.0, 1.0, 1.0, 0.14 + 0.10 * if hover { hov } else { 0.0 }),
-            fill: Rgba::rgba(0.91, 0.91, 0.91, 0.9),
-            radii: CornerRadii::uniform(2.0),
+            color,
         });
     }
     out
@@ -778,15 +735,15 @@ pub fn slider_frac(fw: f32, top: f32, i: usize, x: f32) -> Option<f32> {
 /// Which slider a panel-space point lands on, with the fraction of the track
 /// the x maps to: `Some((0, frac))` = volume, `Some((1, frac))` = brightness.
 ///
-/// The hit band is the whole row — label line and track together — so a
-/// drag can start on the text above the bar too.
+/// The hit band is the bar plus the gap below it, so a drag can start on
+/// either pill without a dead strip between them.
 pub fn slider_at(fw: f32, top: f32, x: f32, y: f32) -> Option<(usize, f32)> {
     let ct = tiles_bottom(top) + BLOCK_GAP;
     let slider_top = circles_bottom(ct) + BLOCK_GAP;
     let tracks = sliders(fw, slider_top);
     for (i, r) in tracks.iter().enumerate() {
-        let band_top = slider_top + i as f32 * SLIDER_PITCH;
-        if y >= band_top && y <= band_top + SLIDER_PITCH && x >= r.x - 4.0 && x <= r.x + r.w + 4.0 {
+        let band_top = slider_top + i as f32 * (SLIDER_H + SLIDER_GAP);
+        if y >= band_top && y <= band_top + SLIDER_H + SLIDER_GAP && x >= r.x - 4.0 && x <= r.x + r.w + 4.0 {
             let frac = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
             return Some((i, frac));
         }

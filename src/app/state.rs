@@ -15,13 +15,12 @@ pub const PILL_H: f32 = 32.0;
 pub const PILL_RADIUS: f32 = 16.0;
 
 /// The listening pill. A wake-word run stays in the resting pill's height and
-/// only widens it — the notch must never balloon into a slab for four words.
+/// widens to fit the transcript instead of wrapping it.
 pub const LISTEN_W: f32 = PILL_W;
 
-/// Widest a run's pill may get before the transcript is cut. Pinned to the
-/// resting pill: the notch answers a wake word by lighting up where it already
-/// sits, it does not grow sideways into a slab.
-pub const LISTEN_MAX_W: f32 = PILL_W;
+/// Widest a run's pill may get before the transcript is cut. It grows with the
+/// words up to the panel's width; the platform clamps it to the monitor.
+pub const LISTEN_MAX_W: f32 = PANEL_W;
 /// The listening pill wears the hover pill's shape, so waking the notch reads
 /// as "the pill woke up" instead of "a second pill appeared".
 pub const LISTEN_H: f32 = crate::ui::layout::PEEK_H_REF;
