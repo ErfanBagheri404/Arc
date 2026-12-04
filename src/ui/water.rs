@@ -314,7 +314,11 @@ fn ring(fw: f32, fh: f32, r: Rect, water: &Snapshot, pct: f32, m: &Motion, out: 
         rounded(fw, fh, Rect::new(x, y, size, size), size * 0.5, c, out);
     }
 
-    let big = style(24.0 + 4.0 * m.pulse.value().max(0.0), Weight::Bold, Rgba::WHITE);
+    let big = style(
+        24.0 + 4.0 * m.pulse.value().max(0.0),
+        Weight::Bold,
+        Rgba::WHITE,
+    );
     let bh = line_height(&big);
     let label = format!("{}%", (pct * 100.0).round() as u32);
     text(
@@ -627,7 +631,12 @@ pub fn content(fw: f32, fh: f32, top: f32, water: &Snapshot, pct: f32, m: &Motio
     if water.interval_secs > 0.0 {
         let frac = (water.remaining / water.interval_secs).clamp(0.0, 1.0);
         if frac > 0.0 {
-            let strip = Rect::new(timer.x + 1.0, timer.y + timer.h - 2.0, (timer.w - 2.0) * frac, 1.6);
+            let strip = Rect::new(
+                timer.x + 1.0,
+                timer.y + timer.h - 2.0,
+                (timer.w - 2.0) * frac,
+                1.6,
+            );
             rounded(
                 fw,
                 fh,

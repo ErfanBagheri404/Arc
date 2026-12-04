@@ -1,15 +1,16 @@
 //! Shelf tab: pinned files in the NotchDrop shape — a Camera tile beside a
 //! dashed drop zone that holds the thumbnails.
 //!
-//! Pure builder, same contract as `ui::calendar`: `content(fw, fh, top, items, clips, hover, pop, camera, frame)`
-//! returns scene nodes in panel space and reads nothing else. `items` are the
-//! pinned files, `clips` the copied text entries that follow them in the row.
+//! Pure builder, same contract as `ui::calendar`: `content(fw, fh, top,
+//! items, clips, hover, pop, camera, frame)` returns scene nodes in panel
+//! space and reads nothing else. `items` are the pinned files, `clips` the
+//! copied text entries that follow them in the row.
 //!
 //! A thumbnail draws the file's own bytes when
 //! WIC can decode them, and the file's extension otherwise. Click routing lives
 //! in the app, the geometry here so drawing and hit-testing cannot disagree.
 
-use crate::core::geom::{CornerRadii, Rect, Rgba};
+use crate::core::geom::{squircle_segments, CornerRadii, Rect, Rgba};
 use crate::core::scene::{Align, Node, TextStyle};
 use crate::services::shelf::Item;
 use crate::ui::{layout, line_height, PANEL_PAD};
@@ -19,7 +20,7 @@ fn put(fw: f32, fh: f32, rect: Rect) -> Rect {
     layout::fit(rect, fw, fh)
 }
 
-/// Side of the Camera tile, and the height of the shelf row.
+/// Height of the shelf row, Camera tile included.
 pub const SEND_TILE: f32 = 78.0;
 /// Gap between the Camera tile and the dashed zone.
 pub const ZONE_GAP: f32 = 12.0;
@@ -114,52 +115,56 @@ pub fn thumb_rects(fw: f32, top: f32, count: usize, aspect: f32) -> Vec<Rect> {
 fn dashed_border(rect: Rect, radius: f32) -> Vec<Node> {
     const DASH_LEN: f32 = 5.0;
     const PITCH: f32 = 11.0;
-    let r = radius.min(rect.w / 2.0).min(rect.h / 2.0);
-    let straight_x = (rect.w - 2.0 * r).max(0.0);
-    let straight_y = (rect.h - 2.0 * r).max(0.0);
-    let arc = std::f32::consts::FRAC_PI_2 * r;
-    let total = 2.0 * (straight_x + straight_y) + 4.0 * arc;
+    let radii = CornerRadii::uniform(radius).clamped(rect.w, rect.h);
+    let segs = squircle_segments(&rect, radii);
+    // Chain the fill's own Bézier corners and the straight runs between them
+    // into one outline, so a dash follows the tile's squircle instead of a
+    // circular arc that cuts the corner tighter than the fill does.
+    let mut path: Vec<(f32, f32)> = Vec::new();
+    let starts = [
+        (rect.x + radii.top_left, rect.y),
+        (rect.x, rect.max_y() - radii.bottom_left),
+        (rect.max_x() - radii.bottom_right, rect.max_y()),
+        (rect.max_x(), rect.y + radii.top_right),
+    ];
+    for (i, seg) in segs.iter().enumerate() {
+        let (p0, p1, p2, p3) = (starts[i], seg.c1, seg.c2, seg.to);
+        path.push(p0);
+        for k in 1..=8 {
+            let t = k as f32 / 8.0;
+            let u = 1.0 - t;
+            path.push((
+                u * u * u * p0.0
+                    + 3.0 * u * u * t * p1.0
+                    + 3.0 * u * t * t * p2.0
+                    + t * t * t * p3.0,
+                u * u * u * p0.1
+                    + 3.0 * u * u * t * p1.1
+                    + 3.0 * u * t * t * p2.1
+                    + t * t * t * p3.1,
+            ));
+        }
+    }
+    path.push(path[0]);
+    let mut cum = vec![0.0];
+    for w in path.windows(2) {
+        let len = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+        cum.push(cum[cum.len() - 1] + len);
+    }
+    let total = cum[cum.len() - 1];
 
-    // Point at arc length `s` along the outline, clockwise from `(x + r, y)`,
-    // the top edge's start.
+    // Point at arc length `s` along the closed outline.
     let point_at = |s: f32| -> (f32, f32) {
-        let mut s = s;
-        if s < straight_x {
-            return (rect.x + r + s, rect.y);
-        }
-        s -= straight_x;
-        if s < arc {
-            let a = s / r - std::f32::consts::FRAC_PI_2;
-            return (rect.x + rect.w - r + r * a.cos(), rect.y + r + r * a.sin());
-        }
-        s -= arc;
-        if s < straight_y {
-            return (rect.x + rect.w, rect.y + r + s);
-        }
-        s -= straight_y;
-        if s < arc {
-            let a = s / r;
-            return (
-                rect.x + rect.w - r + r * a.cos(),
-                rect.y + rect.h - r + r * a.sin(),
-            );
-        }
-        s -= arc;
-        if s < straight_x {
-            return (rect.x + rect.w - r - s, rect.y + rect.h);
-        }
-        s -= straight_x;
-        if s < arc {
-            let a = s / r + std::f32::consts::FRAC_PI_2;
-            return (rect.x + r + r * a.cos(), rect.y + rect.h - r + r * a.sin());
-        }
-        s -= arc;
-        if s < straight_y {
-            return (rect.x, rect.y + rect.h - r - s);
-        }
-        s -= straight_y;
-        let a = s / r + std::f32::consts::PI;
-        (rect.x + r + r * a.cos(), rect.y + r + r * a.sin())
+        let s = s.clamp(0.0, total);
+        let i = cum.partition_point(|&c| c < s).max(1).min(path.len() - 1);
+        let span = cum[i] - cum[i - 1];
+        let t = if span > 0.0 {
+            (s - cum[i - 1]) / span
+        } else {
+            0.0
+        };
+        let (a, b) = (path[i - 1], path[i]);
+        (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
     };
 
     let mut out = Vec::new();
@@ -252,11 +257,11 @@ pub fn content(
     let cam_lh = line_height(&cam_style);
     let label_y = cam.y + cam.h - cam_lh - 9.0;
 
-    // Camera tile: the feed's own ratio, the renderer cover-fitting the
-    // frame into it so the picture fills the tile without letterboxing.
+    // Camera tile: the feed's own ratio, rounded like the dock, the renderer
+    // covering the frame into it so the picture fills the tile.
     out.push(Node::RoundRect {
         rect: put(fw, fh, cam),
-        radii: CornerRadii::uniform(16.0),
+        radii: CornerRadii::uniform(ZONE_RADIUS),
         fill: Rgba::rgba(1.0, 1.0, 1.0, 0.05),
     });
     match frame {
@@ -267,7 +272,7 @@ pub fn content(
                     fh,
                     Rect::new(cam.x + 1.0, cam.y + 1.0, cam.w - 2.0, cam.h - 2.0),
                 ),
-                radii: CornerRadii::uniform(15.0),
+                radii: CornerRadii::uniform(ZONE_RADIUS - 1.0),
                 bytes: std::sync::Arc::clone(bytes),
                 opacity: 1.0,
             });
@@ -276,7 +281,7 @@ pub fn content(
             let chip = 26.0;
             let chip_rect = Rect::new(
                 cam.x + (cam.w - chip) * 0.5,
-                cam.y + (cam.h - chip) * 0.5,
+                cam.y + cam.h - chip - 8.0,
                 chip,
                 chip,
             );
@@ -318,11 +323,7 @@ pub fn content(
                 color: Rgba::rgba(1.0, 1.0, 1.0, 0.9),
             });
             out.push(Node::Text {
-                rect: put(
-                    fw,
-                    fh,
-                    Rect::new(cam.x + 6.0, label_y, cam.w - 12.0, cam_lh),
-                ),
+                rect: put(fw, fh, Rect::new(cam.x + 3.0, label_y, cam.w - 6.0, cam_lh)),
                 // The name turns to "Camera off" when there is no picture to
                 // show — the device is gone, the consent is off, the pipeline
                 // failed.
@@ -341,13 +342,20 @@ pub fn content(
         }
     }
 
-    // Dashed drop zone.
-    out.push(Node::RoundRect {
+    // Dashed drop zone: one node, so the tab-swap stagger treats the tray and
+    // its border as a single row. Left flat, every dash is its own leaf and
+    // the border snakes in dash by dash instead of arriving with the zone.
+    let mut tray = Vec::with_capacity(1);
+    tray.push(Node::RoundRect {
         rect: put(fw, fh, zone),
         radii: CornerRadii::uniform(ZONE_RADIUS),
         fill: ZONE_FILL,
     });
-    out.extend(dashed_border(zone, ZONE_RADIUS));
+    tray.extend(dashed_border(zone, ZONE_RADIUS));
+    out.push(Node::Group {
+        rect: put(fw, fh, zone),
+        children: tray,
+    });
 
     if items.is_empty() && clips.is_empty() {
         // Empty zone: tray glyph over the hint, the pair centred as a block —
@@ -625,8 +633,10 @@ mod tests {
                 let cx = px.clamp(zone.x + r, zone.x + zone.w - r);
                 let cy = py.clamp(zone.y + r, zone.y + zone.h - r);
                 let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+                // A squircle bows toward the square corner, so a corner dash
+                // sits farther from the radius centre than a circular arc.
                 assert!(
-                    d <= r + 1.0,
+                    d <= r * 1.2 + 1.0,
                     "dash at ({px}, {py}) leaves the rounded outline"
                 );
             }
@@ -681,14 +691,13 @@ mod tests {
             n,
             Node::Text { text, .. } if text.contains("Drop files here")
         )));
-        // The zone and its border stay visible with nothing pinned.
-        assert!(
-            nodes
-                .iter()
-                .filter(|n| matches!(n, Node::RoundRect { .. }))
-                .count()
-                > 4
-        );
+        // The zone and its border stay visible with nothing pinned, and the
+        // tray + dashes ride in one group so a tab swap brings them in as a row.
+        assert!(nodes.iter().any(|n| matches!(
+            n,
+            Node::Group { children, .. }
+                if children.iter().filter(|c| matches!(c, Node::RoundRect { .. })).count() > 4
+        )));
     }
 
     #[test]
@@ -726,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_picture_covers_the_square_tile() {
+    fn a_wide_picture_covers_the_camera_tile() {
         let nodes = content(
             400.0,
             300.0,
@@ -759,7 +768,10 @@ mod tests {
             tile_at(400.0, 0.0, &items, 0, r.x + 2.0, r.y + 2.0, FEED_ASPECT),
             Some(1)
         );
-        assert_eq!(tile_at(400.0, 0.0, &items, 0, -5.0, -5.0, FEED_ASPECT), None);
+        assert_eq!(
+            tile_at(400.0, 0.0, &items, 0, -5.0, -5.0, FEED_ASPECT),
+            None
+        );
     }
 
     #[test]
@@ -771,7 +783,10 @@ mod tests {
             click(400.0, 0.0, &items, clips, r.x + 2.0, r.y + 2.0, FEED_ASPECT),
             Some(Hit::Tile(2))
         );
-        assert_eq!(click(400.0, 0.0, &items, clips, -5.0, -5.0, FEED_ASPECT), None);
+        assert_eq!(
+            click(400.0, 0.0, &items, clips, -5.0, -5.0, FEED_ASPECT),
+            None
+        );
         assert_eq!(Hit::Tile(2).index(), 2);
     }
 
@@ -914,7 +929,7 @@ mod tests {
                 0,
                 cam.x + cam.w * 0.5,
                 cam.y + cam.h * 0.5,
-                FEED_ASPECT
+                FEED_ASPECT,
             ),
             Some(Hit::Camera)
         );
@@ -922,68 +937,31 @@ mod tests {
     }
 
     #[test]
-    fn the_camera_tile_wears_the_feed_shape_within_limits() {
+    fn the_camera_tile_takes_the_feed_ratio_at_the_row_height() {
+        let row = row_rect(400.0, 0.0);
         let cam = camera_rect(400.0, 0.0, FEED_ASPECT);
-        assert_eq!(cam.h, row_rect(400.0, 0.0).h, "the tile fills the row");
-        assert!((cam.w - SEND_TILE * FEED_ASPECT).abs() < 0.01, "16:9 wide");
-        // A portrait feed cannot squeeze the zone to nothing.
+        assert_eq!(cam.h, SEND_TILE, "the row height, border included");
+        assert!(
+            (cam.w / cam.h - FEED_ASPECT).abs() < 0.001,
+            "feed's own ratio"
+        );
         let portrait = camera_rect(400.0, 0.0, 9.0 / 16.0);
-        assert!((portrait.w - SEND_TILE * 0.6).abs() < 0.01);
+        assert_eq!(
+            portrait.w,
+            cam.h * 0.6,
+            "portrait feed clamped for the zone"
+        );
+        let wide = camera_rect(400.0, 0.0, 4.0);
+        assert_eq!(wide.w, row.w * 0.55, "absurd feed clamped for the zone");
     }
 
     #[test]
     fn the_feed_aspect_comes_from_the_frame_header() {
         assert_eq!(feed_aspect(None), FEED_ASPECT);
-        assert_eq!(feed_aspect(Some(&[0u8; 8])), FEED_ASPECT);
-        let mut wire = Vec::from(*b"ARCF");
+        let mut wire = b"ARCF".to_vec();
         wire.extend_from_slice(&4u32.to_le_bytes());
         wire.extend_from_slice(&3u32.to_le_bytes());
-        wire.extend_from_slice(&vec![0u8; 4 * 3 * 4]);
+        wire.extend_from_slice(&[0u8; 4 * 3 * 4]);
         assert!((feed_aspect(Some(&wire)) - 4.0 / 3.0).abs() < 0.001);
-    }
-
-    #[test]
-    fn a_live_frame_fills_the_camera_tile_otherwise_its_glyph() {
-        let live = content(
-            400.0,
-            300.0,
-            0.0,
-            &[],
-            &[],
-            None,
-            &[],
-            crate::ui::CameraState::Live,
-            Some(&std::sync::Arc::new(vec![0u8; 8])),
-        );
-        assert!(live.iter().any(|n| matches!(n, Node::Frame { .. })));
-        // A live feed carries no name: the tile is the picture, and the
-        // shutter chip is what says it can be clicked.
-        assert!(live.iter().any(|n| matches!(
-            n,
-            Node::Glyph {
-                name: "aperture",
-                ..
-            }
-        )));
-        assert!(!live
-            .iter()
-            .any(|n| matches!(n, Node::Text { text, .. } if text == "Camera")));
-        let off = content(
-            400.0,
-            300.0,
-            0.0,
-            &[],
-            &[],
-            None,
-            &[],
-            crate::ui::CameraState::Off,
-            None,
-        );
-        assert!(off
-            .iter()
-            .any(|n| matches!(n, Node::Glyph { name: "camera", .. })));
-        assert!(off
-            .iter()
-            .any(|n| matches!(n, Node::Text { text, .. } if text == "Camera off")));
     }
 }

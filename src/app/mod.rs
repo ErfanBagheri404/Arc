@@ -771,6 +771,7 @@ pub fn run() -> std::process::ExitCode {
     // The picker's scan result is polled far faster than `NET_POLL`: a scan
     // finishes in about a second and the rows should appear the moment they do.
     let mut last_scan_poll = Instant::now();
+    let mut last_bt_poll = Instant::now();
     let mut last_net_state: Option<NetState> = None;
     let mut next_notif = Instant::now();
     let mut last_brightness: Option<u8> = None;
@@ -865,6 +866,9 @@ pub fn run() -> std::process::ExitCode {
     let mut knob_springs: [Spring; 3] =
         std::array::from_fn(|_| Spring::new(0.0, SpringConfig::GENERIC));
     let mut art_fade = Spring::new(1.0, SpringConfig::SWAP);
+    // Cover scale: the album art grows while a track plays and settles back
+    // when it pauses, so the idle tab reads calmer without a layout jump.
+    let mut cover_s = Spring::new(0.0, SpringConfig::SWAP);
     // Media's cover wash joins and leaves with the tab instead of snapping.
     // Target is retargeted from `view.active_tab` on every frame.
     let mut media_bg_s = Spring::new(0.0, SpringConfig::SWAP);
@@ -1565,17 +1569,15 @@ pub fn run() -> std::process::ExitCode {
                         dbg_reason(8);
                         redraw = true;
                     } else if let Some(hit) = view.control_hit(lx, ly) {
-                        // Home control center: the Wi-Fi / Bluetooth tiles hand
-                        // off to the OS settings pages (WinRT `Radio` would be a
-                        // second API for one switch — except the Bluetooth
-                        // *state*, which we do read so the tile can report On /
-                        // Off, so toggling it here is one call), Dock Mode and
-                        // Notch Mode act here, and the two sliders write through
-                        // their services. The app thread only mirrors the value
-                        // it just asked for, and the next poll corrects it if
-                        // the write failed.
+                        // Home control center: the Wi-Fi and Bluetooth tiles open
+                        // their picker sheets (the radio toggle is row 0 of the
+                        // Bluetooth sheet), Dock Mode and Notch Mode act here, and
+                        // the two sliders write through their services. The app
+                        // thread only mirrors the value it just asked for, and the
+                        // next poll corrects it if the write failed.
                         match hit {
                             ui::ControlHit::Tile(0) => {
+                                view.bt_open = false;
                                 view.wifi_open = true;
                                 view.wifi_scanning = true;
                                 crate::services::net::wifi_scan_now();
@@ -1596,6 +1598,22 @@ pub fn run() -> std::process::ExitCode {
                                 crate::services::net::wifi_scan_now();
                             }
                             ui::ControlHit::WifiBack => view.wifi_open = false,
+                            ui::ControlHit::BtRow(_) => {
+                                // WinRT has no connect call for an already
+                                // paired device, so the row hands off.
+                                crate::services::shelf::open_uri("ms-settings:bluetooth");
+                            }
+                            ui::ControlHit::BtScan => {
+                                view.bt_scanning = true;
+                                crate::services::net::bt_scan_now();
+                            }
+                            ui::ControlHit::BtBack => view.bt_open = false,
+                            ui::ControlHit::BtPower => {
+                                let next = !view.bluetooth.unwrap_or(false);
+                                if crate::services::net::set_bluetooth(next).is_some() {
+                                    view.bluetooth = Some(next);
+                                }
+                            }
                             ui::ControlHit::Tile(1) => {
                                 view.dock_fixed = !view.dock_fixed;
                                 let mut t = crate::services::settings::load();
@@ -1607,10 +1625,12 @@ pub fn run() -> std::process::ExitCode {
                                 crate::services::settings::save(&t);
                             }
                             ui::ControlHit::Tile(2) => {
-                                let next = !view.bluetooth.unwrap_or(false);
-                                if crate::services::net::set_bluetooth(next).is_some() {
-                                    view.bluetooth = Some(next);
-                                }
+                                // The tile opens the sheet; the radio toggle
+                                // itself lives there as row 0.
+                                view.wifi_open = false;
+                                view.bt_open = true;
+                                view.bt_scanning = true;
+                                crate::services::net::bt_scan_now();
                             }
                             ui::ControlHit::Tile(3) => state.set_pinned(!view.pinned),
                             ui::ControlHit::Tile(_) => {}
@@ -2350,6 +2370,17 @@ pub fn run() -> std::process::ExitCode {
             }
         }
 
+        if view.bt_open && now.duration_since(last_bt_poll) >= std::time::Duration::from_millis(200)
+        {
+            last_bt_poll = now;
+            let (scanning, devs) = net::bt_devices();
+            if view.bt_scanning != scanning || view.bt_devices != devs {
+                view.bt_scanning = scanning;
+                view.bt_devices = devs;
+                redraw = true;
+            }
+        }
+
         if std::env::var("ARC_DBG_SKIP")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -2711,6 +2742,13 @@ pub fn run() -> std::process::ExitCode {
             pop_busy |= s.step(dt.as_secs_f32());
         }
         let art_busy = view.art_prev.is_some() && art_fade.step(dt.as_secs_f32());
+        cover_s.set_target(if view.active_tab == ui::MEDIA_TAB && view.media.playing {
+            1.0
+        } else {
+            0.0
+        });
+        let cover_busy = cover_s.step(dt.as_secs_f32());
+        view.cover_t = cover_s.value().clamp(0.0, 1.0);
         media_bg_s.set_target(if view.active_tab == ui::MEDIA_TAB {
             1.0
         } else {
@@ -2831,11 +2869,28 @@ pub fn run() -> std::process::ExitCode {
         view.ctl_hover
             .set_target(if view.hover_ctl.is_some() { 1.0 } else { 0.0 });
         view.ctl_fill[0].set_target(view.volume_pct as f32 / 100.0);
-        view.ctl_fill[1]
-            .set_target(view.bright_pct.unwrap_or(0) as f32 / 100.0);
+        view.ctl_fill[1].set_target(view.bright_pct.unwrap_or(0) as f32 / 100.0);
+        // The Wi-Fi/Bluetooth picker cross-fades over the Home body. A fresh
+        // open snaps to zero so the sheet rises in; switching faces or closing
+        // retargets the same spring. `sheet` keeps the last face so the close
+        // still has rows to paint.
+        let kind = if view.wifi_open {
+            ui::Sheet::Wifi
+        } else if view.bt_open {
+            ui::Sheet::Bt
+        } else {
+            view.sheet
+        };
+        let sheet_open = view.wifi_open || view.bt_open;
+        if sheet_open && view.sheet != kind {
+            view.sheet = kind;
+            view.sheet_t.snap(0.0);
+        }
+        view.sheet_t.set_target(if sheet_open { 1.0 } else { 0.0 });
         let ctl_busy = view.ctl_hover.step(dtf)
             | view.ctl_fill[0].step(dtf)
-            | view.ctl_fill[1].step(dtf);
+            | view.ctl_fill[1].step(dtf)
+            | view.sheet_t.step(dtf);
         STAGE.store(17, std::sync::atomic::Ordering::Relaxed);
         let morph_dt = if hover_changed { 0.0 } else { dt.as_secs_f32() };
         let animating = state.step_dt(morph_dt)
@@ -2844,6 +2899,7 @@ pub fn run() -> std::process::ExitCode {
             || pop_busy
             || hud.in_flight()
             || art_busy
+            || cover_busy
             || media_bg_busy
             || ui::media_ambient(&view)
             || scroll_busy

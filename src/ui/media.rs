@@ -15,10 +15,20 @@ use crate::services::media::MediaState;
 use crate::ui::layout;
 use crate::ui::{line_height, measure};
 
-/// Album art edge in logical pixels (reference: `64`).
-pub const ART: f32 = 64.0;
-/// Gap between the art square and the text column.
-const ART_GAP: f32 = 18.0;
+/// Album art edge in logical pixels, playing (the spring's 1 end).
+pub const ART: f32 = 128.0;
+/// Album art edge when paused (the spring's 0 end): still the hero, a little
+/// calmer.
+pub const ART_MIN: f32 = 104.0;
+/// Gap between the art column and the text column.
+const ART_GAP: f32 = 16.0;
+/// Height of one lyric row in the right column.
+const LYRIC_ROW_H: f32 = 15.0;
+/// Tight leading between the right column's rows; the two-column layout has
+/// less vertical room than the old stacked one.
+const ROW_GAP: f32 = 4.0;
+/// Gap between the progress row and the transport buttons.
+const STACK_LEAD: f32 = 10.0;
 /// Play/pause glyph size.
 const TRANSPORT: f32 = 22.0;
 /// Gap between transport buttons. NotchStar spaces its three transport glyphs
@@ -27,14 +37,6 @@ const TRANSPORT: f32 = 22.0;
 const TRANSPORT_GAP: f32 = 31.0;
 /// Radius used for the progress track.
 const BAR_RADIUS: f32 = 3.0;
-/// Leading between the media column's stacked rows (title → subtitle, and each
-/// row → the next). Half a small line box, rounded: 8 px separates glyph ink
-/// where the old 2 px stacked ascenders on descenders (`Dorcci…` touching its
-/// subtitle).
-const TEXT_LEAD: f32 = 18.0;
-/// Gap between the progress row and the transport buttons. Larger than
-/// `TEXT_LEAD`: the buttons are a distinct block, not another text line.
-const TRANSPORT_LEAD: f32 = 16.0;
 /// Gap between a clock label and the bar on the shared progress row.
 const BAR_SIDE_GAP: f32 = 10.0;
 /// Dim colour for disabled transport buttons (shuffle/repeat).
@@ -70,6 +72,7 @@ pub fn content(
     accent_progress: bool,
     art_prev: Option<u64>,
     art_t: f32,
+    cover_t: f32,
 ) -> Vec<Node> {
     if !state.has_session() {
         return empty(fw, fh);
@@ -79,28 +82,30 @@ pub fn content(
     let accent = state.accent.unwrap_or(FALLBACK_ACCENT);
     let mut out = Vec::new();
 
-    // 1. Album art. When the handle is `None` the renderer draws a placeholder
-    //    fill, so the square is always present and the layout never jumps.
-    //    A track swap crossfades: the outgoing cover stays full-strength
+    // 1. Album art: the left hero, vertically centred in the band and sized by
+    //    the playing spring. When the handle is `None` the renderer draws a
+    //    placeholder fill, so the square is always present and the layout never
+    //    jumps. A track swap crossfades: the outgoing cover stays full-strength
     //    underneath while the incoming one dissolves in over it, so the blend
     //    never dips to the background.
-    let art = Rect::new(crate::ui::PANEL_PAD, y0, ART, ART);
+    let art_side = ART_MIN + (ART - ART_MIN) * cover_t.clamp(0.0, 1.0);
+    let band_bottom = (fh - crate::ui::FOOTER_BOTTOM_PAD).max(0.0);
+    let art_y = top + ((band_bottom - top - art_side).max(0.0) * 0.5);
+    let art = Rect::new(crate::ui::PANEL_PAD, art_y, art_side, art_side);
     let art_out = put(fw, fh, art);
     let fading = art_prev.filter(|&p| Some(p) != state.art);
 
-    // The dynamic background for the open media notch is a three-stop cover
-    // gradient on the panel (see `MEDIA_GRADIENT` in `build`), painted under
-    // every element. No blurred cover layer here: it stacked above the tab
-    // rows on swap.
+    // The dynamic background for the open media notch is the blurred cover plus
+    // the accent gradient painted in `build`, under every element.
 
     if let Some(prev) = fading {
         out.push(Node::Image {
             opacity: 1.0,
             blur: 0.0,
-            cover: false,
+            cover: true,
             rect: art_out,
             handle: crate::core::scene::ImageHandle(prev),
-            radii: CornerRadii::uniform(8.0),
+            radii: CornerRadii::uniform(10.0),
         });
     }
     out.push(Node::Image {
@@ -110,19 +115,21 @@ pub fn content(
             1.0
         },
         blur: 0.0,
-        cover: false,
+        cover: true,
         rect: art_out,
         handle: state
             .art
             .map(crate::core::scene::ImageHandle)
             .unwrap_or_default(),
-        radii: CornerRadii::uniform(8.0),
+        radii: CornerRadii::uniform(10.0),
     });
 
-    // 2. Title / artist column to the right of the art.
-    let tx = art.x + ART + ART_GAP;
-    let ty = art.y;
-    let tw = (fw - tx - crate::ui::PANEL_PAD).max(0.0);
+    // 2. Title / artist column to the right of the art, stacked from the same
+    //    geometry the hit-tests use (`body_top` / `progress_row`).
+    let col = right_col(fw);
+    let tx = col.x;
+    let ty = y0;
+    let tw = col.w;
 
     let title_style = TextStyle::title();
     let title_h = line_height(&title_style);
@@ -141,7 +148,7 @@ pub fn content(
         color: Rgba::rgba(1.0, 1.0, 1.0, 0.62),
         ..TextStyle::subtitle(accent)
     };
-    let sy = ty + title_h + TEXT_LEAD;
+    let sy = ty + title_h + ROW_GAP;
     let sub_h = line_height(&sub_style);
     if state.lyrics.is_empty() {
         out.push(Node::Text {
@@ -219,10 +226,17 @@ pub fn content(
     out
 }
 
-/// Visible lyric lines in the scrolling list. The column between the title
-/// and the progress row only fits a handful at 12 px; the list pans so the
-/// active line stays centred instead of squeezing the type.
-const LYRIC_ROWS: usize = 3;
+/// Visible lyric lines in the scrolling list. Two rows sit under the artist in
+/// the right column, between it and the progress row.
+const LYRIC_ROWS: usize = 2;
+
+/// Top of the right column's lyric slot.
+fn lyric_top(y0: f32) -> f32 {
+    y0 + line_height(&TextStyle::title())
+        + ROW_GAP
+        + line_height(&TextStyle::subtitle(Rgba::WHITE))
+        + ROW_GAP
+}
 
 /// One rect per visible lyric row, paired with the lyric index. Shared by
 /// drawing, hover and click, so all three agree on where a line sits.
@@ -232,19 +246,23 @@ fn lyric_rows(fw: f32, fh: f32, top: f32, state: &MediaState) -> Vec<(Rect, usiz
         return Vec::new();
     }
     let y0 = body_top(fh, top);
-    let x = crate::ui::PANEL_PAD + ART + ART_GAP;
-    let w = (fw - x - crate::ui::PANEL_PAD).max(0.0);
-    let y = y0 + line_height(&TextStyle::title()) + TEXT_LEAD;
-    let bottom = progress_row(fw, y0).1.y - 4.0;
+    let col = right_col(fw);
+    let x = col.x;
+    let w = col.w;
+    let y = lyric_top(y0);
     let rows = LYRIC_ROWS.min(n).max(1);
-    let row_h = ((bottom - y) / rows as f32).max(1.0);
     let first = state
         .current_lyric()
         .unwrap_or(0)
         .saturating_sub(rows / 2)
         .min(n - rows);
     (0..rows)
-        .map(|i| (Rect::new(x, y + i as f32 * row_h, w, row_h), first + i))
+        .map(|i| {
+            (
+                Rect::new(x, y + i as f32 * LYRIC_ROW_H, w, LYRIC_ROW_H),
+                first + i,
+            )
+        })
         .collect()
 }
 
@@ -288,12 +306,28 @@ pub fn lyrics(fw: f32, fh: f32, top: f32, state: &MediaState, hover: Option<usiz
     out
 }
 
-/// The media block's real column: art row + one progress row + transport.
-/// Centring used to assume a taller estimate than this, which pushed the
-/// transport row past the footer.
+/// The text column's real stack: title, subtitle, lyric slot, progress row,
+/// transport. Fixed height even without lyrics so the seek bar and buttons
+/// never move between tracks (hit-testing reads only the frame).
 fn body_h() -> f32 {
-    let clock_h = line_height(&TextStyle::numeric(11.0));
-    ART + TEXT_LEAD + clock_h.max(4.0) + TRANSPORT_LEAD + TRANSPORT
+    let title_h = line_height(&TextStyle::title());
+    let sub_h = line_height(&TextStyle::subtitle(Rgba::WHITE));
+    let clock_h = line_height(&TextStyle::numeric(11.0)).max(4.0);
+    title_h
+        + ROW_GAP
+        + sub_h
+        + ROW_GAP
+        + LYRIC_ROWS as f32 * LYRIC_ROW_H
+        + STACK_LEAD
+        + clock_h
+        + STACK_LEAD
+        + TRANSPORT
+}
+
+/// The right column: the panel minus the art column. `y`/`h` are unused.
+fn right_col(fw: f32) -> Rect {
+    let x = crate::ui::PANEL_PAD + ART + ART_GAP;
+    Rect::new(x, 0.0, (fw - x - crate::ui::PANEL_PAD).max(0.0), 0.0)
 }
 
 /// Top of the media block: the tab strip's bottom, with the block centred in
@@ -323,14 +357,21 @@ fn progress_row(fw: f32, y0: f32) -> (Rect, Rect, Rect) {
     let clock_style = TextStyle::numeric(11.0);
     let clock_h = line_height(&clock_style);
     let slot = measure(CLOCK_SLOT_REF, &clock_style);
-    let y = y0 + ART + TEXT_LEAD;
-    let bar_x = crate::ui::PANEL_PAD + slot + BAR_SIDE_GAP;
-    let bar_end = fw - crate::ui::PANEL_PAD - slot - BAR_SIDE_GAP;
+    let col = right_col(fw);
+    let y = y0
+        + line_height(&TextStyle::title())
+        + ROW_GAP
+        + line_height(&TextStyle::subtitle(Rgba::WHITE))
+        + ROW_GAP
+        + LYRIC_ROWS as f32 * LYRIC_ROW_H
+        + STACK_LEAD;
+    let bar_x = col.x + slot + BAR_SIDE_GAP;
+    let bar_end = col.x + col.w - slot - BAR_SIDE_GAP;
     let bar_w = (bar_end - bar_x).max(0.0);
     // Bar vertically centred on the clock line box.
     let bar_y = y + (clock_h - 4.0).max(0.0) * 0.5;
-    let elapsed = Rect::new(crate::ui::PANEL_PAD, y, slot, clock_h);
-    let remain = Rect::new(fw - crate::ui::PANEL_PAD - slot, y, slot, clock_h);
+    let elapsed = Rect::new(col.x, y, slot, clock_h);
+    let remain = Rect::new(col.x + col.w - slot, y, slot, clock_h);
     (elapsed, Rect::new(bar_x, bar_y, bar_w, 4.0), remain)
 }
 
@@ -349,13 +390,14 @@ pub fn bar_rect(fw: f32, fh: f32, top: f32) -> Rect {
 /// button than the one that was drawn — the same rule `tab_boxes` follows.
 pub fn transport(fw: f32, fh: f32, top: f32) -> Vec<(Rect, crate::services::media::Command)> {
     use crate::services::media::Command;
-    // Below the progress row, not `body_top + ART`: the progress row moved under
-    // the art, so the old anchor parked the buttons on top of the clocks.
-    let controls_y = progress_row(fw, body_top(fh, top)).1.max_y() + TRANSPORT_LEAD;
+    // Below the progress row, inside the right column so the buttons sit under
+    // the text rather than under the cover.
+    let controls_y = progress_row(fw, body_top(fh, top)).1.max_y() + STACK_LEAD;
     let cmds = [Command::Previous, Command::PlayPause, Command::Next];
     let n = cmds.len() as f32;
     let total_w = n * TRANSPORT + (n - 1.0) * TRANSPORT_GAP;
-    let x0 = (fw - total_w) / 2.0;
+    let col = right_col(fw);
+    let x0 = col.x + (col.w - total_w).max(0.0) / 2.0;
     cmds.iter()
         .enumerate()
         .map(|(i, cmd)| {
@@ -431,7 +473,7 @@ mod tests {
             + crate::ui::HEADER_GAP
             + crate::ui::TAB_H;
         let st = playing();
-        let nodes = content(PANEL_W_REF, PANEL_H_REF, top, &st, false, None, 0.0);
+        let nodes = content(PANEL_W_REF, PANEL_H_REF, top, &st, false, None, 0.0, 1.0);
         let text = |want: &str| {
             nodes
                 .iter()
@@ -498,7 +540,16 @@ mod tests {
             + crate::ui::HEADER_GAP
             + crate::ui::TAB_H;
         let pad = crate::ui::PANEL_PAD;
-        for n in content(PANEL_W_REF, PANEL_H_REF, top, &playing(), false, None, 0.0) {
+        for n in content(
+            PANEL_W_REF,
+            PANEL_H_REF,
+            top,
+            &playing(),
+            false,
+            None,
+            0.0,
+            1.0,
+        ) {
             let r = n.rect();
             assert!(r.x >= pad - 0.5, "node escapes left pad: {r:?}");
             assert!(
@@ -514,7 +565,16 @@ mod tests {
             + line_height(&TextStyle::title())
             + crate::ui::HEADER_GAP
             + crate::ui::TAB_H;
-        let nodes = content(PANEL_W_REF, PANEL_H_REF, top, &playing(), false, None, 0.0);
+        let nodes = content(
+            PANEL_W_REF,
+            PANEL_H_REF,
+            top,
+            &playing(),
+            false,
+            None,
+            0.0,
+            1.0,
+        );
         let max_y = nodes
             .iter()
             .map(|n| n.rect().max_y())
@@ -539,7 +599,7 @@ mod tests {
             "[00:10.00] first line\n[00:30.00] second line\n[01:00.00] third line",
         );
         st.position = std::time::Duration::from_secs(20);
-        let mut nodes = content(PANEL_W_REF, PANEL_H_REF, top, &st, false, None, 0.0);
+        let mut nodes = content(PANEL_W_REF, PANEL_H_REF, top, &st, false, None, 0.0, 1.0);
         nodes.extend(lyrics(PANEL_W_REF, PANEL_H_REF, top, &st, None));
         let texts: Vec<&str> = nodes
             .iter()
@@ -602,7 +662,7 @@ mod tests {
             + crate::ui::TAB_H;
         let st = playing();
         let fill = |on: bool| {
-            content(PANEL_W_REF, PANEL_H_REF, top, &st, on, None, 0.0)
+            content(PANEL_W_REF, PANEL_H_REF, top, &st, on, None, 0.0, 1.0)
                 .iter()
                 .find_map(|n| match n {
                     Node::Bar { fill, .. } => Some(*fill),
@@ -632,6 +692,7 @@ mod tests {
                 false,
                 prev,
                 t,
+                1.0,
             )
             .into_iter()
             .filter_map(|n| match n {

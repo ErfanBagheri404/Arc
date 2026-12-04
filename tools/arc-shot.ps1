@@ -6,6 +6,7 @@
 #   ... -Wait 1500        extra settle time after the client rect stops changing
 # Overlay class is ArcOverlayWindow; DPI awareness must be set before any rect math.
 param(
+  [string]$Exe = 'target\release\arc.exe',
   [string]$Env = '',
   [string]$Out = 'arc_shot.png',
   [int]$Wait = 800,
@@ -14,6 +15,7 @@ param(
   [string]$Hover = '5,5',
   [string]$Crop = '',
   [int]$Zoom = 1,
+  [int]$PostWait = 900,
   [string]$Dir = "$PSScriptRoot\shots"
 )
 $ErrorActionPreference = 'Stop'
@@ -48,7 +50,7 @@ if (-not $Attach) {
     [Environment]::SetEnvironmentVariable($k, $v, 'Process')
   }
   # ponytail: no log redirection; add -RedirectStandardOutput here if a shot needs stderr.
-  Start-Process -FilePath (Join-Path (Split-Path $PSScriptRoot -Parent) 'target\debug\arc.exe') -WorkingDirectory (Split-Path $PSScriptRoot -Parent) | Out-Null
+  Start-Process -FilePath (Join-Path (Split-Path $PSScriptRoot -Parent) $Exe) -WorkingDirectory (Split-Path $PSScriptRoot -Parent) | Out-Null
   foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
 }
 
@@ -73,16 +75,19 @@ Start-Sleep -Milliseconds $Wait
 
 $r = Rect
 if ($Hover) { $hx, $hy = $Hover -split ','; [ArcShot]::SetCursorPos($r.X + [int]$hx, $r.Y + [int]$hy) | Out-Null; Start-Sleep -Milliseconds 600 }
-if ($Click) {
-  $cx, $cy = $Click -split ','
+
+# Several clicks: a collapsed pill must be expanded first, then the tile inside it.
+foreach ($c in ($Click -split ';' | Where-Object { $_ })) {
+  $cx, $cy = $c -split ','
   [ArcShot]::SetCursorPos($r.X + [int]$cx, $r.Y + [int]$cy) | Out-Null
   Start-Sleep -Milliseconds 200
   [ArcShot]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
   Start-Sleep -Milliseconds 40
   [ArcShot]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
-  Start-Sleep -Milliseconds 500
+  Start-Sleep -Milliseconds 700
   $r = Rect
 }
+if ($Click -and $PostWait -gt 0) { Start-Sleep -Milliseconds $PostWait; $r = Rect }
 
 # Grab the client area. PrintWindow(PW_RENDERFULLCONTENT) is the one that sees
 # the DirectComposition surface; CopyFromScreen captures whatever sits under the

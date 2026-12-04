@@ -546,9 +546,10 @@ fn encode_bmp(width: usize, height: usize, bgra: &[u8]) -> Result<Vec<u8>, Strin
         let start = out.len();
         out.reserve(row);
         for px in src.chunks_exact(4) {
-            out.push(px[2]);
-            out.push(px[1]);
+            // BMP stores BGR; the frame is BGRA, so drop alpha, keep order.
             out.push(px[0]);
+            out.push(px[1]);
+            out.push(px[2]);
         }
         out.resize(start + row, 0);
     }
@@ -656,35 +657,35 @@ mod tests {
 
     #[test]
     fn a_shot_is_a_24bit_bmp_written_bottom_up() {
-        // Two top-down BGRA pixels: red, then green.
+        // Two top-down BGRA pixels: blue, then green.
         let px = [255u8, 0, 0, 255, 0, 255, 0, 255];
         let bmp = encode_bmp(2, 1, &px).unwrap();
         assert_eq!(&bmp[0..2], b"BM");
         // Pixel data starts right after the 54-byte header.
         assert_eq!(u32::from_le_bytes(bmp[10..14].try_into().unwrap()), 54);
         assert_eq!(u16::from_le_bytes(bmp[28..30].try_into().unwrap()), 24);
-        // One row, left to right, BGR: red then green. Bottom-up flips the
+        // One row, left to right, BGR: blue then green. Bottom-up flips the
         // row order only, never the pixels inside a row — so the real test of
         // it needs two rows.
-        assert_eq!(&bmp[54..57], &[0, 0, 255]);
+        assert_eq!(&bmp[54..57], &[255, 0, 0]);
         assert_eq!(&bmp[57..60], &[0, 255, 0]);
         // 2x2: file row 0 is the image's bottom row, file row 1 the top.
         let px2: &[u8] = &[
-            255, 0, 0, 255, 0, 255, 0, 255, // y=0: red, green
-            0, 0, 255, 255, 255, 255, 255, 255, // y=1: blue, white
+            255, 0, 0, 255, 0, 255, 0, 255, // y=0: blue, green
+            0, 0, 255, 255, 255, 255, 255, 255, // y=1: red, white
         ];
         let bmp2 = encode_bmp(2, 2, px2).unwrap();
         // 2 px * 3 bytes = 6, padded to 8 per row.
         assert_eq!(
             &bmp2[54..60],
-            &[255, 0, 0, 255, 255, 255],
-            "file row 0: blue then white, BGR"
+            &[0, 0, 255, 255, 255, 255],
+            "file row 0: red then white, BGR"
         );
         assert_eq!(&bmp2[60..62], &[0, 0], "row padding");
         assert_eq!(
             &bmp2[62..68],
-            &[0, 0, 255, 0, 255, 0],
-            "file row 1: red then green, BGR"
+            &[255, 0, 0, 0, 255, 0],
+            "file row 1: blue then green, BGR"
         );
         // A frame that does not match its size is refused, not written.
         assert!(encode_bmp(2, 1, &px[..4]).is_err());

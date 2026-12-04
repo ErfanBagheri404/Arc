@@ -236,6 +236,15 @@ pub struct TimerRoll {
     pub t: f32,
 }
 
+/// Which picker the Home body shows. `Home` is the tiles/sliders face.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Sheet {
+    #[default]
+    Home,
+    Wifi,
+    Bt,
+}
+
 /// Tab strip and content state. Grows per phase.
 #[derive(Debug, Clone, Default)]
 pub struct ViewState {
@@ -303,6 +312,9 @@ pub struct ViewState {
     /// `art_prev` is `None` at rest; the app owns the spring.
     pub art_prev: Option<u64>,
     pub art_t: f32,
+    /// Cover scale, 0..1: the art grows while a track plays and settles back
+    /// when it pauses. The app owns the spring.
+    pub cover_t: f32,
     /// Tab-swap spring for Media's cover wash, 0..1. The app eases this toward
     /// 1 when Media opens and 0 when it closes, so the gradient joins and
     /// leaves with the tab instead of snapping. 0 everywhere else.
@@ -368,6 +380,19 @@ pub struct ViewState {
     pub wifi_scanning: bool,
     /// Rows from the last scan, best first, mirrored from `services::net`.
     pub wifi_aps: Vec<crate::services::net::Ap>,
+    /// The Bluetooth sheet is open over the Home tab; it shares the picker's
+    /// body slot with Wi-Fi and the two are never open together.
+    pub bt_open: bool,
+    /// Which sheet the Home body is drawn as. Retained while it closes, so
+    /// the fade-out still has rows to paint.
+    pub sheet: Sheet,
+    /// Sheet transition 0 (home) .. 1 (picker settled). Stepped by the app
+    /// thread; the draw path only reads it.
+    pub sheet_t: crate::core::anim::Spring,
+    /// A paired-device scan is in flight, mirrored from `services::net`.
+    pub bt_scanning: bool,
+    /// Paired devices, connected first, mirrored from `services::net`.
+    pub bt_devices: Vec<crate::services::net::BtDev>,
     /// Master output volume 0..=100, and whether output is muted.
     pub volume_pct: u8,
     pub muted: bool,
@@ -710,8 +735,7 @@ impl ViewState {
             return None;
         }
         // Tiles run pinned files first, then one tile per clipboard entry; the
-        // Send tile is one past all of them. The Camera tile's shape follows
-        // the live frame, so the hit test needs the same aspect the draw did.
+        // Send tile is one past all of them.
         shelf::click(
             self.island_width,
             row_band_top(),
@@ -719,7 +743,7 @@ impl ViewState {
             self.clip_entries.len(),
             x,
             y,
-            shelf::feed_aspect(self.camera_frame.as_ref().map(|f| &f[..])),
+            shelf::feed_aspect(self.camera_frame.as_deref().map(|v| &v[..])),
         )
     }
 
@@ -738,6 +762,16 @@ impl ViewState {
                 self.island_height,
                 top,
                 self.wifi_aps.len(),
+                x,
+                y,
+            );
+        }
+        if self.bt_open {
+            return control::bt_hit(
+                self.island_width,
+                self.island_height,
+                top,
+                self.bt_devices.len(),
                 x,
                 y,
             );
@@ -1072,6 +1106,23 @@ pub fn build(state: &ViewState) -> Frame {
             size: (fw, fh),
             scene,
         };
+    }
+
+    // 1a0. Media backdrop: the cover itself, blown up to the panel and blurred
+    //      hard, so the tab takes its colour from the artwork. It rides the
+    //      same open/tab springs as the wash and sits under everything.
+    if let Some(handle) = state.media.art {
+        let k = open * state.media_bg_t;
+        if k > 0.001 {
+            scene.push(Node::Image {
+                rect: frame,
+                radii: body_radii,
+                handle: crate::core::scene::ImageHandle(handle),
+                cover: true,
+                blur: 32.0,
+                opacity: 0.55 * k,
+            });
+        }
     }
 
     // 1a. Media depth: a light cover wash from the top of the panel to clear
@@ -1482,6 +1533,7 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
             state.accent_progress,
             state.art_prev,
             state.art_t,
+            state.cover_t,
         );
         out.extend(media::lyrics(
             fw,
@@ -1593,8 +1645,8 @@ struct BatteryPill {
     /// charge, where the remaining level is still shown as a fill.
     track: Rgba,
     text: Rgba,
-    /// Atoll's statusSymbol over the fill: `Some("battery-bolt")` while charging,
-    /// `Some("plug")` on AC without charging, `None` on battery.
+    /// Atoll's statusSymbol over the fill: `Some("battery-bolt")` on AC
+    /// (charging or not), `None` on battery.
     glyph: Option<&'static str>,
     glyph_color: Rgba,
 }
@@ -1612,10 +1664,13 @@ fn battery_pill(p: &Power) -> BatteryPill {
         (BATTERY_YELLOW, Rgba::BLACK, None, Rgba::BLACK)
     } else if low {
         (BATTERY_RED, BATTERY_WHITE, None, BATTERY_WHITE)
-    } else if p.charging {
-        (BATTERY_GREEN, BATTERY_WHITE, Some("battery-bolt"), BATTERY_WHITE)
-    } else if p.plugged {
-        (BATTERY_GREEN, BATTERY_WHITE, Some("plug"), BATTERY_WHITE)
+    } else if p.charging || p.plugged {
+        (
+            BATTERY_GREEN,
+            BATTERY_WHITE,
+            Some("battery-bolt"),
+            BATTERY_WHITE,
+        )
     } else if pct == 100 {
         (BATTERY_GREEN, BATTERY_WHITE, None, BATTERY_WHITE)
     } else {
@@ -1652,11 +1707,12 @@ mod battery_pill_tests {
         assert_eq!(c.text, BATTERY_WHITE);
         assert_eq!(c.glyph, Some("battery-bolt"));
         assert_eq!(c.glyph_color, BATTERY_WHITE);
-        // Plugged, not charging: green body, white figures, plug.
+        // Plugged, not charging: same green body, white figures and bolt —
+        // one AC look, so the pill never changes between charging and topped up.
         let a = battery_pill(&p(90, true, false, false));
         assert_eq!(a.color, BATTERY_GREEN);
         assert_eq!(a.text, BATTERY_WHITE);
-        assert_eq!(a.glyph, Some("plug"));
+        assert_eq!(a.glyph, Some("battery-bolt"));
         // Healthy on battery: solid white body, black figures, no symbol.
         let n = battery_pill(&p(50, false, false, false));
         assert_eq!(n.color, BATTERY_WHITE);
@@ -1762,7 +1818,7 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
         });
     }
 
-    // Right: pill battery with the level inside (+ a bolt while charging),
+    // Right: pill battery with the level inside (+ a bolt on AC),
     // then the corner controls. Hidden entirely on a battery-less box.
     if let Some(p) = &state.power {
         if let Some(pct) = p.percent {
@@ -1854,6 +1910,14 @@ pub enum ControlHit {
     WifiScan,
     /// Back chevron that closes the picker.
     WifiBack,
+    /// One paired device in the open Bluetooth sheet.
+    BtRow(usize),
+    /// Rescan glyph in the Bluetooth sheet header.
+    BtScan,
+    /// Back chevron that closes the Bluetooth sheet.
+    BtBack,
+    /// The radio toggle, row 0 of the Bluetooth sheet.
+    BtPower,
     /// One of the six circular Home buttons.
     Circle(usize),
     Slider(usize, f32),

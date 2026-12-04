@@ -1464,8 +1464,17 @@ impl Renderer {
             };
             return;
         };
+        // Concave top ears flare outside `rect`, so a mask layer bounded by
+        // `rect` clipped them off: the wings stayed unpainted while a gradient
+        // fill (no layer) covered them. Widen the layer to the ear tips.
+        let (_, _, _, _, wl, wr) = notch_metrics(&rect, radii);
         let parameters = D2D1_LAYER_PARAMETERS {
-            contentBounds: to_rect(rect),
+            contentBounds: to_rect(Rect {
+                x: rect.x - wl,
+                y: rect.y,
+                w: rect.w + wl + wr,
+                h: rect.h,
+            }),
             geometricMask: std::mem::ManuallyDrop::new(path.cast::<ID2D1Geometry>().ok()),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Matrix3x2::identity(),

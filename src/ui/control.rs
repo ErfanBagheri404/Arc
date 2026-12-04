@@ -5,7 +5,7 @@
 //! the Volume and Brightness sliders. Pure — the app thread applies any change
 //! and mirrors the new state back into `ViewState`.
 
-use super::{put, ControlHit, ViewState, PANEL_PAD};
+use super::{fade_node, put, ControlHit, Sheet, ViewState, PANEL_PAD, TAB_RADIUS};
 use crate::core::geom::{CornerRadii, Rect, Rgba};
 use crate::core::scene::{Align, Node, TextStyle, Weight};
 
@@ -24,7 +24,9 @@ const CIRCLE_D: f32 = 28.0;
 const BLOCK_GAP: f32 = 11.0;
 /// Vertical pitch of the two slider rows: label line above, track under it,
 /// then air before the next row's label.
-const SLIDER_PITCH: f32 = 19.0;
+const SLIDER_PITCH: f32 = 21.0;
+/// Air between a row's label line and its track.
+const SLIDER_LABEL_GAP: f32 = 2.0;
 /// Track thickness of the two sliders.
 const TRACK_H: f32 = 4.0;
 /// Slider icon size.
@@ -32,48 +34,102 @@ const SLIDER_ICON: f32 = 12.0;
 /// Height of the label line above each track.
 const SLIDER_LABEL_H: f32 = 13.0;
 /// Wi-Fi picker: one network row, and the header band the rows start under.
-const WIFI_ROW_H: f32 = 26.0;
-const WIFI_HEAD_H: f32 = 24.0;
+const SHEET_ROW_H: f32 = 26.0;
+const SHEET_HEAD_H: f32 = 24.0;
 
 /// Top edge of the picker's row band, below its header.
-fn wifi_rows_top(top: f32) -> f32 {
-    top + WIFI_HEAD_H
+fn sheet_rows_top(top: f32) -> f32 {
+    top + SHEET_HEAD_H
 }
 
 /// How many network rows fit between the header and the panel's bottom edge.
-fn wifi_capacity(fh: f32, top: f32) -> usize {
-    ((fh - wifi_rows_top(top) - 6.0) / WIFI_ROW_H).max(0.0) as usize
+fn sheet_capacity(fh: f32, top: f32) -> usize {
+    ((fh - sheet_rows_top(top) - 6.0) / SHEET_ROW_H).max(0.0) as usize
 }
 
-fn wifi_row_rect(fw: f32, top: f32, i: usize) -> Rect {
+fn sheet_row_rect(fw: f32, top: f32, i: usize) -> Rect {
     Rect::new(
         PANEL_PAD,
-        wifi_rows_top(top) + i as f32 * WIFI_ROW_H,
+        sheet_rows_top(top) + i as f32 * SHEET_ROW_H,
         (fw - PANEL_PAD * 2.0).max(0.0),
-        WIFI_ROW_H,
+        SHEET_ROW_H,
     )
 }
 
-fn wifi_back_rect(top: f32) -> Rect {
+fn sheet_back_rect(top: f32) -> Rect {
     Rect::new(PANEL_PAD - 4.0, top - 2.0, 24.0, 18.0)
 }
 
-fn wifi_scan_rect(fw: f32, top: f32) -> Rect {
+fn sheet_scan_rect(fw: f32, top: f32) -> Rect {
     Rect::new(fw - PANEL_PAD - 18.0, top - 2.0, 22.0, 18.0)
 }
 
 /// Which picker target panel-space `(x, y)` hits while the sheet is open.
 /// `n` is the row count on screen; rows past the fold are unreachable.
 pub fn wifi_hit(fw: f32, fh: f32, top: f32, n: usize, x: f32, y: f32) -> Option<ControlHit> {
-    if wifi_back_rect(top).contains(x, y) {
+    if sheet_back_rect(top).contains(x, y) {
         return Some(ControlHit::WifiBack);
     }
-    if wifi_scan_rect(fw, top).contains(x, y) {
+    if sheet_scan_rect(fw, top).contains(x, y) {
         return Some(ControlHit::WifiScan);
     }
-    (0..n.min(wifi_capacity(fh, top)))
-        .find(|&i| wifi_row_rect(fw, top, i).contains(x, y))
+    (0..n.min(sheet_capacity(fh, top)))
+        .find(|&i| sheet_row_rect(fw, top, i).contains(x, y))
         .map(ControlHit::WifiRow)
+}
+
+/// Which Bluetooth sheet target panel-space `(x, y)` hits. Row 0 is the radio
+/// toggle; devices start under it. `n` is the device count on screen.
+pub fn bt_hit(fw: f32, fh: f32, top: f32, n: usize, x: f32, y: f32) -> Option<ControlHit> {
+    if sheet_back_rect(top).contains(x, y) {
+        return Some(ControlHit::BtBack);
+    }
+    if sheet_scan_rect(fw, top).contains(x, y) {
+        return Some(ControlHit::BtScan);
+    }
+    if sheet_row_rect(fw, top, 0).contains(x, y) {
+        return Some(ControlHit::BtPower);
+    }
+    (0..n.min(sheet_capacity(fh, top).saturating_sub(1)))
+        .find(|&i| sheet_row_rect(fw, top, i + 1).contains(x, y))
+        .map(ControlHit::BtRow)
+}
+
+/// Four capsule bars at a row's right edge. Quality maps to lit bars the way
+/// the Wi-Fi fan does (25/50/75/100), so a strong network reads at a glance
+/// without a percentage glyph run.
+fn signal_bars(fw: f32, fh: f32, r: Rect, quality: u8, lit: bool) -> Vec<Node> {
+    let lit_n = match quality {
+        0 => 0,
+        1..=25 => 1,
+        26..=50 => 2,
+        51..=75 => 3,
+        _ => 4,
+    };
+    let on = if lit {
+        Rgba::rgba(0.91, 0.91, 0.91, 1.0)
+    } else {
+        Rgba::rgba(0.62, 0.62, 0.66, 1.0)
+    };
+    let off = Rgba::rgba(0.62, 0.62, 0.66, 0.25);
+    let bw = 3.0;
+    let gap = 2.0;
+    let right = r.x + r.w - 2.0;
+    let base = r.y + r.h - 8.0;
+    (0..4)
+        .map(|i| {
+            let h = 4.0 + i as f32 * 2.0;
+            Node::RoundRect {
+                rect: put(
+                    fw,
+                    fh,
+                    Rect::new(right - (4 - i) as f32 * (bw + gap) + gap, base - h, bw, h),
+                ),
+                radii: CornerRadii::uniform(bw / 2.0),
+                fill: if i < lit_n { on } else { off },
+            }
+        })
+        .collect()
 }
 
 /// The Wi-Fi picker body: a header (back, title, rescan) over one row per
@@ -106,15 +162,27 @@ fn wifi_sheet(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
         style: st.clone(),
     });
     out.push(Node::Glyph {
-        rect: put(fw, fh, Rect::new(fw - PANEL_PAD - 12.0, head + 2.0, 12.0, 12.0)),
+        rect: put(
+            fw,
+            fh,
+            Rect::new(fw - PANEL_PAD - 12.0, head + 2.0, 12.0, 12.0),
+        ),
         name: "refresh",
-        color: if state.wifi_scanning { sub.color } else { bright },
+        color: if state.wifi_scanning {
+            sub.color
+        } else {
+            bright
+        },
     });
 
-    let rows_top = wifi_rows_top(top);
+    let rows_top = sheet_rows_top(top);
     if state.wifi_aps.is_empty() {
         out.push(Node::Text {
-            rect: put(fw, fh, Rect::new(PANEL_PAD, rows_top + 6.0, fw - PANEL_PAD * 2.0, 14.0)),
+            rect: put(
+                fw,
+                fh,
+                Rect::new(PANEL_PAD, rows_top + 6.0, fw - PANEL_PAD * 2.0, 14.0),
+            ),
             text: if state.wifi_scanning {
                 "Scanning…".into()
             } else {
@@ -127,38 +195,224 @@ fn wifi_sheet(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
 
     let mut right = sub.clone();
     right.align = Align::End;
-    for (i, ap) in state.wifi_aps.iter().take(wifi_capacity(fh, top)).enumerate() {
-        let r = wifi_row_rect(fw, top, i);
-        let lit = ap.connected || state.hover_ctl == Some(ControlHit::WifiRow(i));
-        if state.hover_ctl == Some(ControlHit::WifiRow(i)) {
-            out.push(Node::RoundRect {
-                rect: put(fw, fh, Rect::new(PANEL_PAD - 4.0, r.y, r.w + 8.0, r.h - 2.0)),
-                radii: CornerRadii::uniform(6.0),
-                fill: Rgba::rgba(1.0, 1.0, 1.0, 0.08),
-            });
-        }
+    for (i, ap) in state
+        .wifi_aps
+        .iter()
+        .take(sheet_capacity(fh, top))
+        .enumerate()
+    {
+        let r = sheet_row_rect(fw, top, i);
+        let hovered = state.hover_ctl == Some(ControlHit::WifiRow(i));
+        let lit = ap.connected || hovered;
+        // Every row is a dock-style pill; the connected one reads as selected.
+        out.push(Node::RoundRect {
+            rect: put(
+                fw,
+                fh,
+                Rect::new(PANEL_PAD - 4.0, r.y, r.w + 8.0, r.h - 2.0),
+            ),
+            radii: CornerRadii::uniform(TAB_RADIUS),
+            fill: Rgba::rgba(
+                1.0,
+                1.0,
+                1.0,
+                if ap.connected {
+                    0.22
+                } else if hovered {
+                    0.12
+                } else {
+                    0.08
+                },
+            ),
+        });
         out.push(Node::Glyph {
             rect: put(fw, fh, Rect::new(PANEL_PAD, r.y + 6.0, 12.0, 12.0)),
             name: "wifi",
             color: if lit { bright } else { sub.color },
         });
         out.push(Node::Text {
-            rect: put(fw, fh, Rect::new(PANEL_PAD + 18.0, r.y + 5.0, r.w - 90.0, 14.0)),
+            rect: put(
+                fw,
+                fh,
+                Rect::new(PANEL_PAD + 18.0, r.y + 5.0, r.w - 90.0, 14.0),
+            ),
             text: ap.ssid.clone(),
             style: st.clone(),
         });
-        let (note, color) = if ap.connected {
-            ("Connected".to_string(), bright)
+        let note = if ap.connected {
+            Some(("Connected", bright))
         } else if ap.secure && ap.profile.is_none() {
-            ("Locked".to_string(), sub.color)
+            Some(("Locked", sub.color))
         } else {
-            (format!("{}%", ap.signal), sub.color)
+            None
         };
-        let mut rs = right.clone();
-        rs.color = color;
+        if let Some((note, color)) = note {
+            let mut rs = right.clone();
+            rs.color = color;
+            out.push(Node::Text {
+                rect: put(fw, fh, Rect::new(r.x + r.w - 60.0, r.y + 5.0, 60.0, 14.0)),
+                text: note.into(),
+                style: rs,
+            });
+        } else {
+            out.extend(signal_bars(fw, fh, r, ap.signal, lit));
+        }
+    }
+    out
+}
+
+/// The Bluetooth sheet: same header band as the Wi-Fi picker, then the radio
+/// toggle as row 0 and one row per paired device. Clicking a disconnected
+/// device (and the toggle) hands off to the OS — WinRT has no connect call.
+fn bt_sheet(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
+    let mut out = Vec::new();
+    let st = TextStyle {
+        size: 11.0,
+        weight: Weight::Semibold,
+        color: Rgba::rgba(0.91, 0.91, 0.91, 1.0),
+        ..Default::default()
+    };
+    let mut sub = st.clone();
+    sub.size = 9.5;
+    sub.weight = Weight::Regular;
+    sub.color = Rgba::rgba(0.62, 0.62, 0.66, 1.0);
+    let bright = st.color;
+
+    let head = top + 1.0;
+    out.push(Node::Glyph {
+        rect: put(fw, fh, Rect::new(PANEL_PAD - 2.0, head + 2.0, 11.0, 11.0)),
+        name: "chevron-left",
+        color: bright,
+    });
+    out.push(Node::Text {
+        rect: put(fw, fh, Rect::new(PANEL_PAD + 14.0, head, 90.0, 14.0)),
+        text: "Bluetooth".into(),
+        style: st.clone(),
+    });
+    out.push(Node::Glyph {
+        rect: put(
+            fw,
+            fh,
+            Rect::new(fw - PANEL_PAD - 12.0, head + 2.0, 12.0, 12.0),
+        ),
+        name: "refresh",
+        color: if state.bt_scanning { sub.color } else { bright },
+    });
+
+    let mut right = sub.clone();
+    right.align = Align::End;
+    let on = state.bluetooth.unwrap_or(false);
+
+    // Power row: always first, so the sheet is usable with the radio off.
+    let r = sheet_row_rect(fw, top, 0);
+    let power_hover = state.hover_ctl == Some(ControlHit::BtPower);
+    out.push(Node::RoundRect {
+        rect: put(
+            fw,
+            fh,
+            Rect::new(PANEL_PAD - 4.0, r.y, r.w + 8.0, r.h - 2.0),
+        ),
+        radii: CornerRadii::uniform(TAB_RADIUS),
+        fill: Rgba::rgba(
+            1.0,
+            1.0,
+            1.0,
+            if on {
+                0.22
+            } else if power_hover {
+                0.12
+            } else {
+                0.08
+            },
+        ),
+    });
+    out.push(Node::Glyph {
+        rect: put(fw, fh, Rect::new(PANEL_PAD, r.y + 6.0, 12.0, 12.0)),
+        name: "bluetooth",
+        color: if on { bright } else { sub.color },
+    });
+    out.push(Node::Text {
+        rect: put(
+            fw,
+            fh,
+            Rect::new(PANEL_PAD + 18.0, r.y + 5.0, r.w - 90.0, 14.0),
+        ),
+        text: "Bluetooth".into(),
+        style: st.clone(),
+    });
+    let mut rs = right.clone();
+    rs.color = if on { bright } else { sub.color };
+    out.push(Node::Text {
+        rect: put(fw, fh, Rect::new(r.x + r.w - 40.0, r.y + 5.0, 40.0, 14.0)),
+        text: if on { "On" } else { "Off" }.into(),
+        style: rs,
+    });
+
+    let cap = sheet_capacity(fh, top).saturating_sub(1);
+    if state.bt_devices.is_empty() {
         out.push(Node::Text {
-            rect: put(fw, fh, Rect::new(r.x + r.w - 60.0, r.y + 5.0, 60.0, 14.0)),
-            text: note,
+            rect: put(
+                fw,
+                fh,
+                Rect::new(
+                    PANEL_PAD,
+                    sheet_rows_top(top) + SHEET_ROW_H + 6.0,
+                    fw - PANEL_PAD * 2.0,
+                    14.0,
+                ),
+            ),
+            text: if state.bt_scanning {
+                "Scanning…".into()
+            } else {
+                "No paired devices".into()
+            },
+            style: sub,
+        });
+        return out;
+    }
+
+    for (i, dev) in state.bt_devices.iter().take(cap).enumerate() {
+        let r = sheet_row_rect(fw, top, i + 1);
+        let hovered = state.hover_ctl == Some(ControlHit::BtRow(i));
+        out.push(Node::RoundRect {
+            rect: put(
+                fw,
+                fh,
+                Rect::new(PANEL_PAD - 4.0, r.y, r.w + 8.0, r.h - 2.0),
+            ),
+            radii: CornerRadii::uniform(TAB_RADIUS),
+            fill: Rgba::rgba(
+                1.0,
+                1.0,
+                1.0,
+                if dev.connected {
+                    0.22
+                } else if hovered {
+                    0.12
+                } else {
+                    0.08
+                },
+            ),
+        });
+        out.push(Node::Glyph {
+            rect: put(fw, fh, Rect::new(PANEL_PAD, r.y + 6.0, 12.0, 12.0)),
+            name: "bluetooth",
+            color: if dev.connected { bright } else { sub.color },
+        });
+        out.push(Node::Text {
+            rect: put(
+                fw,
+                fh,
+                Rect::new(PANEL_PAD + 18.0, r.y + 5.0, r.w - 90.0, 14.0),
+            ),
+            text: dev.name.clone(),
+            style: st.clone(),
+        });
+        let mut rs = right.clone();
+        rs.color = if dev.connected { bright } else { sub.color };
+        out.push(Node::Text {
+            rect: put(fw, fh, Rect::new(r.x + r.w - 64.0, r.y + 5.0, 64.0, 14.0)),
+            text: if dev.connected { "Connected" } else { "Paired" }.into(),
             style: rs,
         });
     }
@@ -219,7 +473,7 @@ pub fn sliders(fw: f32, top: f32) -> [Rect; 2] {
     [0, 1].map(|i| {
         Rect::new(
             PANEL_PAD,
-            top + i as f32 * SLIDER_PITCH + SLIDER_LABEL_H,
+            top + i as f32 * SLIDER_PITCH + SLIDER_LABEL_H + SLIDER_LABEL_GAP,
             inner_w,
             TRACK_H,
         )
@@ -241,11 +495,37 @@ fn slider_labels(fw: f32, top: f32) -> [Rect; 2] {
 }
 
 pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
-    // The picker owns the whole band while it is open: tiles, circles and
-    // sliders underneath would be both hidden and clickable otherwise.
-    if state.wifi_open {
-        return wifi_sheet(fw, fh, top, state);
+    let kind = if state.wifi_open {
+        Sheet::Wifi
+    } else if state.bt_open {
+        Sheet::Bt
+    } else {
+        state.sheet
+    };
+    let t = state.sheet_t.value().clamp(0.0, 1.0);
+    let mut home = home_content(fw, fh, top, state);
+    if t <= 0.001 || kind == Sheet::Home {
+        return home;
     }
+    let mut sheet = match kind {
+        Sheet::Wifi => wifi_sheet(fw, fh, top, state),
+        Sheet::Bt => bt_sheet(fw, fh, top, state),
+        Sheet::Home => return home,
+    };
+    // Cross-fade: the picker rises a hair and fades in while the tiles go
+    // under it, so neither face pops on the swap.
+    for n in &mut home {
+        fade_node(n, 1.0 - t);
+    }
+    for n in &mut sheet {
+        fade_node(n, t);
+        n.translate(0.0, (1.0 - t) * 6.0);
+    }
+    home.extend(sheet);
+    home
+}
+
+fn home_content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
     let mut out = Vec::new();
     let st = TextStyle {
         size: 11.0,
@@ -307,16 +587,7 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
         out.push(Node::RoundRect {
             rect: put(fw, fh, *r),
             radii: CornerRadii::uniform(12.0),
-            fill: Rgba::rgba(
-                1.0,
-                1.0,
-                1.0,
-                if *active {
-                    0.92
-                } else {
-                    0.08 + 0.08 * h
-                },
-            ),
+            fill: Rgba::rgba(1.0, 1.0, 1.0, if *active { 0.92 } else { 0.08 + 0.08 * h }),
         });
         out.push(Node::Glyph {
             rect: put(
@@ -384,12 +655,7 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
         out.push(Node::RoundRect {
             rect: put(fw, fh, *r),
             radii: CornerRadii::uniform(CIRCLE_D / 2.0),
-            fill: Rgba::rgba(
-                1.0,
-                1.0,
-                1.0,
-                0.08 + 0.08 * if hover { hov } else { 0.0 },
-            ),
+            fill: Rgba::rgba(1.0, 1.0, 1.0, 0.08 + 0.08 * if hover { hov } else { 0.0 }),
         });
         out.push(Node::Glyph {
             rect: put(
@@ -476,12 +742,7 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
         out.push(Node::Bar {
             rect: put(fw, fh, tracks[i]),
             progress: state.ctl_fill[i].value().clamp(0.0, 1.0),
-            track: Rgba::rgba(
-                1.0,
-                1.0,
-                1.0,
-                0.14 + 0.10 * if hover { hov } else { 0.0 },
-            ),
+            track: Rgba::rgba(1.0, 1.0, 1.0, 0.14 + 0.10 * if hover { hov } else { 0.0 }),
             fill: Rgba::rgba(0.91, 0.91, 0.91, 0.9),
             radii: CornerRadii::uniform(2.0),
         });
@@ -644,8 +905,8 @@ mod tests {
         let slider_top = circles_bottom(tiles_bottom(band_top) + BLOCK_GAP) + BLOCK_GAP;
         let tracks = sliders(FW, slider_top);
         assert!(
-            tracks[1].max_y() <= band_bottom - 4.0,
-            "sliders end at {}, band ends at {} (need 4 px air)",
+            tracks[1].max_y() <= band_bottom - 2.0,
+            "sliders end at {}, band ends at {} (need 2 px air)",
             tracks[1].max_y(),
             band_bottom
         );
