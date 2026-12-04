@@ -20,14 +20,14 @@ use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
     D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
-    D2D_RECT_F,
+    D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1DeviceContext,
-    ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1Layer, ID2D1LinearGradientBrush,
-    ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink, ID2D1Image, ID2D1Layer,
+    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DEVICE_CONTEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP,
@@ -247,6 +247,55 @@ fn outline_steps(rect: &Rect, radii: CornerRadii) -> Vec<OutlineStep> {
     }
     steps.push(OutlineStep::End);
     steps
+}
+
+/// Shrink a shape toward its own interior by `by`. Rounded corners lose the same
+/// radius they move in, so a band offset off the edge keeps following small
+/// arcs instead of cutting the corner square. Negative radii (notch ears) lose
+/// wing depth the same way.
+fn inset_squircle(rect: Rect, radii: CornerRadii, by: f32) -> Option<(Rect, CornerRadii)> {
+    let inset = Rect::new(
+        rect.x + by,
+        rect.y + by,
+        rect.w - by * 2.0,
+        rect.h - by * 2.0,
+    );
+    if inset.w <= 0.0 || inset.h <= 0.0 {
+        return None;
+    }
+    let inward = |r: f32| {
+        if r < 0.0 {
+            (r + by).min(0.0)
+        } else {
+            (r - by).max(0.0)
+        }
+    };
+    let shrunk = CornerRadii {
+        top_left: inward(radii.top_left),
+        top_right: inward(radii.top_right),
+        bottom_right: inward(radii.bottom_right),
+        bottom_left: inward(radii.bottom_left),
+    };
+    Some((inset, shrunk.clamped(inset.w, inset.h)))
+}
+
+fn push_outline(sink: &ID2D1GeometrySink, rect: Rect, radii: CornerRadii) {
+    for step in outline_steps(&rect, radii) {
+        match step {
+            OutlineStep::Begin(p) => unsafe {
+                sink.BeginFigure(point(p), D2D1_FIGURE_BEGIN_FILLED)
+            },
+            OutlineStep::Line(p) => unsafe { sink.AddLine(point(p)) },
+            OutlineStep::Bezier(c1, c2, to) => unsafe {
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: point(c1),
+                    point2: point(c2),
+                    point3: point(to),
+                })
+            },
+            OutlineStep::End => unsafe { sink.EndFigure(D2D1_FIGURE_END_CLOSED) },
+        }
+    }
 }
 
 /// Names the failing chain step in the log. A silent `Err` here means an invisible
@@ -1043,6 +1092,34 @@ impl Renderer {
         Some(path)
     }
 
+    /// A band `[outer, inner]` px inside the edge, built as two nested squircle
+    /// outlines filled even-odd. Unlike a centered stroke, both contours carry
+    /// the edge's own corner radii inward, so the glow follows a 2 px top arc
+    /// just as closely as a 16 px capsule end.
+    fn squircle_band_geometry(
+        &mut self,
+        rect: Rect,
+        radii: CornerRadii,
+        outer: f32,
+        inner: f32,
+    ) -> Option<ID2D1PathGeometry> {
+        let (outer_rect, outer_radii) = inset_squircle(rect, radii, outer)?;
+        let (inner_rect, inner_radii) = inset_squircle(rect, radii, inner)?;
+        let path = self.new_geometry()?;
+        let Ok(sink) = (unsafe { path.Open() }) else {
+            return None;
+        };
+        unsafe {
+            sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+        }
+        push_outline(&sink, outer_rect, outer_radii);
+        push_outline(&sink, inner_rect, inner_radii);
+        if unsafe { sink.Close() }.is_err() {
+            return None;
+        }
+        Some(path)
+    }
+
     fn fill_squircle(
         &mut self,
         target: &ID2D1RenderTarget,
@@ -1149,9 +1226,9 @@ impl Renderer {
     }
 
     /// Sentient's pill light: a gradient ring on the silhouette with a halo
-    /// blooming inward from it. Both are the same gradient stroke masked by the
-    /// body, so the light stays inside the capsule and the bloom fades into the
-    /// dark bed behind the words instead of spilling onto the desktop.
+    /// blooming inward from it. Both are bands inset from the same squircle, so
+    /// the light follows each corner's own radius inward instead of a centered
+    /// stroke whose width squares off arcs smaller than half the stroke.
     fn fill_edge_gradient(
         &mut self,
         target: &ID2D1RenderTarget,
@@ -1171,9 +1248,6 @@ impl Renderer {
         let Some(brush) = self.gradient_brush(target, rect, angle, colors) else {
             return;
         };
-        let Some(outline) = self.squircle_geometry(rect, radii, 1) else {
-            return;
-        };
         let Ok(layer) = (unsafe { target.CreateLayer(None) }) else {
             return;
         };
@@ -1189,26 +1263,33 @@ impl Renderer {
             opacityBrush: std::mem::ManuallyDrop::new(None),
             layerOptions: D2D1_LAYER_OPTIONS_NONE,
         };
+        // Halo profile: immediate ring, then four dimmer bands matching the old
+        // stacked-stroke falloff. The last band is clamped to the pill's half
+        // height so thin rows keep a valid inner contour.
+        let ring = (thickness * 2.2).clamp(1.6, 5.0) * 0.5;
+        let limit = (rect.w * 0.5).min(rect.h * 0.5) - 0.5;
+        let reach = (thickness * 4.0 + 2.0).min(limit).max(ring + 0.01);
+        let bands = [
+            (ring.min(reach), 0.95),
+            ((thickness * 1.1 + 0.75).min(reach), 0.47),
+            ((thickness * 1.8 + 1.0).min(reach), 0.32),
+            ((thickness * 2.75 + 1.5).min(reach), 0.19),
+            (reach, 0.08),
+        ];
         unsafe {
             target.PushLayer(&parameters, &layer);
-            // Halo: stacked wide strokes inside the edge, dimming as they widen.
-            for (width, alpha) in [
-                (thickness * 8.0 + 4.0, 0.08),
-                (thickness * 5.5 + 3.0, 0.12),
-                (thickness * 3.6 + 2.0, 0.16),
-                (thickness * 2.2 + 1.5, 0.22),
-            ] {
+            let mut outer = 0.0;
+            for (inner, alpha) in bands {
+                if inner <= outer {
+                    continue;
+                }
+                let Some(band) = self.squircle_band_geometry(rect, radii, outer, inner) else {
+                    continue;
+                };
                 brush.SetOpacity(alpha);
-                target.DrawGeometry(&outline, &brush, width, self.stroke_style.as_ref());
+                target.FillGeometry(&band, &brush, None);
+                outer = inner;
             }
-            // Ring: the core stroke's inner half, sitting on the silhouette.
-            brush.SetOpacity(0.95);
-            target.DrawGeometry(
-                &outline,
-                &brush,
-                (thickness * 2.2).clamp(1.6, 5.0),
-                self.stroke_style.as_ref(),
-            );
             target.PopLayer();
         }
     }
