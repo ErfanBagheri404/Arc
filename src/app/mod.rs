@@ -1597,6 +1597,12 @@ pub fn run() -> std::process::ExitCode {
                                 view.wifi_scanning = true;
                                 crate::services::net::wifi_scan_now();
                             }
+                            ui::ControlHit::WifiPower => {
+                                let next = !view.wifi.unwrap_or(false);
+                                if crate::services::net::set_wifi(next).is_some() {
+                                    view.wifi = Some(next);
+                                }
+                            }
                             ui::ControlHit::WifiBack => view.wifi_open = false,
                             ui::ControlHit::BtRow(_) => {
                                 // WinRT has no connect call for an already
@@ -2360,7 +2366,8 @@ pub fn run() -> std::process::ExitCode {
             last_net = now;
             // WinRT Bluetooth probe only while the Home tab can show it.
             STAGE.store(23, std::sync::atomic::Ordering::Relaxed);
-            let net_state = net::sample(view.active_tab == ui::HOME_TAB);
+            let net_state =
+                net::sample(view.active_tab == ui::HOME_TAB || view.wifi_open || view.bt_open);
             STAGE.store(24, std::sync::atomic::Ordering::Relaxed);
             let mut armed = net_hud(&net_state, &mut last_net_state, now, &mut hud);
             // The SSID is not just a HUD: the Home tab shows it standing, and
@@ -2912,10 +2919,16 @@ pub fn run() -> std::process::ExitCode {
             view.sheet_t.snap(0.0);
         }
         view.sheet_t.set_target(if sheet_open { 1.0 } else { 0.0 });
+        view.wifi_t
+            .set_target(view.wifi.unwrap_or(false) as u8 as f32);
+        view.bt_t
+            .set_target(view.bluetooth.unwrap_or(false) as u8 as f32);
         let ctl_busy = view.ctl_hover.step(dtf)
             | view.ctl_fill[0].step(dtf)
             | view.ctl_fill[1].step(dtf)
-            | view.sheet_t.step(dtf);
+            | view.sheet_t.step(dtf)
+            | view.wifi_t.step(dtf)
+            | view.bt_t.step(dtf);
         STAGE.store(17, std::sync::atomic::Ordering::Relaxed);
         let morph_dt = if hover_changed { 0.0 } else { dt.as_secs_f32() };
         let animating = state.step_dt(morph_dt)

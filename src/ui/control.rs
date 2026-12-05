@@ -55,8 +55,61 @@ fn sheet_back_rect(top: f32) -> Rect {
     Rect::new(PANEL_PAD - 4.0, top - 2.0, 24.0, 18.0)
 }
 
+/// Rescan glyph, 8 px left of the power switch and on the header's centre line.
+fn sheet_refresh_rect(fw: f32, top: f32) -> Rect {
+    let power = sheet_power_rect(fw, top);
+    Rect::new(power.x - 20.0, top + 2.0, 12.0, 12.0)
+}
+
 fn sheet_scan_rect(fw: f32, top: f32) -> Rect {
-    Rect::new(fw - PANEL_PAD - 18.0, top - 2.0, 22.0, 18.0)
+    let icon = sheet_refresh_rect(fw, top);
+    Rect::new(icon.x - 4.0, icon.y - 4.0, 20.0, 20.0)
+}
+
+/// Radio toggle pill in a sheet header: 26x14, flush at the right edge.
+fn sheet_power_rect(fw: f32, top: f32) -> Rect {
+    Rect::new(fw - PANEL_PAD - 26.0, top + 1.0, 26.0, 14.0)
+}
+
+/// Header on/off switch. `t` is the radio spring, 0 off to 1 on. The off
+/// state is a dark track with a thin outline so it stays visible against the
+/// dark sheet; on fills the track bright and drops the outline.
+fn radio_switch(fw: f32, fh: f32, top: f32, t: f32) -> Vec<Node> {
+    let r = sheet_power_rect(fw, top);
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let knob = 10.0;
+    vec![
+        Node::RoundRect {
+            rect: put(fw, fh, r),
+            radii: CornerRadii::uniform(7.0),
+            fill: Rgba::rgba(
+                0.58 + 0.42 * t,
+                0.58 + 0.42 * t,
+                0.58 + 0.42 * t,
+                0.80 + 0.08 * t,
+            ),
+        },
+        Node::EdgeGradient {
+            rect: put(fw, fh, r),
+            radii: CornerRadii::uniform(7.0),
+            thickness: 1.0,
+            angle: 0.0,
+            colors: vec![
+                Rgba::rgba(1.0, 1.0, 1.0, 0.50 * inv),
+                Rgba::rgba(1.0, 1.0, 1.0, 0.50 * inv),
+            ],
+        },
+        Node::RoundRect {
+            rect: put(
+                fw,
+                fh,
+                Rect::new(r.x + 2.0 + 12.0 * t, r.y + 2.0, knob, knob),
+            ),
+            radii: CornerRadii::uniform(knob * 0.5),
+            fill: Rgba::rgba(0.2 + 0.8 * inv, 0.2 + 0.8 * inv, 0.2 + 0.8 * inv, 1.0),
+        },
+    ]
 }
 
 /// Which picker target panel-space `(x, y)` hits while the sheet is open.
@@ -68,13 +121,17 @@ pub fn wifi_hit(fw: f32, fh: f32, top: f32, n: usize, x: f32, y: f32) -> Option<
     if sheet_scan_rect(fw, top).contains(x, y) {
         return Some(ControlHit::WifiScan);
     }
+    if sheet_power_rect(fw, top).contains(x, y) {
+        return Some(ControlHit::WifiPower);
+    }
     (0..n.min(sheet_capacity(fh, top)))
         .find(|&i| sheet_row_rect(fw, top, i).contains(x, y))
         .map(ControlHit::WifiRow)
 }
 
-/// Which Bluetooth sheet target panel-space `(x, y)` hits. Row 0 is the radio
-/// toggle; devices start under it. `n` is the device count on screen.
+/// Which Bluetooth sheet target panel-space `(x, y)` hits. Devices start at
+/// row 0; the radio switch lives in the header. `n` is the device count on
+/// screen.
 pub fn bt_hit(fw: f32, fh: f32, top: f32, n: usize, x: f32, y: f32) -> Option<ControlHit> {
     if sheet_back_rect(top).contains(x, y) {
         return Some(ControlHit::BtBack);
@@ -82,11 +139,11 @@ pub fn bt_hit(fw: f32, fh: f32, top: f32, n: usize, x: f32, y: f32) -> Option<Co
     if sheet_scan_rect(fw, top).contains(x, y) {
         return Some(ControlHit::BtScan);
     }
-    if sheet_row_rect(fw, top, 0).contains(x, y) {
+    if sheet_power_rect(fw, top).contains(x, y) {
         return Some(ControlHit::BtPower);
     }
-    (0..n.min(sheet_capacity(fh, top).saturating_sub(1)))
-        .find(|&i| sheet_row_rect(fw, top, i + 1).contains(x, y))
+    (0..n.min(sheet_capacity(fh, top)))
+        .find(|&i| sheet_row_rect(fw, top, i).contains(x, y))
         .map(ControlHit::BtRow)
 }
 
@@ -157,11 +214,7 @@ fn wifi_sheet(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
         style: st.clone(),
     });
     out.push(Node::Glyph {
-        rect: put(
-            fw,
-            fh,
-            Rect::new(fw - PANEL_PAD - 12.0, head + 2.0, 12.0, 12.0),
-        ),
+        rect: put(fw, fh, sheet_refresh_rect(fw, top)),
         name: "refresh",
         color: if state.wifi_scanning {
             sub.color
@@ -169,6 +222,7 @@ fn wifi_sheet(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
             bright
         },
     });
+    out.extend(radio_switch(fw, fh, top, state.wifi_t.value()));
 
     let rows_top = sheet_rows_top(top);
     if state.wifi_aps.is_empty() {
@@ -234,31 +288,34 @@ fn wifi_sheet(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
             text: ap.ssid.clone(),
             style: st.clone(),
         });
-        let note = if ap.connected {
-            Some(("Connected", bright))
-        } else if ap.secure && ap.profile.is_none() {
-            Some(("Locked", sub.color))
-        } else {
-            None
-        };
-        if let Some((note, color)) = note {
+        if ap.connected {
             let mut rs = right.clone();
-            rs.color = color;
+            rs.color = bright;
             out.push(Node::Text {
                 rect: put(fw, fh, Rect::new(r.x + r.w - 60.0, r.y + 5.0, 60.0, 14.0)),
-                text: note.into(),
+                text: "Connected".into(),
                 style: rs,
             });
         } else {
-            out.extend(signal_bars(fw, fh, r, ap.signal, lit));
+            // A secure network with no saved profile shows a lock where the
+            // strength bars would sit: there is nothing to connect to yet.
+            if ap.secure && ap.profile.is_none() {
+                out.push(Node::Glyph {
+                    rect: put(fw, fh, Rect::new(r.x + r.w - 30.0, r.y + 7.0, 11.0, 11.0)),
+                    name: "lock",
+                    color: sub.color,
+                });
+            } else {
+                out.extend(signal_bars(fw, fh, r, ap.signal, lit));
+            }
         }
     }
     out
 }
 
-/// The Bluetooth sheet: same header band as the Wi-Fi picker, then the radio
-/// toggle as row 0 and one row per paired device. Clicking a disconnected
-/// device (and the toggle) hands off to the OS — WinRT has no connect call.
+/// The Bluetooth sheet: same header band as the Wi-Fi picker, then one row
+/// per paired device. Clicking a device hands off to the OS — WinRT has no
+/// connect call.
 fn bt_sheet(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
     let mut out = Vec::new();
     let st = TextStyle {
@@ -285,65 +342,16 @@ fn bt_sheet(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
         style: st.clone(),
     });
     out.push(Node::Glyph {
-        rect: put(
-            fw,
-            fh,
-            Rect::new(fw - PANEL_PAD - 12.0, head + 2.0, 12.0, 12.0),
-        ),
+        rect: put(fw, fh, sheet_refresh_rect(fw, top)),
         name: "refresh",
         color: if state.bt_scanning { sub.color } else { bright },
     });
+    out.extend(radio_switch(fw, fh, top, state.bt_t.value()));
 
     let mut right = sub.clone();
     right.align = Align::End;
-    let on = state.bluetooth.unwrap_or(false);
 
-    // Power row: always first, so the sheet is usable with the radio off.
-    let r = sheet_row_rect(fw, top, 0);
-    let power_hover = state.hover_ctl == Some(ControlHit::BtPower);
-    out.push(Node::RoundRect {
-        rect: put(
-            fw,
-            fh,
-            Rect::new(PANEL_PAD - 4.0, r.y, r.w + 8.0, r.h - 2.0),
-        ),
-        radii: CornerRadii::uniform(TAB_RADIUS),
-        fill: Rgba::rgba(
-            1.0,
-            1.0,
-            1.0,
-            if on {
-                0.22
-            } else if power_hover {
-                0.12
-            } else {
-                0.08
-            },
-        ),
-    });
-    out.push(Node::Glyph {
-        rect: put(fw, fh, Rect::new(PANEL_PAD, r.y + 6.0, 12.0, 12.0)),
-        name: "bluetooth",
-        color: if on { bright } else { sub.color },
-    });
-    out.push(Node::Text {
-        rect: put(
-            fw,
-            fh,
-            Rect::new(PANEL_PAD + 18.0, r.y + 5.0, r.w - 90.0, 14.0),
-        ),
-        text: "Bluetooth".into(),
-        style: st.clone(),
-    });
-    let mut rs = right.clone();
-    rs.color = if on { bright } else { sub.color };
-    out.push(Node::Text {
-        rect: put(fw, fh, Rect::new(r.x + r.w - 40.0, r.y + 5.0, 40.0, 14.0)),
-        text: if on { "On" } else { "Off" }.into(),
-        style: rs,
-    });
-
-    let cap = sheet_capacity(fh, top).saturating_sub(1);
+    let cap = sheet_capacity(fh, top);
     if state.bt_devices.is_empty() {
         out.push(Node::Text {
             rect: put(
@@ -351,7 +359,7 @@ fn bt_sheet(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
                 fh,
                 Rect::new(
                     PANEL_PAD,
-                    sheet_rows_top(top) + SHEET_ROW_H + 6.0,
+                    sheet_rows_top(top) + 6.0,
                     fw - PANEL_PAD * 2.0,
                     14.0,
                 ),
@@ -367,7 +375,7 @@ fn bt_sheet(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
     }
 
     for (i, dev) in state.bt_devices.iter().take(cap).enumerate() {
-        let r = sheet_row_rect(fw, top, i + 1);
+        let r = sheet_row_rect(fw, top, i);
         let hovered = state.hover_ctl == Some(ControlHit::BtRow(i));
         out.push(Node::RoundRect {
             rect: put(
@@ -677,7 +685,7 @@ fn home_content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
             fill: if disabled {
                 Rgba::rgba(1.0, 1.0, 1.0, 0.0)
             } else {
-                Rgba::rgba(0.91, 0.91, 0.91, 0.9)
+                Rgba::rgba(1.0, 1.0, 1.0, 1.0)
             },
             radii: CornerRadii::uniform(6.0),
         });
@@ -743,7 +751,11 @@ pub fn slider_at(fw: f32, top: f32, x: f32, y: f32) -> Option<(usize, f32)> {
     let tracks = sliders(fw, slider_top);
     for (i, r) in tracks.iter().enumerate() {
         let band_top = slider_top + i as f32 * (SLIDER_H + SLIDER_GAP);
-        if y >= band_top && y <= band_top + SLIDER_H + SLIDER_GAP && x >= r.x - 4.0 && x <= r.x + r.w + 4.0 {
+        if y >= band_top
+            && y <= band_top + SLIDER_H + SLIDER_GAP
+            && x >= r.x - 4.0
+            && x <= r.x + r.w + 4.0
+        {
             let frac = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
             return Some((i, frac));
         }

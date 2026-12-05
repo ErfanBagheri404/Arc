@@ -36,6 +36,7 @@ MAP = {
     "cloud": "cloud",
     "battery": "battery",
     "wifi": "wifi",
+    "lock": "lock",
     "bluetooth": "bluetooth",
     "sun": "sun",
     "chevron-right": "chevron-right",

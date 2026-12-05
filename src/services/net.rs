@@ -34,18 +34,21 @@ pub struct NetState {
     pub vpn: Option<String>,
     /// The WiFi network we are joined to, when it can be named at all.
     pub ssid: Option<String>,
+    /// Whether the WiFi radio is on, when it can be queried.
+    pub wifi: Option<bool>,
     /// Whether the Bluetooth radio is on, when it can be queried.
     pub bluetooth: Option<bool>,
 }
 
-/// Read all three now. At the HUD's 2 Hz this is a handful of syscall-cheap
-/// queries; the WiFi one no-ops on machines without a wireless radio.
+/// Read every field now. At the HUD's 2 Hz this is a handful of syscall-cheap
+/// queries; the radios share one cached WinRT pass on the worker.
 ///
-/// `want_bt` gates the Bluetooth probe: WinRT's `Radio::GetRadiosAsync` spins
-/// an async worker and a thread to await, so it is only worth running while
-/// the Home tab (the one place the value is drawn) is on screen. Every other
-/// tab reads `bluetooth: None` and the tile stays blank.
+/// `want_bt` gates the radio probe: WinRT's `Radio::GetRadiosAsync` spins an
+/// async worker and a thread to await, so it only runs while Home or a picker
+/// sheet (the places the values are drawn and toggled) is on screen. Every
+/// other tab reads `wifi`/`bluetooth: None`.
 pub fn sample(want_bt: bool) -> NetState {
+    let (wifi, bluetooth) = if want_bt { radios_on() } else { (None, None) };
     NetState {
         online: {
             crate::app::STAGE.store(30, std::sync::atomic::Ordering::Relaxed);
@@ -59,10 +62,8 @@ pub fn sample(want_bt: bool) -> NetState {
             crate::app::STAGE.store(32, std::sync::atomic::Ordering::Relaxed);
             wifi_ssid()
         },
-        bluetooth: {
-            crate::app::STAGE.store(33, std::sync::atomic::Ordering::Relaxed);
-            want_bt.then(bluetooth_on).flatten()
-        },
+        wifi,
+        bluetooth,
     }
 }
 
@@ -73,7 +74,7 @@ static BT_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Work for the single WinRT thread. Radios and Bluetooth both live on it.
 enum RtJob {
-    BtState,
+    RadioState,
     BtSet(bool),
     WifiSet(bool),
     BtScan,
@@ -112,7 +113,7 @@ fn rt() -> &'static Sender<RtJob> {
                                 f,
                                 "job {}",
                                 match job {
-                                    RtJob::BtState => "BtState",
+                                    RtJob::RadioState => "RadioState",
                                     RtJob::BtSet(_) => "BtSet",
                                     RtJob::WifiSet(_) => "WifiSet",
                                     RtJob::BtScan => "BtScan",
@@ -120,11 +121,10 @@ fn rt() -> &'static Sender<RtJob> {
                             )
                         });
                     match job {
-                        RtJob::BtState => {
-                            BT.store(
-                                bluetooth_probe().map_or(2, u8::from),
-                                AtomicOrdering::Relaxed,
-                            );
+                        RtJob::RadioState => {
+                            let (wifi, bt) = radio_states_probe();
+                            WIFI.store(wifi.map_or(2, u8::from), AtomicOrdering::Relaxed);
+                            BT.store(bt.map_or(2, u8::from), AtomicOrdering::Relaxed);
                             BT_BUSY.store(false, AtomicOrdering::Relaxed);
                         }
                         RtJob::BtSet(on) => {
@@ -158,30 +158,51 @@ fn rt() -> &'static Sender<RtJob> {
 /// app thread that was an AppHang, so the join runs on a worker and this only
 /// ever reads the cache. A wedged probe leaves `BT_BUSY` set: the tile shows
 /// nothing from then on, which beats freezing the window.
-pub fn bluetooth_on() -> Option<bool> {
+/// Both radio states, `(wifi, bluetooth)`, from one `GetRadiosAsync` pass.
+/// A kind the machine lacks comes back `None`.
+fn radios_on() -> (Option<bool>, Option<bool>) {
     if !BT_BUSY.swap(true, AtomicOrdering::Relaxed) {
-        let _ = rt().send(RtJob::BtState);
+        let _ = rt().send(RtJob::RadioState);
     }
-    match BT.load(AtomicOrdering::Relaxed) {
+    let read = |a: &AtomicU8| match a.load(AtomicOrdering::Relaxed) {
         1 => Some(true),
         0 => Some(false),
         _ => None,
-    }
+    };
+    (read(&WIFI), read(&BT))
 }
 
-fn bluetooth_probe() -> Option<bool> {
+/// The cached Bluetooth radio state, querying on the worker if idle.
+pub fn bluetooth_on() -> Option<bool> {
+    radios_on().1
+}
+
+fn radio_states_probe() -> (Option<bool>, Option<bool>) {
     use windows::Devices::Radios::{Radio, RadioKind};
 
-    let radios = Radio::GetRadiosAsync().ok()?.join().ok()?;
-    for i in 0..radios.Size().ok()? {
-        let radio = radios.GetAt(i).ok()?;
-        if radio.Kind().ok()? != RadioKind::Bluetooth {
-            continue;
+    let mut wifi = None;
+    let mut bt = None;
+    let Ok(radios) = Radio::GetRadiosAsync()
+        .ok()
+        .and_then(|a| a.join().ok())
+        .ok_or(())
+    else {
+        return (None, None);
+    };
+    let Ok(n) = radios.Size() else {
+        return (None, None);
+    };
+    for i in 0..n {
+        let Ok(radio) = radios.GetAt(i) else { continue };
+        let Ok(kind) = radio.Kind() else { continue };
+        let on = radio.State().ok() == Some(windows::Devices::Radios::RadioState::On);
+        match kind {
+            RadioKind::WiFi => wifi = Some(on),
+            RadioKind::Bluetooth => bt = Some(on),
+            _ => {}
         }
-        let state = radio.State().ok()?;
-        return Some(state == windows::Devices::Radios::RadioState::On);
     }
-    None
+    (wifi, bt)
 }
 
 /// Set the first Bluetooth radio's state, optimistically.

@@ -265,6 +265,10 @@ pub struct ViewState {
     pub pinned: bool,
     /// Bluetooth radio on, when the last Home-tab poll could read it.
     pub bluetooth: Option<bool>,
+    /// WiFi radio on, when the last Home-tab poll could read it.
+    pub wifi: Option<bool>,
+    /// Eased 0..1 position of the Bluetooth sheet's power switch.
+    pub radio_t: crate::core::anim::Spring,
     /// Dock Mode: when set, the collapsed island ignores hover-peek (the tile
     /// shows "Fixed" and hover only highlights; clicks still open the panel).
     pub dock_fixed: bool,
@@ -389,6 +393,10 @@ pub struct ViewState {
     /// Sheet transition 0 (home) .. 1 (picker settled). Stepped by the app
     /// thread; the draw path only reads it.
     pub sheet_t: crate::core::anim::Spring,
+    /// Header switches, 0 off .. 1 on, eased independently so opening a sheet
+    /// never animates a radio that did not change.
+    pub wifi_t: crate::core::anim::Spring,
+    pub bt_t: crate::core::anim::Spring,
     /// A paired-device scan is in flight, mirrored from `services::net`.
     pub bt_scanning: bool,
     /// Paired devices, connected first, mirrored from `services::net`.
@@ -1908,6 +1916,8 @@ pub enum ControlHit {
     WifiRow(usize),
     /// Rescan glyph in the picker header.
     WifiScan,
+    /// Radio toggle in the Wi-Fi picker header.
+    WifiPower,
     /// Back chevron that closes the picker.
     WifiBack,
     /// One paired device in the open Bluetooth sheet.

@@ -32,6 +32,7 @@ public class ArcShot {
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref PT p);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint f);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
   [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -77,13 +78,17 @@ $r = Rect
 if ($Hover) { $hx, $hy = $Hover -split ','; [ArcShot]::SetCursorPos($r.X + [int]$hx, $r.Y + [int]$hy) | Out-Null; Start-Sleep -Milliseconds 600 }
 
 # Several clicks: a collapsed pill must be expanded first, then the tile inside it.
+# Deliver clicks with PostMessage so a window in front of the topmost overlay
+# can't swallow them; the app hit-tests the lParam coordinates directly.
 foreach ($c in ($Click -split ';' | Where-Object { $_ })) {
   $cx, $cy = $c -split ','
+  $lp = [IntPtr]((([int]$cy -shl 16) -bor ([int]$cx -band 0xFFFF)))
   [ArcShot]::SetCursorPos($r.X + [int]$cx, $r.Y + [int]$cy) | Out-Null
-  Start-Sleep -Milliseconds 200
-  [ArcShot]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+  [ArcShot]::PostMessage($r.Hwnd, 0x0200, [IntPtr]::Zero, $lp) | Out-Null
+  Start-Sleep -Milliseconds 100
+  [ArcShot]::PostMessage($r.Hwnd, 0x0201, [IntPtr](1), $lp) | Out-Null
   Start-Sleep -Milliseconds 40
-  [ArcShot]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+  [ArcShot]::PostMessage($r.Hwnd, 0x0202, [IntPtr]::Zero, $lp) | Out-Null
   Start-Sleep -Milliseconds 700
   $r = Rect
 }

@@ -2,9 +2,11 @@
 //!
 //! Everything is local: the default capture endpoint is opened in shared mode
 //! (no exclusive lock on the mic, no permission prompt), the samples are mixed
-//! down and resampled in this file, and `whisper-cli.exe` reads the WAV from
-//! disk. No network, no cloud, no new crates — the WASAPI bindings already come
-//! in through `windows`, exactly like the rest of `platform/`.
+//! down and resampled in this file. The first clip spawns a resident
+//! `whisper-server.exe` beside the configured `whisper-cli.exe`; only a missing
+//! or wedged server falls back to the CLI reading a WAV from disk. No network,
+//! no cloud, no new crates — the WASAPI bindings already come in through
+//! `windows`, exactly like the rest of `platform/`.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
