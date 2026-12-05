@@ -14,3 +14,9 @@ arc.db-*
 
 # local capture output
 tools/shots/
+# local artifacts (backups, scratch diffs, screenshots, stray DBs)
+*.bak
+*.diff
+*.vscdb
+/spawn-test.txt
+/tools/*.png

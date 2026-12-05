@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Run Arc and record everything that can explain a crash or hang.
-#   ./watch-run.sh                         # release build, live log
-#   BIN=target/debug/arc.exe ./watch-run.sh
+#   ./tools/watch-run.sh                         # release build, live log
+#   BIN=target/debug/arc.exe ./tools/watch-run.sh
 # Per run: timestamped log, hang probes every 15 s, exit code, WER dump list,
 # newest Application Error event. A crash/hang also copies the tail to
 # crash-<stamp>.txt so it survives later runs.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
 BIN=${BIN:-./target/release/arc.exe}
 OUT=${OUT:-"$LOCALAPPDATA/Temp/arc-watch"}
