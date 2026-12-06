@@ -16,7 +16,7 @@
 //! `INTERNET_CONNECTION_*` flags live in `Win32::Networking::WinInet` and the
 //! interface table in `Win32::NetworkManagement::IpHelper`.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 
@@ -71,6 +71,10 @@ pub fn sample(want_bt: bool) -> NetState {
 static BT: AtomicU8 = AtomicU8::new(2);
 /// Guard so a wedged probe is never started twice.
 static BT_BUSY: AtomicBool = AtomicBool::new(false);
+/// Bumped by every user toggle. A probe that started before the toggle carries
+/// the old value and its stale answer is dropped instead of flipping the switch
+/// back while Windows catches up.
+static RADIO_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Work for the single WinRT thread. Radios and Bluetooth both live on it.
 enum RtJob {
@@ -103,28 +107,16 @@ fn rt() -> &'static Sender<RtJob> {
                 }
                 .ok();
                 while let Ok(job) = rx.recv() {
-                    let _ = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("C:/Users/mrenm/AppData/Local/Temp/arc-radio.log")
-                        .and_then(|mut f| {
-                            use std::io::Write;
-                            writeln!(
-                                f,
-                                "job {}",
-                                match job {
-                                    RtJob::RadioState => "RadioState",
-                                    RtJob::BtSet(_) => "BtSet",
-                                    RtJob::WifiSet(_) => "WifiSet",
-                                    RtJob::BtScan => "BtScan",
-                                }
-                            )
-                        });
                     match job {
                         RtJob::RadioState => {
+                            let epoch = RADIO_EPOCH.load(AtomicOrdering::SeqCst);
                             let (wifi, bt) = radio_states_probe();
-                            WIFI.store(wifi.map_or(2, u8::from), AtomicOrdering::Relaxed);
-                            BT.store(bt.map_or(2, u8::from), AtomicOrdering::Relaxed);
+                            // Drop the answer if a toggle landed while the probe
+                            // was running; it describes the old radio state.
+                            if RADIO_EPOCH.load(AtomicOrdering::SeqCst) == epoch {
+                                WIFI.store(wifi.map_or(2, u8::from), AtomicOrdering::Relaxed);
+                                BT.store(bt.map_or(2, u8::from), AtomicOrdering::Relaxed);
+                            }
                             BT_BUSY.store(false, AtomicOrdering::Relaxed);
                         }
                         RtJob::BtSet(on) => {
@@ -211,6 +203,8 @@ fn radio_states_probe() -> (Option<bool>, Option<bool>) {
 /// and this reports the requested state at once; the next probe publishes
 /// what actually happened.
 pub fn set_bluetooth(on: bool) -> Option<bool> {
+    RADIO_EPOCH.fetch_add(1, AtomicOrdering::SeqCst);
+    BT.store(u8::from(on), AtomicOrdering::Relaxed);
     let _ = rt().send(RtJob::BtSet(on));
     Some(on)
 }
@@ -221,6 +215,7 @@ static WIFI: AtomicU8 = AtomicU8::new(2);
 /// Turn the WiFi radio on/off, optimistically — the WinRT joins block, so they
 /// run on a worker and the caller gets the requested state at once.
 pub fn set_wifi(on: bool) -> Option<bool> {
+    RADIO_EPOCH.fetch_add(1, AtomicOrdering::SeqCst);
     WIFI.store(u8::from(on), AtomicOrdering::Relaxed);
     let _ = rt().send(RtJob::WifiSet(on));
     Some(on)
@@ -240,21 +235,7 @@ pub fn wifi_requested() -> Option<bool> {
 /// only ever runs on the `winrt` worker.
 fn set_radio_now(kind: windows::Devices::Radios::RadioKind, on: bool) -> Option<bool> {
     use windows::Devices::Radios::{Radio, RadioState};
-    let logs = |m: &str| {
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("C:/Users/mrenm/AppData/Local/Temp/arc-radio.log")
-            .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{m}\n").as_bytes()));
-    };
-    logs(&format!("set_radio_now on={on}"));
-    let radios = match Radio::GetRadiosAsync().ok().and_then(|o| o.join().ok()) {
-        Some(r) => r,
-        None => {
-            logs("getradios failed");
-            return None;
-        }
-    };
+    let radios = Radio::GetRadiosAsync().ok().and_then(|o| o.join().ok())?;
     for i in 0..radios.Size().ok()? {
         let radio = radios.GetAt(i).ok()?;
         if radio.Kind().ok()? != kind {
@@ -268,15 +249,15 @@ fn set_radio_now(kind: windows::Devices::Radios::RadioKind, on: bool) -> Option<
             })
             .ok()
             .and_then(|op| op.join().ok());
-        logs(&format!("set state result={}", res.is_some()));
-        res?;
         let cache = if kind == windows::Devices::Radios::RadioKind::Bluetooth {
             &BT
         } else {
             &WIFI
         };
-        cache.store(u8::from(on), AtomicOrdering::Relaxed);
-        return Some(on);
+        // A failed set leaves the radio where it was; clear the cache so the
+        // next probe reports the truth instead of what we wished for.
+        cache.store(if res.is_some() { u8::from(on) } else { 2 }, AtomicOrdering::Relaxed);
+        return res.map(|_| on);
     }
     None
 }

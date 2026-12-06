@@ -1783,6 +1783,13 @@ pub fn run() -> std::process::ExitCode {
                 }
             }
         }
+        // Wi-Fi/Bluetooth sheets belong to an open panel: folding it discards
+        // them, so re-opening the notch starts on the control tiles again.
+        if !state.expanded() && (view.wifi_open || view.bt_open) {
+            view.wifi_open = false;
+            view.bt_open = false;
+            redraw = true;
+        }
         STAGE.store(11, std::sync::atomic::Ordering::Relaxed);
 
         if std::env::var("ARC_DBG_SKIP")
@@ -2204,10 +2211,13 @@ pub fn run() -> std::process::ExitCode {
                                 "check timer".into(),
                                 answers::timer(timer.view.remaining, timer.view.running),
                             ),
-                            _ => {
-                                quiet = true;
-                                (d.action.clone(), String::new())
-                            }
+                            _ => match answers::receipt(&d.action, d.query.as_deref().unwrap_or("")) {
+                                Some(body) => (d.action.clone(), body),
+                                None => {
+                                    quiet = true;
+                                    (d.action.clone(), String::new())
+                                }
+                            },
                         }
                     }
                     Some(_) | None => {
@@ -2227,10 +2237,15 @@ pub fn run() -> std::process::ExitCode {
                     body = "stopped — the rest was not done".into();
                 }
                 if speak_answer {}
-                // Answers stay on the pill: it holds the reply, types it in,
-                // then folds on its own clock. Action commands stay quiet,
-                // cancellations keep the banner.
-                if !quiet && !run_cancelled && !state.expanded() {
+                // Answers and action receipts stay on the pill: it holds the
+                // reply, types it in, then folds on its own clock. Panel
+                // commands stay quiet, cancellations keep the banner.
+                if !quiet && !run_cancelled {
+                    // The pill owns the receipt: fold an open panel first so the
+                    // pill has its own surface instead of drawing over the panel.
+                    if state.expanded() {
+                        state.toggle();
+                    }
                     let mut l = view.listen.take().unwrap_or_default();
                     ui::listen::answer(&mut l, &body);
                     if let Some(line) = l.lines.last() {
@@ -2366,14 +2381,24 @@ pub fn run() -> std::process::ExitCode {
             last_net = now;
             // WinRT Bluetooth probe only while the Home tab can show it.
             STAGE.store(23, std::sync::atomic::Ordering::Relaxed);
-            let net_state =
-                net::sample(view.active_tab == ui::HOME_TAB || view.wifi_open || view.bt_open);
+            let want_radio =
+                view.active_tab == ui::HOME_TAB || view.wifi_open || view.bt_open;
+            let net_state = net::sample(want_radio);
             STAGE.store(24, std::sync::atomic::Ordering::Relaxed);
             let mut armed = net_hud(&net_state, &mut last_net_state, now, &mut hud);
             // The SSID is not just a HUD: the Home tab shows it standing, and
-            // so is the Bluetooth radio state on its tile.
+            // so are the radio states their picker switches draw.
             view.ssid = net_state.ssid.clone();
-            view.bluetooth = net_state.bluetooth;
+            if want_radio {
+                // A probe that fails says nothing; keep the last known state
+                // instead of blinking both switches off.
+                if net_state.wifi.is_some() {
+                    view.wifi = net_state.wifi;
+                }
+                if net_state.bluetooth.is_some() {
+                    view.bluetooth = net_state.bluetooth;
+                }
+            }
             // Removable drives: appear/eject transitions only, same rule.
             let drive = status::removable_drive();
             STAGE.store(27, std::sync::atomic::Ordering::Relaxed);
