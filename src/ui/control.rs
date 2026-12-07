@@ -83,12 +83,7 @@ fn radio_switch(fw: f32, fh: f32, top: f32, t: f32) -> Vec<Node> {
         Node::RoundRect {
             rect: put(fw, fh, r),
             radii: CornerRadii::uniform(7.0),
-            fill: Rgba::rgba(
-                0.58 + 0.42 * t,
-                0.58 + 0.42 * t,
-                0.58 + 0.42 * t,
-                0.80 + 0.08 * t,
-            ),
+            fill: Rgba::rgba(1.0, 1.0, 1.0, 0.14 + 0.86 * t),
         },
         Node::EdgeGradient {
             rect: put(fw, fh, r),
