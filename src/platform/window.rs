@@ -78,6 +78,7 @@ const ACRYLIC_TINT: u32 = 0x8C1E1C1C;
 /// toward the shell colour so a translucent body reads as glass and not as a
 /// wash. `SetWindowCompositionAttribute` is undocumented, so a missing export is
 /// a silent no-op — the island then just stays flat.
+#[allow(dead_code)] // ponytail: not wired; delete if the glass body never ships.
 fn apply_acrylic(hwnd: HWND) {
     #[repr(C)]
     struct AccentPolicy {
@@ -1508,10 +1509,6 @@ impl Drop for Overlay {
         HOOK_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
         // Before the HWND dies: the shell needs a live window to accept NIM_DELETE.
         tray::remove();
-        // Off the shell's drop list while the window still exists.
-        drop::uninstall(self.hwnd);
-        drop(&mut self.drop_target);
-
         // Off the shell's drop list while the window still exists.
         drop::uninstall(self.hwnd);
         let _ = self.drop_target.take();

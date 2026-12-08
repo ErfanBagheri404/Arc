@@ -151,6 +151,49 @@ pub fn is_status(action: &str) -> bool {
     PHRASES.iter().any(|(a, _)| *a == action)
 }
 
+/// What to say on the pill while an action runs; `None` means the action
+/// already owns the notch (panel tabs, HUD sliders) and a receipt would just
+/// flicker over it.
+pub fn receipt(action: &str, query: &str) -> Option<String> {
+    let q = query.trim();
+    Some(match action {
+        "open_chrome" => "opening chrome".into(),
+        "open_explorer" => "opening explorer".into(),
+        "open_vscode" => "opening vscode".into(),
+        "open_terminal" => "opening terminal".into(),
+        "open_app" | "focus_app" if !q.is_empty() => format!("opening {q}"),
+        "open_app" | "focus_app" => "opening app".into(),
+        "open_website" if !q.is_empty() => format!("opening {q}"),
+        "open_website" => "opening site".into(),
+        "search_web" if !q.is_empty() => format!("searching {q}"),
+        "search_web" => "searching".into(),
+        "search_images" if !q.is_empty() => format!("images {q}"),
+        "search_images" => "image search".into(),
+        "copy" => "copied".into(),
+        "paste" => "pasted".into(),
+        "play_pause" => "play/pause".into(),
+        "play_music" if q.is_empty() => "music".into(),
+        "play_music" => format!("playing {q}"),
+        "next_track" => "next track".into(),
+        "prev_track" => "previous track".into(),
+        "timer_start" => "timer started".into(),
+        "timer_stop" => "timer stopped".into(),
+        "wifi_on" => "wifi on".into(),
+        "wifi_off" => "wifi off".into(),
+        "wifi_toggle" => "wifi toggled".into(),
+        "bluetooth_on" => "bluetooth on".into(),
+        "bluetooth_off" => "bluetooth off".into(),
+        "bluetooth_toggle" => "bluetooth toggled".into(),
+        "mute_toggle" => "mute toggled".into(),
+        "screenshot" => "screenshot".into(),
+        "close_app" => "closing app".into(),
+        "type_text" => "typing".into(),
+        "lock_pc" => "locking".into(),
+        "sleep_pc" => "sleeping".into(),
+        _ => return None,
+    })
+}
+
 /// `SYSTEMTIME` day-of-week is 0 = Sunday; month is 1-based.
 pub fn date(year: u16, month: u16, day: u16, weekday: u16) -> String {
     let m = if (1..=12).contains(&month) {
@@ -228,6 +271,16 @@ mod tests {
         assert_eq!(date(2026, 11, 16, 1), "Monday, 16 Nov 2026");
         // Out-of-range fields from a dead RTC must not panic.
         assert_eq!(date(2026, 0, 16, 9), "?, 16 ? 2026");
+    }
+
+    #[test]
+    fn receipts_name_the_action_and_leave_panels_blank() {
+        assert_eq!(
+            receipt("open_app", "notepad").as_deref(),
+            Some("opening notepad")
+        );
+        assert_eq!(receipt("screenshot", "").as_deref(), Some("screenshot"));
+        assert!(receipt("show_timer", "").is_none());
     }
 
     #[test]

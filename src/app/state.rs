@@ -192,10 +192,18 @@ impl IslandState {
     /// A wake-word run started (`true`) or ended (`false`). Widens the pill to
     /// the listening size while the recognizer is live.
     pub fn set_listen(&mut self, on: bool) -> bool {
-        if self.listen == on {
+        // The capsule owns the whole body while the mic is live. An expanded
+        // panel underneath would draw as a wide empty slab with one line at the
+        // top, so opening the mic always folds it first.
+        let fold = on && self.mode == WindowMode::Expanded;
+        if self.listen == on && !fold {
             return false;
         }
         self.listen = on;
+        if fold {
+            self.mode = WindowMode::Collapsed;
+            self.auto_expanded = false;
+        }
         if !on {
             self.listen_w = LISTEN_W;
         }
@@ -204,9 +212,10 @@ impl IslandState {
     }
 
     /// Fit the pill to the latest phrase instead of wrapping it: the words stay
-    /// on one line and the pill grows sideways, up to [`LISTEN_MAX_W`].
+    /// on one line and the pill grows sideways, up to [`LISTEN_MAX_W`]. A short
+    /// answer may be narrower than the resting pill; only the height floors it.
     pub fn set_listen_w(&mut self, w: f32) {
-        let w = w.clamp(LISTEN_W, LISTEN_MAX_W);
+        let w = w.clamp(LISTEN_H, LISTEN_MAX_W);
         if (self.listen_w - w).abs() < 0.5 {
             return;
         }
@@ -268,9 +277,9 @@ impl IslandState {
             ),
             // `Hidden` keeps the pill's target: the window is hidden while the
             // springs settle, so when it comes back there is no jump.
-            // A wake run is the HOVER pill, lit: same box, same detachment
-            // from the screen edge, so waking reads as the pill the cursor
-            // already grows into instead of a second surface appearing.
+            // Every voice state wears the floating pill, not the notch's
+            // clipped cutout: the capsule detaches on the same drop the hover
+            // pill uses, so it never reads as a minimized notch sliver.
             WindowMode::Collapsed | WindowMode::Hidden if self.listen => {
                 (self.listen_w, LISTEN_H, LISTEN_H * 0.5, PEEK_DROP)
             }

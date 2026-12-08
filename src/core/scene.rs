@@ -216,7 +216,6 @@ impl Node {
             | Node::Bar { rect, .. }
             | Node::Arc { rect, .. }
             | Node::Glyph { rect, .. }
-            | Node::GradientFill { rect, .. }
             | Node::Frame { rect, .. }
             | Node::Group { rect, .. }
             | Node::Clip { rect, .. } => *rect,

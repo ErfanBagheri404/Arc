@@ -279,6 +279,7 @@ impl Clipboard {
     }
 
     /// Drop every entry but keep consent — the panel's "Clear all" button.
+    #[allow(dead_code)] // ponytail: the panel's Clear-all button is not wired yet.
     pub fn clear(&self) {
         if let Ok(mut e) = self.shared.lock() {
             e.clear();

@@ -98,6 +98,32 @@ pub fn content(
     // The dynamic background for the open media notch is the blurred cover plus
     // the accent gradient painted in `build`, under every element.
 
+    // Always painted under the cover. With no thumbnail it is the whole tile;
+    // with one, the image covers it.
+    let shade = Rgba::rgba(
+        0.10 + accent.r * 0.20,
+        0.10 + accent.g * 0.20,
+        0.12 + accent.b * 0.20,
+        1.0,
+    );
+    out.push(Node::GradientFill {
+        rect: art_out,
+        radii: CornerRadii::uniform(10.0),
+        angle: 315.0,
+        colors: vec![shade, Rgba::rgba(0.10, 0.10, 0.12, 1.0)],
+    });
+    let note = art_side * 0.34;
+    out.push(Node::Glyph {
+        rect: Rect::new(
+            art_out.x + (art_out.w - note) * 0.5,
+            art_out.y + (art_out.h - note) * 0.5,
+            note,
+            note,
+        ),
+        name: "note",
+        color: Rgba::rgba(1.0, 1.0, 1.0, 0.45),
+    });
+
     if let Some(prev) = fading {
         out.push(Node::Image {
             opacity: 1.0,
@@ -108,21 +134,20 @@ pub fn content(
             radii: CornerRadii::uniform(10.0),
         });
     }
-    out.push(Node::Image {
-        opacity: if fading.is_some() {
-            art_t.clamp(0.0, 1.0)
-        } else {
-            1.0
-        },
-        blur: 0.0,
-        cover: true,
-        rect: art_out,
-        handle: state
-            .art
-            .map(crate::core::scene::ImageHandle)
-            .unwrap_or_default(),
-        radii: CornerRadii::uniform(10.0),
-    });
+    if let Some(handle) = state.art {
+        out.push(Node::Image {
+            opacity: if fading.is_some() {
+                art_t.clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+            blur: 0.0,
+            cover: true,
+            rect: art_out,
+            handle: crate::core::scene::ImageHandle(handle),
+            radii: CornerRadii::uniform(10.0),
+        });
+    }
 
     // 2. Title / artist column to the right of the art, stacked from the same
     //    geometry the hit-tests use (`body_top` / `progress_row`).
@@ -678,11 +703,50 @@ mod tests {
         );
     }
 
+    /// Pausing settles the cover spring to its small end but never hides the
+    /// art: the tile keeps the handle, and with no thumbnail it still paints
+    /// the gradient placeholder instead of an empty image node.
+    #[test]
+    fn paused_media_keeps_the_cover_visible() {
+        let top = crate::ui::HEADER_Y
+            + line_height(&TextStyle::title())
+            + crate::ui::HEADER_GAP
+            + crate::ui::TAB_H;
+        let mut st = playing();
+        st.playing = false;
+        st.art = Some(5);
+        let images: Vec<_> = content(PANEL_W_REF, PANEL_H_REF, top, &st, false, None, 0.0, 0.0)
+            .into_iter()
+            .filter_map(|n| match n {
+                Node::Image { handle, rect, .. } => Some((handle, rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 1, "paused art still drawn");
+        assert_eq!(images[0].0, crate::core::scene::ImageHandle(5));
+        assert!(
+            images[0].1.w >= ART_MIN,
+            "paused cover keeps its floor size"
+        );
+
+        st.art = None;
+        let nodes = content(PANEL_W_REF, PANEL_H_REF, top, &st, false, None, 0.0, 0.0);
+        assert!(
+            !nodes.iter().any(|n| matches!(n, Node::Image { .. })),
+            "no thumbnail: no empty image node"
+        );
+        assert!(
+            nodes.iter().any(|n| matches!(n, Node::GradientFill { .. })),
+            "placeholder gradient still paints"
+        );
+    }
+
     /// A track swap dissolves the new cover in over the old one: the outgoing
     /// art stays full-strength underneath, the incoming one fades with `t`.
     #[test]
     fn cover_crossfades_over_the_previous_art() {
-        let st = playing();
+        let mut st = playing();
+        st.art = Some(5);
         let images = |prev: Option<u64>, t: f32| -> Vec<(f32, crate::core::scene::ImageHandle)> {
             content(
                 PANEL_W_REF,

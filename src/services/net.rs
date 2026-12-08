@@ -16,7 +16,7 @@
 //! `INTERNET_CONNECTION_*` flags live in `Win32::Networking::WinInet` and the
 //! interface table in `Win32::NetworkManagement::IpHelper`.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 
@@ -123,6 +123,7 @@ fn rt() -> &'static Sender<RtJob> {
                             set_radio_now(windows::Devices::Radios::RadioKind::Bluetooth, on);
                         }
                         RtJob::WifiSet(on) => {
+                            log::info!("wifi set job {on}");
                             set_radio_now(windows::Devices::Radios::RadioKind::WiFi, on);
                         }
                         RtJob::BtScan => {
@@ -234,18 +235,21 @@ pub fn wifi_requested() -> Option<bool> {
 /// Flip the first radio of `kind`. Both WinRT joins block the caller, so this
 /// only ever runs on the `winrt` worker.
 fn set_radio_now(kind: windows::Devices::Radios::RadioKind, on: bool) -> Option<bool> {
-    use windows::Devices::Radios::{Radio, RadioState};
+    use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioState};
     let radios = Radio::GetRadiosAsync().ok().and_then(|o| o.join().ok())?;
     for i in 0..radios.Size().ok()? {
         let radio = radios.GetAt(i).ok()?;
         if radio.Kind().ok()? != kind {
             continue;
         }
+        log::info!("radio set start {kind:?} -> {on}");
         let res = radio
             .SetStateAsync(if on {
                 RadioState::On
             } else {
-                RadioState::Disabled
+                // `Disabled` is the policy state; SetStateAsync rejects it
+                // with E_INVALIDARG. Only On and Off are settable.
+                RadioState::Off
             })
             .ok()
             .and_then(|op| op.join().ok());
@@ -256,7 +260,15 @@ fn set_radio_now(kind: windows::Devices::Radios::RadioKind, on: bool) -> Option<
         };
         // A failed set leaves the radio where it was; clear the cache so the
         // next probe reports the truth instead of what we wished for.
-        cache.store(if res.is_some() { u8::from(on) } else { 2 }, AtomicOrdering::Relaxed);
+        log::info!("radio {kind:?} -> {on}: {res:?}");
+        cache.store(
+            if res == Some(RadioAccessStatus::Allowed) {
+                u8::from(on)
+            } else {
+                2
+            },
+            AtomicOrdering::Relaxed,
+        );
         return res.map(|_| on);
     }
     None
@@ -504,7 +516,7 @@ mod tests {
         }
     }
 
-    /// Real radio, real driver. Run with `cargo test scan_lists -- --ignored`.
+    /// Real radio, real driver. Run with `cargo test radio_ -- --ignored`.
     #[test]
     #[ignore = "needs a wireless radio"]
     fn scan_lists_networks() {
@@ -512,6 +524,35 @@ mod tests {
         assert!(!aps.is_empty(), "scan found no networks");
         assert!(aps.iter().all(|a| !a.ssid.is_empty()));
         assert!(aps.iter().all(|a| a.signal <= 100));
+    }
+
+    /// Off and back on through the same path the UI takes. Ignored because it
+    /// yanks the real radio; run with `cargo test bluetooth_radio -- --ignored`.
+    #[test]
+    #[ignore = "toggles the real Bluetooth radio"]
+    fn bluetooth_radio_toggles() {
+        use windows::Devices::Radios::RadioKind;
+        let before = radio_states_probe().1.expect("no Bluetooth radio");
+        assert_eq!(set_radio_now(RadioKind::Bluetooth, !before), Some(!before));
+        assert_eq!(radio_states_probe().1, Some(!before), "radio did not follow the set");
+        assert_eq!(set_radio_now(RadioKind::Bluetooth, before), Some(before));
+        assert_eq!(radio_states_probe().1, Some(before), "radio was not restored");
+    }
+
+    /// The Wi-Fi half of the same path, because Bluetooth passing says nothing
+    /// about the Wi-Fi radio. Run with `cargo test wifi_radio -- --ignored`.
+    #[test]
+    #[ignore = "toggles the real Wi-Fi radio"]
+    fn wifi_radio_toggles() {
+        use windows::Devices::Radios::RadioKind;
+        let before = radio_states_probe().0.expect("no Wi-Fi radio exposed");
+        let set = set_radio_now(RadioKind::WiFi, !before);
+        let after = radio_states_probe().0;
+        println!("wifi before={before} set={set:?} after={after:?}");
+        assert_eq!(set, Some(!before));
+        assert_eq!(after, Some(!before), "Wi-Fi radio did not follow the set");
+        assert_eq!(set_radio_now(RadioKind::WiFi, before), Some(before));
+        assert_eq!(radio_states_probe().0, Some(before), "Wi-Fi not restored");
     }
 }
 
@@ -716,7 +757,7 @@ fn scan_now() -> Vec<Ap> {
                 // `Network` is declared as a one-element array; the list is
                 // really `dwNumberOfItems` long, so index by pointer.
                 // SAFETY: `i` is inside the count the API just wrote.
-                let Some(ap) = ap_from(unsafe { &*l.Network.as_ptr().add(i) }) else {
+                let Some(ap) = ap_from(&*l.Network.as_ptr().add(i)) else {
                     continue;
                 };
                 match aps.iter_mut().find(|a| a.ssid == ap.ssid) {

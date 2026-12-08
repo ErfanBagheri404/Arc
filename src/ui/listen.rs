@@ -20,6 +20,11 @@ use crate::ui::{line_height, measure};
 /// Breathing room at both ends of the transcript.
 const LEAD: f32 = 13.0;
 
+/// The pure advance table under-measures the bundled Inter by a few percent at
+/// transcript size, so budget extra width: the pill grows past the words and
+/// `fitted` cuts early enough that DirectWrite's wider ink still clears LEAD.
+const FIT_SLACK: f32 = 1.08;
+
 /// How long the ring takes to come up to full thickness.
 const INTRO: f32 = 0.35;
 
@@ -30,15 +35,12 @@ pub const OUT_SECS: f32 = 0.2;
 
 /// Beat the finished answer stays up before it folds away. The user reads it
 /// at a glance, so it gets a real pause, not a flash.
-pub const HOLD_SECS: f32 = 5.0;
+pub const HOLD_SECS: f32 = 3.2;
 
 /// How long the answer takes to type itself in, start to finish. Fixed rather
 /// than per character so a long line still finishes well inside the hold.
 const TYPE_SECS: f32 = 1.2;
 
-/// If the transcript lands but no answer follows (the model failed or the run
-/// was dropped), fold on this beat instead of leaving the pill up forever.
-pub const STALL_SECS: f32 = 6.0;
 
 /// Burst decay: the pop is gone within about a second.
 const BURST_DECAY: f32 = 3.6;
@@ -227,14 +229,20 @@ pub fn style() -> TextStyle {
 /// to fit on).
 pub fn width_for(phrase: &str, cap: f32) -> f32 {
     let cap = cap.max(LEAD * 2.0);
-    (measure(phrase, &style()) + LEAD * 2.0).min(cap)
+    (text_w(phrase) + LEAD * 2.0).min(cap)
+}
+
+/// Conservative width of one transcript line: the UI's advance table plus the
+/// slack the renderer's real face needs.
+fn text_w(line: &str) -> f32 {
+    measure(line, &style()) * FIT_SLACK
 }
 
 /// The longest prefix of `line` that fits `w`, with an ellipsis when it had to
 /// cut. Smallest-first: the pill is already as wide as the screen allows, so a
 /// phrase past that loses letters, never the screen edge.
 fn fitted(line: &str, w: f32) -> String {
-    if measure(line, &style()) <= w {
+    if text_w(line) <= w {
         return line.to_string();
     }
     let mut chars: Vec<char> = line.chars().collect();
@@ -242,7 +250,7 @@ fn fitted(line: &str, w: f32) -> String {
         chars.pop();
         let mut cut: String = chars.iter().collect();
         cut.push('…');
-        if measure(&cut, &style()) <= w {
+        if text_w(&cut) <= w {
             return cut;
         }
     }

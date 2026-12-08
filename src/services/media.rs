@@ -602,39 +602,52 @@ mod tests {
     #[ignore]
     fn live_smtc_art_probe() {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let mut manager = None;
-        let session = current_session(&mut manager).expect("no session");
-        eprintln!(
-            "source: {}",
-            session
+        let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .unwrap()
+            .join()
+            .unwrap();
+        match manager.GetCurrentSession() {
+            Ok(s) => eprintln!("current: {:?}", s.SourceAppUserModelId().map(|v| v.to_string())),
+            Err(e) => eprintln!("current: ERR {e:?}"),
+        }
+        for session in manager.GetSessions().unwrap() {
+            let source = session
                 .SourceAppUserModelId()
                 .map(|s| s.to_string())
-                .unwrap_or_default()
-        );
-        let props = session
-            .TryGetMediaPropertiesAsync()
-            .and_then(|op| op.join())
-            .expect("media props");
-        eprintln!(
-            "title: {}",
-            props.Title().map(|s| s.to_string()).unwrap_or_default()
-        );
-        let thumb = props.Thumbnail().expect("no thumbnail object");
-        let stream = thumb
-            .OpenReadAsync()
-            .expect("OpenReadAsync() returned Err")
-            .join()
-            .expect("OpenReadAsync() join failed");
-        eprintln!("size: {:?}", stream.Size().ok());
-        let bytes = read_stream(&stream).expect("read_stream returned None");
-        eprintln!(
-            "bytes: {} head: {:?}",
-            bytes.len(),
-            &bytes[..bytes.len().min(12)]
-        );
-        let rgba = decode_rgba(&bytes).map(|(p, w, h)| (p.len(), w, h));
-        eprintln!("decode_rgba: {rgba:?}");
-        let art = fetch_art(&session).map(|(h, a)| (h.0, a.a));
-        eprintln!("fetch_art: {art:?}");
+                .unwrap_or_default();
+            let props = session
+                .TryGetMediaPropertiesAsync()
+                .and_then(|op| op.join())
+                .ok();
+            let title = props
+                .as_ref()
+                .and_then(|p| p.Title().ok())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let info = session.GetPlaybackInfo().ok();
+            let status = info
+                .as_ref()
+                .and_then(|i| i.PlaybackStatus().ok())
+                .map(|s| format!("{s:?}"))
+                .unwrap_or_default();
+            let thumb_size = props
+                .as_ref()
+                .and_then(|p| p.Thumbnail().ok())
+                .and_then(|t| t.OpenReadAsync().ok())
+                .and_then(|op| op.join().ok())
+                .and_then(|s| s.Size().ok());
+            let bytes = props
+                .as_ref()
+                .and_then(|p| p.Thumbnail().ok())
+                .and_then(|t| t.OpenReadAsync().ok())
+                .and_then(|op| op.join().ok())
+                .and_then(|s| read_stream(&s));
+            eprintln!(
+                "source={source} playing={status} thumb={thumb_size:?} bytes={} title={title}",
+                bytes.as_ref().map(|b| b.len()).unwrap_or(0)
+            );
+            let art = fetch_art(&session).map(|(h, a)| (h.0, a.a));
+            eprintln!("  fetch_art: {art:?}");
+        }
     }
 }

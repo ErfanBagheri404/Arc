@@ -267,8 +267,6 @@ pub struct ViewState {
     pub bluetooth: Option<bool>,
     /// WiFi radio on, when the last Home-tab poll could read it.
     pub wifi: Option<bool>,
-    /// Eased 0..1 position of the Bluetooth sheet's power switch.
-    pub radio_t: crate::core::anim::Spring,
     /// Dock Mode: when set, the collapsed island ignores hover-peek (the tile
     /// shows "Fixed" and hover only highlights; clicks still open the panel).
     pub dock_fixed: bool,
@@ -545,6 +543,7 @@ impl ViewState {
     /// Advance the working glow by `dt`; `working` is whether Claude Code is
     /// mid-turn. Returns whether the frame must repaint — true for the whole
     /// fade, including the frame that lands on zero, so no faint ring sticks.
+    #[allow(dead_code)] // ponytail: the Claude-Code working signal is not plumbed in yet.
     pub fn step_work_glow(&mut self, dt: f32, working: bool) -> bool {
         let was = self.work_glow;
         if working {
@@ -580,6 +579,9 @@ impl ViewState {
             self.prev_tab = self.active_tab;
             self.active_tab = tab;
             self.tab_swap.swap_to();
+            // Radio sheets belong to the Control tab; changing tabs drops them.
+            self.wifi_open = false;
+            self.bt_open = false;
             // A control hover belongs to the tab that drew it; the next
             // `CursorMoved` re-derives it against the new tab's rects.
             self.hover_ctl = None;
@@ -2520,19 +2522,42 @@ fn pill_media(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
         });
     }
 
-    // Art thumbnail.
-    out.push(Node::Image {
-        opacity: 1.0,
-        blur: 0.0,
-        cover: false,
-        rect: put(fw, fh, Rect::new(x_art, y_art, art, art)),
-        handle: state
-            .media
-            .art
-            .map(crate::core::scene::ImageHandle)
-            .unwrap_or_default(),
-        radii: CornerRadii::uniform(PILL_ART_RADIUS),
-    });
+    // Art thumbnail, or an accent-tinted note tile when the session exposes no
+    // thumbnail (common for Chrome/YouTube). The renderer's bare handle fallback
+    // was a flat grey square.
+    let art_rect = put(fw, fh, Rect::new(x_art, y_art, art, art));
+    match state.media.art {
+        Some(handle) => out.push(Node::Image {
+            opacity: 1.0,
+            blur: 0.0,
+            cover: false,
+            rect: art_rect,
+            handle: crate::core::scene::ImageHandle(handle),
+            radii: CornerRadii::uniform(PILL_ART_RADIUS),
+        }),
+        None => {
+            out.push(Node::GradientFill {
+                rect: art_rect,
+                radii: CornerRadii::uniform(PILL_ART_RADIUS),
+                angle: 315.0,
+                colors: vec![
+                    Rgba::rgba(
+                        0.10 + accent.r * 0.20,
+                        0.10 + accent.g * 0.20,
+                        0.12 + accent.b * 0.20,
+                        1.0,
+                    ),
+                    Rgba::rgba(0.10, 0.10, 0.12, 1.0),
+                ],
+            });
+            let g = art * 0.56;
+            out.push(Node::Glyph {
+                rect: Rect::new(x_art + (art - g) * 0.5, y_art + (art - g) * 0.5, g, g),
+                name: "note",
+                color: Rgba::rgba(1.0, 1.0, 1.0, 0.46),
+            });
+        }
+    }
 
     // Viz bars at the right edge, coloured by the cover accent.
     let viz_x0 = fw - PILL_MEDIA_INSET - VIZ_W;
@@ -2791,26 +2816,22 @@ mod tests {
         );
     }
 
-    /// A wake run is the HOVER pill, lit: same box, same capsule, same drop.
-    /// If these ever diverge the pill visibly changes identity on "hey arc".
+    /// A wake run is the attached capsule, not the hover pill: no drop below
+    /// the screen edge and the concave ear wings stay, so it reads as the notch
+    /// listening rather than a bubble floating under it.
     #[test]
-    fn wake_run_wears_the_hover_pill_shape() {
-        let mut hover = view_sized(layout::PEEK_W_REF, layout::PEEK_H_REF);
-        hover.peek = true;
-        hover.peek_t = 1.0;
-
+    fn wake_run_stays_attached_to_the_notch() {
         let mut wake = view_sized(layout::PILL_W_REF, layout::PILL_H_REF);
-        wake.peek_t = 1.0;
         wake.listen = Some(crate::ui::listen::Listen::default());
 
-        let body = |f: &Frame| match &f.scene.nodes[0] {
-            Node::RoundRect { rect, radii, .. } => (*rect, *radii),
-            _ => panic!("first node is the body"),
+        let Node::RoundRect { rect, radii, .. } = &build(&wake).scene.nodes[0] else {
+            panic!("first node is the body");
         };
-        let (hover_rect, hover_radii) = body(&build(&hover));
-        let (wake_rect, wake_radii) = body(&build(&wake));
-        assert_eq!(wake_rect, hover_rect, "wake body takes the hover box");
-        assert_eq!(wake_radii, hover_radii, "wake body takes the hover corners");
+        assert_eq!(rect.y, 0.0, "wake body is flush with the screen top");
+        assert!(
+            radii.top_left < 0.0 && radii.top_right < 0.0,
+            "ears stay concave"
+        );
     }
 
     /// The width rule for the hover pill: it takes the MINIMIZED pill's width
@@ -2954,6 +2975,7 @@ mod tests {
         // Nothing playing: pill is body + resting glyph.
         assert_eq!(all_nodes(&build(&v)).len(), 2);
         v.media.playing = true;
+        v.media.art = Some(7);
         v.media.title = "Late Night Drive".into();
         v.media.position = std::time::Duration::from_secs(30);
         v.media.duration = Some(std::time::Duration::from_secs(60));
@@ -2974,8 +2996,20 @@ mod tests {
                 .any(|n| matches!(n, Node::Text { text, .. } if text == "Late Night Drive")),
             "the pill carries no track title — cover + visualizer only"
         );
+        // Sessions without a thumbnail (Chrome/YouTube) must still get a
+        // designed tile, not the renderer's flat grey fallback square.
+        v.media.art = None;
+        assert!(
+            build(&v)
+                .scene
+                .nodes
+                .iter()
+                .any(|n| matches!(n, Node::GradientFill { .. })),
+            "the pill must draw the no-art tile"
+        );
         // With no duration there is no progress group: 1 body + the cover,
         // its square shadow layers, and one spectrum bar per band.
+        v.media.art = Some(7);
         v.media.duration = None;
         assert_eq!(all_nodes(&build(&v)).len(), 1 + 1 + PILL_GLOW_RINGS + VIZ_N);
     }
@@ -3868,8 +3902,9 @@ mod tests {
     }
 
     /// The gauge readout's rect must span the full pill with a centred
-    /// style: sized to `measure()` (an estimate) the renderer re-measured a
-    /// wider run and ellipsized its own text, drawing "100 %" as "10\u{2026}".
+    /// style: `measure()` is an estimate, and the renderer no longer trims or
+    /// ellipsizes (NO_WRAP), so a rect sized to that estimate would let the
+    /// real run overhang the pill instead of shrinking to fit.
     #[test]
     fn gauge_readout_is_centred_by_the_renderer_not_the_estimate() {
         let nodes = pill_hud(
@@ -4729,7 +4764,8 @@ mod tests {
     /// left edge and the last spectrum bar's right edge line up with it.
     #[test]
     fn media_flanks_use_the_copy_banner_inset() {
-        let view = view_sized(PILL_W_REF, layout::PILL_H_REF);
+        let mut view = view_sized(PILL_W_REF, layout::PILL_H_REF);
+        view.media.art = Some(5);
         let nodes = pill_media(PILL_W_REF, layout::PILL_H_REF, &view, 1.0);
         let cover = nodes
             .iter()
@@ -4847,5 +4883,18 @@ mod tests {
         assert_eq!(v.shelf_pop.len(), 2);
         assert_eq!(v.shelf_pop[0].value(), 1.0);
         assert_eq!(v.shelf_pop[1].value(), 0.0);
+    }
+
+    #[test]
+    fn changing_tabs_drops_the_radio_sheets() {
+        let mut v = view(0, None);
+        v.wifi_open = true;
+        v.select_tab(MEDIA_TAB);
+        assert!(!v.wifi_open);
+        assert!(!v.bt_open);
+
+        v.bt_open = true;
+        v.select_tab(MEDIA_TAB);
+        assert!(v.bt_open, "re-selecting the same tab is not a tab change");
     }
 }

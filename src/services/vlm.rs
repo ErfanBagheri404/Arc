@@ -21,9 +21,11 @@ pub struct Decision {
     pub action: String,
     /// Door slot — `null` unless the action needs one.
     #[serde(default)]
+    #[allow(dead_code)] // ponytail: door fan-out is not wired; parsed so the schema matches.
     pub door: Option<String>,
     /// Room slot — `null` unless the action needs one.
     #[serde(default)]
+    #[allow(dead_code)] // ponytail: room fan-out is not wired; parsed so the schema matches.
     pub room: Option<String>,
     /// Web query for `search_web`; `null` otherwise.
     #[serde(default)]

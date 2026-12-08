@@ -852,10 +852,13 @@ pub fn run() -> std::process::ExitCode {
     if std::env::var("ARC_DBG_LISTEN").is_ok() {
         // Debug/verification: hold the listening pill open so its edge can be
         // captured without a live mic run.
+        // A sample phrase so the demo shows the pill's centred transcript at
+        // the width a real answer gives it, not the resting pill's width.
+        let line = "opening microsoft visual studio code and searching the web";
         state.set_listen(true);
-        // A sample phrase so the demo shows the pill's centred transcript.
+        state.set_listen_w(ui::listen::width_for(line, LISTEN_MAX_W));
         view.listen = Some(ui::listen::Listen {
-            lines: vec!["open the lights".into()],
+            lines: vec![line.into()],
             ..Default::default()
         });
     }
@@ -1241,11 +1244,10 @@ pub fn run() -> std::process::ExitCode {
                     vlm_busy = true;
                     // The capsule is the whole listening affordance now; the
                     // old "Listening…" banner sat on top of it saying the same
-                    // thing in words.
-                    if !state.expanded() {
-                        state.set_listen(true);
-                        ui::listen::arm(view.listen.get_or_insert_with(Default::default));
-                    }
+                    // thing in words. `set_listen` folds any open panel, so the
+                    // words always get the pill's own surface.
+                    state.set_listen(true);
+                    ui::listen::arm(view.listen.get_or_insert_with(Default::default));
                     listen_opened = Some(Instant::now());
                     // The mic hears the whole recording: "never mind" lands
                     // even before whisper has the words.
@@ -1350,6 +1352,11 @@ pub fn run() -> std::process::ExitCode {
                     // must behave like desktop.
                     let lx = x / scale - state.body_offset_x();
                     let ly = y / scale - state.body_offset_y();
+                    log::info!(
+                        "click {x},{y} scale {scale} -> lx {lx:.1} ly {ly:.1} sheet {:?} expanded {}",
+                        view.sheet,
+                        state.expanded()
+                    );
                     if lx < 0.0 || lx > state.logical_width() {
                         continue;
                     }
@@ -1370,7 +1377,10 @@ pub fn run() -> std::process::ExitCode {
                         redraw = true;
                         // Pressing the collapsed media pill opens the media tab,
                         // so the cover → expanded notch lands on the lyrics view.
-                        if view.media.playing {
+                        // A paused track is still a session: keying this on
+                        // `playing` left the previous tab (usually Control) up
+                        // with no cover, which read as the artwork vanishing.
+                        if view.media.playing || !view.media.title.is_empty() {
                             view.active_tab = ui::MEDIA_TAB;
                         }
                         if was_listening {
@@ -1946,12 +1956,10 @@ pub fn run() -> std::process::ExitCode {
             let mut run_token: Option<u64> = None;
             let done = match reply {
                 VlmReply::Listening => {
-                    // Pill-only: with the panel open the run stays silent until
-                    // its result lands, rather than painting over the panel.
-                    if !state.expanded() {
-                        state.set_listen(true);
-                        ui::listen::arm(view.listen.get_or_insert_with(Default::default));
-                    }
+                    // The mic takes the notch: an open panel folds so the
+                    // transcript has the capsule's full surface.
+                    state.set_listen(true);
+                    ui::listen::arm(view.listen.get_or_insert_with(Default::default));
                     listen_opened = Some(now);
                     crate::services::stt::set_cancel_armed(true);
                     dbg_reason(21);
@@ -1961,30 +1969,26 @@ pub fn run() -> std::process::ExitCode {
                 VlmReply::Partial(text) => {
                     // The words arrive as they are spoken; each refresh
                     // replaces the line rather than appending to it.
-                    if !state.expanded() {
-                        let mut l = view.listen.take().unwrap_or_default();
-                        ui::listen::push_phrase(&mut l.lines, &text);
-                        if let Some(line) = l.lines.first() {
-                            state.set_listen_w(ui::listen::width_for(line, LISTEN_MAX_W));
-                        }
-                        view.listen = Some(l);
-                        state.set_listen(true);
+                    let mut l = view.listen.take().unwrap_or_default();
+                    ui::listen::push_phrase(&mut l.lines, &text);
+                    if let Some(line) = l.lines.first() {
+                        state.set_listen_w(ui::listen::width_for(line, LISTEN_MAX_W));
                     }
+                    view.listen = Some(l);
+                    state.set_listen(true);
                     listen_opened = Some(now);
                     dbg_reason(21);
                     redraw = true;
                     None
                 }
                 VlmReply::Heard(phrase) => {
-                    if !state.expanded() {
-                        let mut l = view.listen.take().unwrap_or_default();
-                        ui::listen::push_phrase(&mut l.lines, &phrase);
-                        if let Some(line) = l.lines.first() {
-                            state.set_listen_w(ui::listen::width_for(line, LISTEN_MAX_W));
-                        }
-                        view.listen = Some(l);
-                        state.set_listen(true);
+                    let mut l = view.listen.take().unwrap_or_default();
+                    ui::listen::push_phrase(&mut l.lines, &phrase);
+                    if let Some(line) = l.lines.first() {
+                        state.set_listen_w(ui::listen::width_for(line, LISTEN_MAX_W));
                     }
+                    view.listen = Some(l);
+                    state.set_listen(true);
                     listen_opened = None;
                     dbg_reason(21);
                     redraw = true;
@@ -2125,10 +2129,6 @@ pub fn run() -> std::process::ExitCode {
                                 known = crate::platform::input::windows();
                             }
                         }
-                        let slots: Vec<&str> = [d.room.as_deref(), d.door.as_deref()]
-                            .into_iter()
-                            .flatten()
-                            .collect();
                         // Status queries have nothing to run: the banner is the
                         // answer, built from state Arc already reads every frame
                         // (GetLocalTime, the media worker's snapshot).
@@ -2211,13 +2211,16 @@ pub fn run() -> std::process::ExitCode {
                                 "check timer".into(),
                                 answers::timer(timer.view.remaining, timer.view.running),
                             ),
-                            _ => match answers::receipt(&d.action, d.query.as_deref().unwrap_or("")) {
-                                Some(body) => (d.action.clone(), body),
-                                None => {
-                                    quiet = true;
-                                    (d.action.clone(), String::new())
+                            _ => {
+                                match answers::receipt(&d.action, d.query.as_deref().unwrap_or(""))
+                                {
+                                    Some(body) => (d.action.clone(), body),
+                                    None => {
+                                        quiet = true;
+                                        (d.action.clone(), String::new())
+                                    }
                                 }
-                            },
+                            }
                         }
                     }
                     Some(_) | None => {
@@ -2381,8 +2384,7 @@ pub fn run() -> std::process::ExitCode {
             last_net = now;
             // WinRT Bluetooth probe only while the Home tab can show it.
             STAGE.store(23, std::sync::atomic::Ordering::Relaxed);
-            let want_radio =
-                view.active_tab == ui::HOME_TAB || view.wifi_open || view.bt_open;
+            let want_radio = view.active_tab == ui::HOME_TAB || view.wifi_open || view.bt_open;
             let net_state = net::sample(want_radio);
             STAGE.store(24, std::sync::atomic::Ordering::Relaxed);
             let mut armed = net_hud(&net_state, &mut last_net_state, now, &mut hud);

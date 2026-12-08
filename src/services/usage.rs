@@ -1111,6 +1111,7 @@ pub fn now_secs() -> u64 {
 ///
 /// `now` is injected so tests are deterministic; production passes
 /// [`now_secs`]. The window half of [`scan_wide`].
+#[allow(dead_code)] // fixtures use this; the live path builds runners in scan_all.
 pub fn scan_runner(name: &'static str, home: &Path, now: u64) -> Runner {
     scan_wide(name, home, now).0
 }
