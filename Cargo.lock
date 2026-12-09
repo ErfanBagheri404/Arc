@@ -27,6 +27,7 @@ dependencies = [
  "vte",
  "windows",
  "windows-core",
+ "windows-future",
  "windows-numerics",
  "winreg",
 ]

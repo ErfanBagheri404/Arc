@@ -115,37 +115,38 @@ fn radio_switch(fw: f32, fh: f32, top: f32, t: f32) -> Vec<Node> {
 /// Which picker target panel-space `(x, y)` hits while the sheet is open.
 /// `n` is the row count on screen; rows past the fold are unreachable.
 pub fn wifi_hit(fw: f32, fh: f32, top: f32, n: usize, x: f32, y: f32) -> Option<ControlHit> {
-    log::info!("wifi_hit fw={fw} fh={fh} top={top} n={n} at=({x},{y}) pwr={:?}", sheet_power_rect(fw, top));
-    if sheet_back_rect(top).contains(x, y) {
-        return Some(ControlHit::WifiBack);
-    }
-    if sheet_scan_rect(fw, top).contains(x, y) {
-        return Some(ControlHit::WifiScan);
-    }
-    if sheet_power_rect(fw, top).contains(x, y) {
-        return Some(ControlHit::WifiPower);
-    }
-    (0..n.min(sheet_capacity(fh, top)))
-        .find(|&i| sheet_row_rect(fw, top, i).contains(x, y))
-        .map(ControlHit::WifiRow)
+    let hit = if sheet_back_rect(top).contains(x, y) {
+        Some(ControlHit::WifiBack)
+    } else if sheet_scan_rect(fw, top).contains(x, y) {
+        Some(ControlHit::WifiScan)
+    } else if sheet_power_rect(fw, top).contains(x, y) {
+        Some(ControlHit::WifiPower)
+    } else {
+        (0..n.min(sheet_capacity(fh, top)))
+            .find(|&i| sheet_row_rect(fw, top, i).contains(x, y))
+            .map(ControlHit::WifiRow)
+    };
+    log::info!("wifi_hit fw={fw} fh={fh} top={top} n={n} at=({x},{y}) -> {hit:?}");
+    hit
 }
 
 /// Which Bluetooth sheet target panel-space `(x, y)` hits. Devices start at
 /// row 0; the radio switch lives in the header. `n` is the device count on
 /// screen.
 pub fn bt_hit(fw: f32, fh: f32, top: f32, n: usize, x: f32, y: f32) -> Option<ControlHit> {
-    if sheet_back_rect(top).contains(x, y) {
-        return Some(ControlHit::BtBack);
-    }
-    if sheet_scan_rect(fw, top).contains(x, y) {
-        return Some(ControlHit::BtScan);
-    }
-    if sheet_power_rect(fw, top).contains(x, y) {
-        return Some(ControlHit::BtPower);
-    }
-    (0..n.min(sheet_capacity(fh, top)))
-        .find(|&i| sheet_row_rect(fw, top, i).contains(x, y))
-        .map(ControlHit::BtRow)
+    let hit = if sheet_back_rect(top).contains(x, y) {
+        Some(ControlHit::BtBack)
+    } else if sheet_scan_rect(fw, top).contains(x, y) {
+        Some(ControlHit::BtScan)
+    } else if sheet_power_rect(fw, top).contains(x, y) {
+        Some(ControlHit::BtPower)
+    } else {
+        (0..n.min(sheet_capacity(fh, top)))
+            .find(|&i| sheet_row_rect(fw, top, i).contains(x, y))
+            .map(ControlHit::BtRow)
+    };
+    log::info!("bt_hit fw={fw} fh={fh} top={top} n={n} at=({x},{y}) -> {hit:?}");
+    hit
 }
 
 /// Four capsule bars at a row's right edge. Quality maps to lit bars the way

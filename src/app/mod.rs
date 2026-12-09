@@ -1350,14 +1350,43 @@ pub fn run() -> std::process::ExitCode {
                     // inside it. Translate into body space and ignore clicks on
                     // the transparent ear margins — they look like desktop and
                     // must behave like desktop.
-                    let lx = x / scale - state.body_offset_x();
-                    let ly = y / scale - state.body_offset_y();
+                    let mut lx = x / scale - state.body_offset_x();
+                    let mut ly = y / scale - state.body_offset_y();
+                    // Debug sprite: ARC_CLICK_FILE holds one "lx,ly" per line;
+                    // each click consumes the next line, so a script can drive
+                    // controls exactly without solving screen geometry.
+                    if let Ok(path) = std::env::var("ARC_CLICK_FILE") {
+                        if let Ok(text) = std::fs::read_to_string(&path) {
+                            let mut lines: Vec<String> =
+                                text.lines().map(str::to_owned).collect();
+                            if !lines.is_empty() {
+                                let first = lines.remove(0);
+                                if let Some((a, b)) = first.split_once(',') {
+                                    if let (Ok(a), Ok(b)) =
+                                        (a.trim().parse(), b.trim().parse())
+                                    {
+                                        lx = a;
+                                        ly = b;
+                                        let _ = std::fs::write(&path, lines.join("\n"));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     log::info!(
-                        "click {x},{y} scale {scale} -> lx {lx:.1} ly {ly:.1} sheet {:?} expanded {}",
+                        "click {x},{y} scale {scale} -> lx {lx:.1} ly {ly:.1} sheet {:?} expanded {} island {}x{} top {:.1} tab {} vis {} wifi {} bt {}",
                         view.sheet,
-                        state.expanded()
+                        state.expanded(),
+                        view.island_width,
+                        view.island_height,
+                        ui::row_band_top(),
+                        view.active_tab,
+                        view.content_visible(),
+                        view.wifi_open,
+                        view.bt_open
                     );
                     if lx < 0.0 || lx > state.logical_width() {
+                        log::info!("guard drop lx={lx} ly={ly} lw={}", state.logical_width());
                         continue;
                     }
                     // A collapsed pill is pressable: any click inside it
@@ -1391,10 +1420,12 @@ pub fn run() -> std::process::ExitCode {
                     // hit. Content controls may be drawn close to the strip;
                     // letting them win meant a content hit swallowed the
                     // click and the island refused to leave the tab.
-                    if view.click_tab(lx, ly).is_some() {
+                    if let Some(t) = view.click_tab(lx, ly) {
+                        log::info!("tab click {t} at {lx},{ly}");
                         dbg_reason(10);
                         redraw = true;
                     } else if let Some(corner) = view.corner_at(lx, ly) {
+                        log::info!("corner hit {corner:?}");
                         match corner {
                             ui::CornerIcon::Settings => {
                                 // Same path as the tray item: raise the flag,
@@ -1405,6 +1436,7 @@ pub fn run() -> std::process::ExitCode {
                             }
                         }
                     } else if let Some(cmd) = view.media_command(lx, ly) {
+                        log::info!("media hit {cmd:?}");
                         media.send(cmd);
                         dbg_reason(4);
                         redraw = true;
@@ -1415,6 +1447,7 @@ pub fn run() -> std::process::ExitCode {
                             redraw = true;
                         }
                     } else if let Some(hit) = view.water_hit(lx, ly) {
+                        log::info!("water hit {hit:?}");
                         use crate::services::water::WaterCmd;
                         use crate::ui::water::Hit;
                         let cmd = match hit {
@@ -1440,6 +1473,7 @@ pub fn run() -> std::process::ExitCode {
                         dbg_reason(5);
                         redraw = true;
                     } else if let Some(hit) = view.calendar_hit(lx, ly) {
+                        log::info!("calendar hit {hit:?}");
                         // The grid has no visible add control; the month title
                         // pastes an `.ics` URL off the clipboard as a new
                         // subscription. Shift-click unsubscribes the last one.
@@ -1459,6 +1493,7 @@ pub fn run() -> std::process::ExitCode {
                         dbg_reason(7);
                         redraw = true;
                     } else if let Some(hit) = view.shelf_hit(lx, ly) {
+                        log::info!("shelf consumed {hit:?}");
                         // A pinned tile opens with its default handler;
                         // a missing one drops from the shelf, and shift sends
                         // that one file to LocalSend instead. A clipboard tile
@@ -1579,6 +1614,7 @@ pub fn run() -> std::process::ExitCode {
                         dbg_reason(8);
                         redraw = true;
                     } else if let Some(hit) = view.control_hit(lx, ly) {
+                        log::info!("dispatch {hit:?}");
                         // Home control center: the Wi-Fi and Bluetooth tiles open
                         // their picker sheets (the radio toggle is row 0 of the
                         // Bluetooth sheet), Dock Mode and Notch Mode act here, and
@@ -1609,6 +1645,7 @@ pub fn run() -> std::process::ExitCode {
                             }
                             ui::ControlHit::WifiPower => {
                                 let next = !view.wifi.unwrap_or(false);
+                                log::info!("wifi power click -> {next}");
                                 if crate::services::net::set_wifi(next).is_some() {
                                     view.wifi = Some(next);
                                 }
@@ -1626,6 +1663,7 @@ pub fn run() -> std::process::ExitCode {
                             ui::ControlHit::BtBack => view.bt_open = false,
                             ui::ControlHit::BtPower => {
                                 let next = !view.bluetooth.unwrap_or(false);
+                                log::info!("bt power click next={next} view={:?}", view.bluetooth);
                                 if crate::services::net::set_bluetooth(next).is_some() {
                                     view.bluetooth = Some(next);
                                 }

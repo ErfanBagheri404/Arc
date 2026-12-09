@@ -10,6 +10,8 @@ publish = false
 [dependencies]
 winreg = "0.55"
 windows-core = "0.62"
+# `wait_op` names the async op type; the `windows` crate does not re-export it.
+windows-future = "0.3"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_DirectComposition",
@@ -81,10 +83,9 @@ windows = { version = "0.62", features = [
     # Bluetooth on/off: WinRT Radio state, so the Home tile can report and
     # toggle the radio instead of only linking to Settings.
     "Devices_Radios",
-    # The Bluetooth sheet: paired devices come from WinRT DeviceInformation,
-    # so the list needs the enumeration + Bluetooth device types too.
-    "Devices_Enumeration",
-    "Devices_Bluetooth",
+    # The Bluetooth sheet: paired devices come from `bluetoothapis`
+    # (`BluetoothFindFirstDevice`), not WinRT — no async op to wedge on.
+    "Win32_Devices_Bluetooth",
     "Storage_Streams",
     "Win32_System_WinRT",
     "Win32_System_Ole",

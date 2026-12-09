@@ -76,7 +76,8 @@ static BT_BUSY: AtomicBool = AtomicBool::new(false);
 /// back while Windows catches up.
 static RADIO_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// Work for the single WinRT thread. Radios and Bluetooth both live on it.
+/// Work for the WinRT threads. Radio reads and toggles live on the radio
+/// threads; pair enumeration has its own so a wedged read cannot block it.
 enum RtJob {
     RadioState,
     BtSet(bool),
@@ -84,61 +85,103 @@ enum RtJob {
     BtScan,
 }
 
-/// Every WinRT radio/Bluetooth call runs on one long-lived MTA thread.
+impl RtJob {
+    fn name(&self) -> &'static str {
+        match self {
+            RtJob::RadioState => "RadioState",
+            RtJob::BtSet(_) => "BtSet",
+            RtJob::WifiSet(_) => "WifiSet",
+            RtJob::BtScan => "BtScan",
+        }
+    }
+}
+
+/// A long-lived MTA thread that owns every WinRT value it touches.
 ///
 /// Spawning a fresh apartment per probe tore COM state down on thread exit
 /// while async callbacks were still in flight — the heap corruption that
-/// crashed arc.exe inside ntdll and Radios.dll. One owner also serialises
-/// `GetRadiosAsync` against `SetStateAsync`, which the Radio manager dislikes.
-fn rt() -> &'static Sender<RtJob> {
+/// crashed arc.exe inside ntdll and Radios.dll. So the threads live forever.
+fn spawn(name: &str, handle: fn(RtJob)) -> Sender<RtJob> {
+    let (tx, rx) = mpsc::channel::<RtJob>();
+    let name = name.to_string();
+    let _ = std::thread::Builder::new()
+        .name(name.clone())
+        .spawn(move || {
+            // SAFETY: a fresh worker is an uninitialised apartment, so this is
+            // the one legal init; WinRT values stay on this thread.
+            unsafe {
+                windows::Win32::System::WinRT::RoInitialize(
+                    windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+                )
+            }
+            .ok();
+            while let Ok(job) = rx.recv() {
+                log::info!("{name} job {}", job.name());
+                handle(job);
+            }
+        });
+    tx
+}
+
+/// Reads and toggles share this one thread on purpose. Two WinRT threads
+/// calling `GetRadiosAsync` at once wedged the next `SetStateAsync` forever:
+/// the radio never changed and every later click queued behind it. Serialising
+/// every radio call on one thread costs at most one 2 s probe before a toggle.
+fn rt_radio() -> &'static Sender<RtJob> {
     static RT: OnceLock<Sender<RtJob>> = OnceLock::new();
     RT.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<RtJob>();
-        let _ = std::thread::Builder::new()
-            .name("winrt".into())
-            .spawn(move || {
-                // SAFETY: a fresh worker is an uninitialised apartment, so this
-                // is the one legal init; every WinRT value below is created,
-                // used and dropped on this same thread.
-                unsafe {
-                    windows::Win32::System::WinRT::RoInitialize(
-                        windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-                    )
-                }
-                .ok();
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        RtJob::RadioState => {
-                            let epoch = RADIO_EPOCH.load(AtomicOrdering::SeqCst);
-                            let (wifi, bt) = radio_states_probe();
-                            // Drop the answer if a toggle landed while the probe
-                            // was running; it describes the old radio state.
-                            if RADIO_EPOCH.load(AtomicOrdering::SeqCst) == epoch {
-                                WIFI.store(wifi.map_or(2, u8::from), AtomicOrdering::Relaxed);
-                                BT.store(bt.map_or(2, u8::from), AtomicOrdering::Relaxed);
-                            }
-                            BT_BUSY.store(false, AtomicOrdering::Relaxed);
-                        }
-                        RtJob::BtSet(on) => {
-                            set_radio_now(windows::Devices::Radios::RadioKind::Bluetooth, on);
-                        }
-                        RtJob::WifiSet(on) => {
-                            log::info!("wifi set job {on}");
-                            set_radio_now(windows::Devices::Radios::RadioKind::WiFi, on);
-                        }
-                        RtJob::BtScan => {
-                            let mut devs = bt_devices_probe();
-                            devs.sort_by(|a, b| {
-                                b.connected
-                                    .cmp(&a.connected)
-                                    .then_with(|| a.name.cmp(&b.name))
-                            });
-                            *BT_DEVS.lock().unwrap_or_else(|e| e.into_inner()) = (false, devs);
-                        }
+        spawn("winrt-radio", |job| match job {
+            RtJob::RadioState => {
+                let epoch = RADIO_EPOCH.load(AtomicOrdering::SeqCst);
+                // A timed-out probe answers nothing: keep the cache rather
+                // than blanking the switches.
+                if let Some((wifi, bt)) = radio_states_probe() {
+                    // Drop the answer if a toggle landed while the probe was
+                    // running; it describes the old state.
+                    if RADIO_EPOCH.load(AtomicOrdering::SeqCst) == epoch {
+                        WIFI.store(wifi.map_or(2, u8::from), AtomicOrdering::Relaxed);
+                        BT.store(bt.map_or(2, u8::from), AtomicOrdering::Relaxed);
                     }
                 }
-            });
-        tx
+                BT_BUSY.store(false, AtomicOrdering::Relaxed);
+            }
+            RtJob::BtSet(_) | RtJob::WifiSet(_) => log::warn!("set on the probe thread"),
+            RtJob::BtScan => log::warn!("BtScan on the radio thread"),
+        })
+    })
+}
+
+/// Pair enumeration runs here so a wedged radio call never swallows the
+/// picker's list. The thread lives forever like the others.
+fn rt_bt() -> &'static Sender<RtJob> {
+    static RT: OnceLock<Sender<RtJob>> = OnceLock::new();
+    RT.get_or_init(|| {
+        spawn("bt-scan", |job| match job {
+            RtJob::BtScan => {
+                let mut devs = bt_devices_probe();
+                devs.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.cmp(&b.name)));
+                *BT_DEVS.lock().unwrap_or_else(|e| e.into_inner()) = (false, devs);
+            }
+            _ => log::warn!("non-scan job on bt thread"),
+        })
+    })
+}
+
+/// Toggles live here, not on the probe thread. `GetRadiosAsync` can wedge for
+/// good on a busy Radio manager; when that happened every queued set sat
+/// behind the dead probe and every switch did nothing. One thread applies
+/// sets, so an in-flight probe can never eat a click.
+fn rt_set() -> &'static Sender<RtJob> {
+    static RT: OnceLock<Sender<RtJob>> = OnceLock::new();
+    RT.get_or_init(|| {
+        spawn("winrt-set", |job| match job {
+            RtJob::BtSet(on) => apply_radio(windows::Devices::Radios::RadioKind::Bluetooth, on),
+            RtJob::WifiSet(on) => {
+                log::info!("wifi set job {on}");
+                apply_radio(windows::Devices::Radios::RadioKind::WiFi, on);
+            }
+            _ => log::warn!("non-set job on the set thread"),
+        })
     })
 }
 
@@ -155,7 +198,22 @@ fn rt() -> &'static Sender<RtJob> {
 /// A kind the machine lacks comes back `None`.
 fn radios_on() -> (Option<bool>, Option<bool>) {
     if !BT_BUSY.swap(true, AtomicOrdering::Relaxed) {
-        let _ = rt().send(RtJob::RadioState);
+        // A probe per frame is what wedged the Radio manager in the first
+        // place: open a sheet and the frame loop kept asking until the factory
+        // call blocked and every later click queued behind the corpse. Once per
+        // few seconds is plenty for a radio toggle; the cache answers in
+        // between.
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let now = std::time::Instant::now();
+        let start = *START.get_or_init(|| now);
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let secs = now.duration_since(start).as_secs();
+        let seen = LAST.load(AtomicOrdering::Relaxed);
+        if secs.saturating_sub(seen) >= 60 && LAST.compare_exchange(seen, secs, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed).is_ok() {
+            let _ = rt_radio().send(RtJob::RadioState);
+        } else {
+            BT_BUSY.store(false, AtomicOrdering::Relaxed);
+        }
     }
     let read = |a: &AtomicU8| match a.load(AtomicOrdering::Relaxed) {
         1 => Some(true),
@@ -170,24 +228,56 @@ pub fn bluetooth_on() -> Option<bool> {
     radios_on().1
 }
 
-fn radio_states_probe() -> (Option<bool>, Option<bool>) {
+/// How long a WinRT async op may run before the worker walks away.
+const PROBE_MS: u64 = 2_000;
+const SET_MS: u64 = 5_000;
+
+/// Waits up to `ms` for a WinRT async op, then gives up.
+///
+/// `.join()` blocks forever when the Radio manager never completes a call —
+/// seen right after a toggle — and every WinRT call shares one worker, so one
+/// wedged `GetRadiosAsync` silently ended every later radio action. Polling
+/// `Status()` lets the worker abandon the op and keep serving.
+fn wait_op<T: windows_core::RuntimeType + 'static>(
+    op: &windows_future::IAsyncOperation<T>,
+    ms: u64,
+) -> Option<T> {
+    use std::time::{Duration, Instant};
+    use windows_future::AsyncStatus;
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    let mut last = None;
+    loop {
+        match op.Status() {
+            Ok(s) if Some(s) != last => {
+                log::info!("probe: status {s:?}");
+                last = Some(s);
+                continue;
+            }
+            Ok(AsyncStatus::Completed) => return op.GetResults().ok(),
+            Ok(AsyncStatus::Started) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn radio_states_probe() -> Option<(Option<bool>, Option<bool>)> {
     use windows::Devices::Radios::{Radio, RadioKind};
 
     let mut wifi = None;
     let mut bt = None;
-    let Ok(radios) = Radio::GetRadiosAsync()
-        .ok()
-        .and_then(|a| a.join().ok())
-        .ok_or(())
-    else {
-        return (None, None);
-    };
-    let Ok(n) = radios.Size() else {
-        return (None, None);
-    };
+    log::info!("probe: factory");
+    let op = Radio::GetRadiosAsync().ok()?;
+    log::info!("probe: op");
+    let radios = wait_op(&op, PROBE_MS)?;
+    log::info!("probe: answered");
+    let n = radios.Size().ok()?;
+    log::info!("probe: size {n}");
     for i in 0..n {
         let Ok(radio) = radios.GetAt(i) else { continue };
         let Ok(kind) = radio.Kind() else { continue };
+        log::info!("probe: radio {i} {kind:?}");
         let on = radio.State().ok() == Some(windows::Devices::Radios::RadioState::On);
         match kind {
             RadioKind::WiFi => wifi = Some(on),
@@ -195,7 +285,7 @@ fn radio_states_probe() -> (Option<bool>, Option<bool>) {
             _ => {}
         }
     }
-    (wifi, bt)
+    Some((wifi, bt))
 }
 
 /// Set the first Bluetooth radio's state, optimistically.
@@ -206,7 +296,7 @@ fn radio_states_probe() -> (Option<bool>, Option<bool>) {
 pub fn set_bluetooth(on: bool) -> Option<bool> {
     RADIO_EPOCH.fetch_add(1, AtomicOrdering::SeqCst);
     BT.store(u8::from(on), AtomicOrdering::Relaxed);
-    let _ = rt().send(RtJob::BtSet(on));
+    let _ = rt_set().send(RtJob::BtSet(on));
     Some(on)
 }
 
@@ -218,7 +308,9 @@ static WIFI: AtomicU8 = AtomicU8::new(2);
 pub fn set_wifi(on: bool) -> Option<bool> {
     RADIO_EPOCH.fetch_add(1, AtomicOrdering::SeqCst);
     WIFI.store(u8::from(on), AtomicOrdering::Relaxed);
-    let _ = rt().send(RtJob::WifiSet(on));
+    if let Err(e) = rt_set().send(RtJob::WifiSet(on)) {
+        log::error!("wifi set send failed: {e}");
+    }
     Some(on)
 }
 
@@ -232,46 +324,61 @@ pub fn wifi_requested() -> Option<bool> {
     }
 }
 
-/// Flip the first radio of `kind`. Both WinRT joins block the caller, so this
-/// only ever runs on the `winrt` worker.
+/// Apply a toggle off the hot path. `SetStateAsync` itself can block for a
+/// minute or forever (turning Bluetooth off waits for connected devices), and
+/// that call is not cancellable, so it gets a throwaway thread per job. A
+/// wedged call then costs one leaked thread instead of freezing every later
+/// toggle behind it.
+fn apply_radio(kind: windows::Devices::Radios::RadioKind, on: bool) {
+    std::thread::spawn(move || {
+        // SAFETY: fresh thread is an uninitialised apartment; WinRT values
+        // stay local to it.
+        unsafe {
+            windows::Win32::System::WinRT::RoInitialize(
+                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+            )
+        }
+        .ok();
+        set_radio_now(kind, on);
+    });
+}
+
+/// Flip the first radio of `kind`. Both WinRT waits block the caller, so this
+/// never runs on the UI or probe thread.
 fn set_radio_now(kind: windows::Devices::Radios::RadioKind, on: bool) -> Option<bool> {
     use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioState};
-    let radios = Radio::GetRadiosAsync().ok().and_then(|o| o.join().ok())?;
-    for i in 0..radios.Size().ok()? {
-        let radio = radios.GetAt(i).ok()?;
-        if radio.Kind().ok()? != kind {
-            continue;
-        }
-        log::info!("radio set start {kind:?} -> {on}");
-        let res = radio
-            .SetStateAsync(if on {
-                RadioState::On
-            } else {
-                // `Disabled` is the policy state; SetStateAsync rejects it
-                // with E_INVALIDARG. Only On and Off are settable.
-                RadioState::Off
-            })
-            .ok()
-            .and_then(|op| op.join().ok());
-        let cache = if kind == windows::Devices::Radios::RadioKind::Bluetooth {
-            &BT
+    let radios = Radio::GetRadiosAsync().ok().and_then(|o| wait_op(&o, SET_MS))?;
+    let radio = (0..radios.Size().ok()?)
+        .filter_map(|i| radios.GetAt(i).ok())
+        .find(|r| r.Kind().ok() == Some(kind))?;
+    log::info!("radio set start {kind:?} -> {on}");
+    let res = radio
+        .SetStateAsync(if on {
+            RadioState::On
         } else {
-            &WIFI
-        };
-        // A failed set leaves the radio where it was; clear the cache so the
-        // next probe reports the truth instead of what we wished for.
-        log::info!("radio {kind:?} -> {on}: {res:?}");
-        cache.store(
-            if res == Some(RadioAccessStatus::Allowed) {
-                u8::from(on)
-            } else {
-                2
-            },
-            AtomicOrdering::Relaxed,
-        );
-        return res.map(|_| on);
-    }
-    None
+            // `Disabled` is the policy state; SetStateAsync rejects it
+            // with E_INVALIDARG. Only On and Off are settable.
+            RadioState::Off
+        })
+        .ok()
+        .and_then(|op| wait_op(&op, SET_MS));
+    let cache = if kind == windows::Devices::Radios::RadioKind::Bluetooth {
+        &BT
+    } else {
+        &WIFI
+    };
+    // A failed set leaves the radio where it was; clear the cache so the
+    // next probe reports the truth instead of what we wished for.
+    log::info!("radio {kind:?} -> {on}: {res:?}");
+    cache.store(
+        if res == Some(RadioAccessStatus::Allowed) {
+            u8::from(on)
+        } else {
+            2
+        },
+        AtomicOrdering::Relaxed,
+    );
+    res.map(|_| on)
 }
 
 /// Whether the machine currently reports a network connection.
@@ -532,11 +639,11 @@ mod tests {
     #[ignore = "toggles the real Bluetooth radio"]
     fn bluetooth_radio_toggles() {
         use windows::Devices::Radios::RadioKind;
-        let before = radio_states_probe().1.expect("no Bluetooth radio");
+        let before = radio_states_probe().expect("probe").1.expect("no Bluetooth radio");
         assert_eq!(set_radio_now(RadioKind::Bluetooth, !before), Some(!before));
-        assert_eq!(radio_states_probe().1, Some(!before), "radio did not follow the set");
+        assert_eq!(radio_states_probe().expect("probe").1, Some(!before), "radio did not follow the set");
         assert_eq!(set_radio_now(RadioKind::Bluetooth, before), Some(before));
-        assert_eq!(radio_states_probe().1, Some(before), "radio was not restored");
+        assert_eq!(radio_states_probe().expect("probe").1, Some(before), "radio was not restored");
     }
 
     /// The Wi-Fi half of the same path, because Bluetooth passing says nothing
@@ -545,14 +652,14 @@ mod tests {
     #[ignore = "toggles the real Wi-Fi radio"]
     fn wifi_radio_toggles() {
         use windows::Devices::Radios::RadioKind;
-        let before = radio_states_probe().0.expect("no Wi-Fi radio exposed");
+        let before = radio_states_probe().expect("probe").0.expect("no Wi-Fi radio exposed");
         let set = set_radio_now(RadioKind::WiFi, !before);
-        let after = radio_states_probe().0;
+        let after = radio_states_probe().expect("probe").0;
         println!("wifi before={before} set={set:?} after={after:?}");
         assert_eq!(set, Some(!before));
         assert_eq!(after, Some(!before), "Wi-Fi radio did not follow the set");
         assert_eq!(set_radio_now(RadioKind::WiFi, before), Some(before));
-        assert_eq!(radio_states_probe().0, Some(before), "Wi-Fi not restored");
+        assert_eq!(radio_states_probe().expect("probe").0, Some(before), "Wi-Fi not restored");
     }
 }
 
@@ -649,7 +756,7 @@ pub fn bt_scan_now() {
         }
         g.0 = true;
     }
-    let _ = rt().send(RtJob::BtScan);
+    let _ = rt_bt().send(RtJob::BtScan);
 }
 
 /// Snapshot of `(scanning, devices)`, cheap enough for a 200 ms poll.
@@ -658,38 +765,53 @@ pub fn bt_devices() -> (bool, Vec<BtDev>) {
 }
 
 /// Paired devices only: the picker is a connector, not a discovery UI.
+/// `bluetoothapis` walks the cached/remembered devices; no inquiry, so this
+/// never pokes a radio and cannot wedge like a WinRT async op can.
 fn bt_devices_probe() -> Vec<BtDev> {
-    use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice};
-    use windows::Devices::Enumeration::DeviceInformation;
+    use windows::Win32::Devices::Bluetooth::{
+        BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
+        BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
+    };
 
+    let search = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+        dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+        fReturnAuthenticated: true.into(),
+        fReturnRemembered: true.into(),
+        fReturnConnected: true.into(),
+        // Unknown devices need an inquiry; the picker lists known ones only.
+        fReturnUnknown: false.into(),
+        fIssueInquiry: false.into(),
+        cTimeoutMultiplier: 1,
+        hRadio: Default::default(),
+    };
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        ..Default::default()
+    };
     let mut out = Vec::new();
-    let Ok(sel) = BluetoothDevice::GetDeviceSelectorFromPairingState(true) else {
+    // SAFETY: `search` and `info` are fully initialised and outlive the find
+    // handle, which is closed before returning.
+    let Ok(find) = (unsafe { BluetoothFindFirstDevice(&search, &mut info) }) else {
         return out;
     };
-    let Ok(infos) = DeviceInformation::FindAllAsyncAqsFilter(&sel).and_then(|op| op.join()) else {
-        return out;
-    };
-    let Ok(n) = infos.Size() else { return out };
-    for i in 0..n {
-        let Some(dev) = infos
-            .GetAt(i)
-            .ok()
-            .and_then(|info| info.Id().ok())
-            .and_then(|id| BluetoothDevice::FromIdAsync(&id).ok())
-            .and_then(|op| op.join().ok())
-        else {
-            continue;
-        };
-        let name = dev.Name().map(|s| s.to_string()).unwrap_or_default();
-        if name.is_empty() {
-            continue;
+    loop {
+        let name = String::from_utf16_lossy(
+            &info.szName[..info.szName.iter().position(|c| *c == 0).unwrap_or(0)],
+        );
+        if !name.is_empty() {
+            out.push(BtDev {
+                name,
+                connected: info.fConnected.as_bool(),
+            });
         }
-        let connected = dev
-            .ConnectionStatus()
-            .map(|s| s == BluetoothConnectionStatus::Connected)
-            .unwrap_or(false);
-        out.push(BtDev { name, connected });
+        info.dwSize = std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32;
+        // SAFETY: `find` is still open here and `info` is the same buffer.
+        if unsafe { BluetoothFindNextDevice(find, &mut info) }.is_err() {
+            break;
+        }
     }
+    // SAFETY: the handle came from BluetoothFindFirstDevice and is closed once.
+    let _ = unsafe { BluetoothFindDeviceClose(find) };
     out
 }
 
