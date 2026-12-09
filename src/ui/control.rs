@@ -535,8 +535,15 @@ fn home_content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
     // few frames and fades back out instead of snapping under the cursor.
     let hov = state.ctl_hover.value().clamp(0.0, 1.0);
 
-    let ssid_text = state.ssid.clone().unwrap_or_else(|| "Offline".into());
-    let wifi_on = state.ssid.is_some();
+    // The radio state is the truth the switch follows; the SSID only fills
+    // the subtitle. A stale association with the radio off must not light
+    // the tile.
+    let wifi_on = state.wifi.unwrap_or_else(|| state.ssid.is_some());
+    let ssid_text = if !wifi_on {
+        "Off".into()
+    } else {
+        state.ssid.clone().unwrap_or_else(|| "On".into())
+    };
     let bt = state.bluetooth;
     let bt_on = bt.unwrap_or(false);
     let pinned = state.pinned;

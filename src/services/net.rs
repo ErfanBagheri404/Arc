@@ -124,9 +124,11 @@ fn spawn(name: &str, handle: fn(RtJob)) -> Sender<RtJob> {
 }
 
 /// Reads and toggles share this one thread on purpose. Two WinRT threads
-/// calling `GetRadiosAsync` at once wedged the next `SetStateAsync` forever:
-/// the radio never changed and every later click queued behind it. Serialising
-/// every radio call on one thread costs at most one 2 s probe before a toggle.
+/// calling into Radios.dll at once (a probe landing inside a set) corrupted
+/// its COM state and took the process down in an access violation; earlier,
+/// two concurrent `GetRadiosAsync` calls wedged `SetStateAsync` forever.
+/// Serialising every radio call here costs at most one probe before a toggle,
+/// and `wait_op` keeps a wedged call from holding the thread.
 fn rt_radio() -> &'static Sender<RtJob> {
     static RT: OnceLock<Sender<RtJob>> = OnceLock::new();
     RT.get_or_init(|| {
@@ -145,7 +147,13 @@ fn rt_radio() -> &'static Sender<RtJob> {
                 }
                 BT_BUSY.store(false, AtomicOrdering::Relaxed);
             }
-            RtJob::BtSet(_) | RtJob::WifiSet(_) => log::warn!("set on the probe thread"),
+            RtJob::BtSet(on) => {
+                set_radio_now(windows::Devices::Radios::RadioKind::Bluetooth, on);
+            }
+            RtJob::WifiSet(on) => {
+                log::info!("wifi set job {on}");
+                set_radio_now(windows::Devices::Radios::RadioKind::WiFi, on);
+            }
             RtJob::BtScan => log::warn!("BtScan on the radio thread"),
         })
     })
@@ -167,24 +175,6 @@ fn rt_bt() -> &'static Sender<RtJob> {
     })
 }
 
-/// Toggles live here, not on the probe thread. `GetRadiosAsync` can wedge for
-/// good on a busy Radio manager; when that happened every queued set sat
-/// behind the dead probe and every switch did nothing. One thread applies
-/// sets, so an in-flight probe can never eat a click.
-fn rt_set() -> &'static Sender<RtJob> {
-    static RT: OnceLock<Sender<RtJob>> = OnceLock::new();
-    RT.get_or_init(|| {
-        spawn("winrt-set", |job| match job {
-            RtJob::BtSet(on) => apply_radio(windows::Devices::Radios::RadioKind::Bluetooth, on),
-            RtJob::WifiSet(on) => {
-                log::info!("wifi set job {on}");
-                apply_radio(windows::Devices::Radios::RadioKind::WiFi, on);
-            }
-            _ => log::warn!("non-set job on the set thread"),
-        })
-    })
-}
-
 /// The first Bluetooth radio's `State == On`, or `None` if there is no radio
 /// or the query fails. The kind filter matters on machines that report an
 /// "Unknown" or "Cellular" radio first.
@@ -200,16 +190,20 @@ fn radios_on() -> (Option<bool>, Option<bool>) {
     if !BT_BUSY.swap(true, AtomicOrdering::Relaxed) {
         // A probe per frame is what wedged the Radio manager in the first
         // place: open a sheet and the frame loop kept asking until the factory
-        // call blocked and every later click queued behind the corpse. Once per
-        // few seconds is plenty for a radio toggle; the cache answers in
-        // between.
+        // call blocked and every later click queued behind the corpse. One
+        // probe a second keeps the switches honest when the OS flips a radio
+        // behind the app (F11, vendor keys); the cache answers in between.
         static START: OnceLock<std::time::Instant> = OnceLock::new();
         let now = std::time::Instant::now();
         let start = *START.get_or_init(|| now);
         static LAST: AtomicU64 = AtomicU64::new(0);
-        let secs = now.duration_since(start).as_secs();
+        let ms = now.duration_since(start).as_millis() as u64;
         let seen = LAST.load(AtomicOrdering::Relaxed);
-        if secs.saturating_sub(seen) >= 60 && LAST.compare_exchange(seen, secs, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed).is_ok() {
+        if ms.saturating_sub(seen) >= 1_000
+            && LAST
+                .compare_exchange(seen, ms, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+                .is_ok()
+        {
             let _ = rt_radio().send(RtJob::RadioState);
         } else {
             BT_BUSY.store(false, AtomicOrdering::Relaxed);
@@ -296,7 +290,7 @@ fn radio_states_probe() -> Option<(Option<bool>, Option<bool>)> {
 pub fn set_bluetooth(on: bool) -> Option<bool> {
     RADIO_EPOCH.fetch_add(1, AtomicOrdering::SeqCst);
     BT.store(u8::from(on), AtomicOrdering::Relaxed);
-    let _ = rt_set().send(RtJob::BtSet(on));
+    let _ = rt_radio().send(RtJob::BtSet(on));
     Some(on)
 }
 
@@ -308,7 +302,7 @@ static WIFI: AtomicU8 = AtomicU8::new(2);
 pub fn set_wifi(on: bool) -> Option<bool> {
     RADIO_EPOCH.fetch_add(1, AtomicOrdering::SeqCst);
     WIFI.store(u8::from(on), AtomicOrdering::Relaxed);
-    if let Err(e) = rt_set().send(RtJob::WifiSet(on)) {
+    if let Err(e) = rt_radio().send(RtJob::WifiSet(on)) {
         log::error!("wifi set send failed: {e}");
     }
     Some(on)
@@ -324,27 +318,8 @@ pub fn wifi_requested() -> Option<bool> {
     }
 }
 
-/// Apply a toggle off the hot path. `SetStateAsync` itself can block for a
-/// minute or forever (turning Bluetooth off waits for connected devices), and
-/// that call is not cancellable, so it gets a throwaway thread per job. A
-/// wedged call then costs one leaked thread instead of freezing every later
-/// toggle behind it.
-fn apply_radio(kind: windows::Devices::Radios::RadioKind, on: bool) {
-    std::thread::spawn(move || {
-        // SAFETY: fresh thread is an uninitialised apartment; WinRT values
-        // stay local to it.
-        unsafe {
-            windows::Win32::System::WinRT::RoInitialize(
-                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-            )
-        }
-        .ok();
-        set_radio_now(kind, on);
-    });
-}
-
 /// Flip the first radio of `kind`. Both WinRT waits block the caller, so this
-/// never runs on the UI or probe thread.
+/// only ever runs on the radio worker.
 fn set_radio_now(kind: windows::Devices::Radios::RadioKind, on: bool) -> Option<bool> {
     use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioState};
     let radios = Radio::GetRadiosAsync().ok().and_then(|o| wait_op(&o, SET_MS))?;
