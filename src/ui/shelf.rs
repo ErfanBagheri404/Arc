@@ -71,6 +71,26 @@ pub fn zone_rect(fw: f32, top: f32, aspect: f32) -> Rect {
     Rect::new(left, row.y, (row.x + row.w - left).max(0.0), row.h)
 }
 
+/// The tray as it is actually drawn and hit: the row's zone carried down to
+/// the dock's edge, so the empty space under the row is drop target too.
+/// Tiles keep their top-left origin, so [`thumb_rects`] stays row-sized.
+pub fn dock_rect(fw: f32, fh: f32, top: f32, aspect: f32) -> Rect {
+    let z = zone_rect(fw, top, aspect);
+    let bottom = (fh - crate::ui::FOOTER_BOTTOM_PAD).max(z.y + z.h);
+    Rect::new(z.x, z.y, z.w, bottom - z.y)
+}
+
+/// The dock's clear-all mark, ringed in the tray's top-right corner.
+pub fn dock_trash(fw: f32, fh: f32, top: f32, aspect: f32) -> Rect {
+    let z = dock_rect(fw, fh, top, aspect);
+    Rect::new(
+        z.x + z.w - DOCK_TRASH - 10.0,
+        z.y + 10.0,
+        DOCK_TRASH,
+        DOCK_TRASH,
+    )
+}
+
 /// The Camera tile in the row's first cell, ahead of the shelf. It lives on
 /// the shelf rather than the control tab's circle row: a seventh circle
 /// crowded the refresh toggle on narrow frames, and a shelf tile can show
@@ -225,18 +245,8 @@ fn dashed_border(rect: Rect, radius: f32) -> Vec<Node> {
 /// reference's per-tile focus ring.
 const HOVER_RING: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.22);
 
-/// Corner delete mark on a hovered pinned tile.
-const TRASH_SIZE: f32 = 18.0;
-
-/// The delete mark's rect inside a thumbnail.
-fn trash_rect(r: Rect) -> Rect {
-    Rect::new(
-        r.x + r.w - TRASH_SIZE - 4.0,
-        r.y + 4.0,
-        TRASH_SIZE,
-        TRASH_SIZE,
-    )
-}
+/// The dock's clear-all mark: one per tray, not one per tile.
+const DOCK_TRASH: f32 = 24.0;
 
 /// A soft 2 px halo outside the hovered tile, the reference's faint bloom.
 fn hover_halo(r: Rect) -> Node {
@@ -264,7 +274,7 @@ pub fn content(
 ) -> Vec<Node> {
     let mut out = Vec::new();
     let aspect = feed_aspect(frame.map(|v| &v[..]));
-    let zone = zone_rect(fw, top, aspect);
+    let zone = dock_rect(fw, fh, top, aspect);
     let cam = camera_rect(fw, top, aspect);
     let cam_style = TextStyle::numeric(11.0);
     let cam_lh = line_height(&cam_style);
@@ -370,27 +380,47 @@ pub fn content(
         children: tray,
     });
 
+    // One clear-all mark for the whole tray, in the dock's top-right corner:
+    // per-tile delete corners covered the thumbnails they sat on.
+    let t = dock_trash(fw, fh, top, aspect);
+    let live = !items.is_empty();
+    out.push(Node::RoundRect {
+        rect: put(fw, fh, t),
+        radii: CornerRadii::uniform(t.w * 0.5),
+        fill: Rgba::rgba(0.0, 0.0, 0.0, if live { 0.45 } else { 0.2 }),
+    });
+    out.push(Node::Glyph {
+        rect: put(
+            fw,
+            fh,
+            Rect::new(t.x + 3.0, t.y + 3.0, t.w - 6.0, t.h - 6.0),
+        ),
+        name: "trash",
+        color: Rgba::rgba(1.0, 1.0, 1.0, if live { 0.9 } else { 0.3 }),
+    });
+
     if items.is_empty() && clips.is_empty() {
-        // Empty zone: tray glyph over the hint, the pair centred as a block —
-        // the reference stacks an icon above its line instead of leaving the
-        // text floating in the zone's middle.
+        // Empty dock: tray glyph over the hint, the pair centred as a block on
+        // the dock itself — the zone's full width and height — so the clear
+        // mark in the corner can't shove the hint off-centre.
         let style = TextStyle::numeric(12.0);
         let th = line_height(&style);
         let glyph = 24.0;
         let gap = 8.0;
         let block = glyph + gap + th;
+        let cx = zone.x + zone.w / 2.0;
         let top_y = zone.y + ((zone.h - block) / 2.0).max(0.0);
         out.push(Node::Glyph {
             rect: put(
                 fw,
                 fh,
-                Rect::new(zone.x + (zone.w - glyph) / 2.0, top_y, glyph, glyph),
+                Rect::new(cx - glyph / 2.0, top_y, glyph, glyph),
             ),
             name: "tray",
             color: Rgba::rgba(1.0, 1.0, 1.0, 0.45),
         });
         out.push(Node::Text {
-            rect: put(fw, fh, Rect::new(zone.x, top_y + glyph + gap, zone.w, th)),
+            rect: put(fw, fh, Rect::new(0.0, top_y + glyph + gap, fw, th)),
             text: "Drop files here to pin them".to_string(),
             style: TextStyle {
                 color: Rgba::rgba(1.0, 1.0, 1.0, 0.55),
@@ -477,23 +507,6 @@ pub fn content(
         });
         if hot {
             out.extend(ring(r));
-            // A hovered pin wears a delete mark in its top-right corner:
-            // clicking the mark unpins; clicking anywhere else opens.
-            let t = trash_rect(r);
-            out.push(Node::RoundRect {
-                rect: put(
-                    fw,
-                    fh,
-                    Rect::new(t.x - 3.0, t.y - 3.0, t.w + 6.0, t.h + 6.0),
-                ),
-                radii: CornerRadii::uniform((t.w + 6.0) * 0.5),
-                fill: Rgba::rgba(0.0, 0.0, 0.0, 0.55),
-            });
-            out.push(Node::Glyph {
-                rect: put(fw, fh, t),
-                name: "trash",
-                color: Rgba::rgba(1.0, 1.0, 1.0, 0.9),
-            });
         }
     }
     // A copied clipboard entry has no file to thumbnail: the same tile, its
@@ -589,17 +602,17 @@ pub fn tile_at(
         .position(|r| r.contains(x, y))
 }
 
-/// What a click hits on the shelf row: the Camera tile, a thumbnail's
-/// combined index (pinned files first, then clipboard entries), or the
-/// delete mark of a pinned tile.
+/// What a click hits on the shelf: the Camera tile, a thumbnail's combined
+/// index (pinned files first, then clipboard entries), or the dock's clear-all
+/// mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
     /// The Camera tile: copy the live frame, or start the pipeline.
     Camera,
     /// A thumbnail under `index`.
     Tile(usize),
-    /// The delete mark on the pinned tile at `index`.
-    Remove(usize),
+    /// The tray's clear-all mark: unpin every file.
+    Clear,
 }
 
 impl Hit {
@@ -607,8 +620,8 @@ impl Hit {
     /// Camera tile wears no lift, so its slot matches no drawn tile.
     pub fn index(self) -> usize {
         match self {
-            Hit::Tile(i) | Hit::Remove(i) => i,
-            Hit::Camera => usize::MAX,
+            Hit::Tile(i) => i,
+            Hit::Camera | Hit::Clear => usize::MAX,
         }
     }
 }
@@ -616,6 +629,7 @@ impl Hit {
 /// The same geometry as [`tile_at`], resolved to what to act on.
 pub fn click(
     fw: f32,
+    fh: f32,
     top: f32,
     items: &[Item],
     clips: usize,
@@ -626,16 +640,12 @@ pub fn click(
     if camera_rect(fw, top, aspect).contains(x, y) {
         return Some(Hit::Camera);
     }
-    let hit = tile_at(fw, top, items, clips, x, y, aspect)?;
-    // Pinned tiles carry a delete mark in their top-right corner; it sits
-    // inside the thumbnail, so it wins over the open action.
-    if hit < items.len() {
-        let r = thumb_rects(fw, top, items.len() + clips, aspect)[hit];
-        if trash_rect(r).contains(x, y) {
-            return Some(Hit::Remove(hit));
-        }
+    // The clear-all mark floats over the tray's corner: it wins over any tile
+    // underneath, and Empty shelves have nothing to clear.
+    if !items.is_empty() && dock_trash(fw, fh, top, aspect).contains(x, y) {
+        return Some(Hit::Clear);
     }
-    Some(Hit::Tile(hit))
+    Some(Hit::Tile(tile_at(fw, top, items, clips, x, y, aspect)?))
 }
 
 #[cfg(test)]
@@ -739,6 +749,24 @@ mod tests {
             Node::Group { children, .. }
                 if children.iter().filter(|c| matches!(c, Node::RoundRect { .. })).count() > 4
         )));
+        // The hint centres on the dock's own middle — the zone's full width and
+        // height — not a width narrowed by the clear mark in the corner.
+        let glyph = nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Glyph { rect, name, .. } if *name == "tray" => Some(*rect),
+                _ => None,
+            })
+            .expect("tray glyph");
+        let dock = dock_rect(400.0, 300.0, 0.0, FEED_ASPECT);
+        assert!(
+            (glyph.x + glyph.w / 2.0 - (dock.x + dock.w / 2.0)).abs() < 0.5,
+            "hint sits on the dock's centre line: {glyph:?} vs {dock:?}"
+        );
+        assert!(
+            glyph.y > dock.y && glyph.y + glyph.h < dock.y + dock.h,
+            "hint stays inside the tall dock: {glyph:?} vs {dock:?}"
+        );
     }
 
     #[test]
@@ -747,9 +775,11 @@ mod tests {
         assert!(rects[0].x < rects[1].x, "same row, to the right");
         assert!(rects[9 - 1].y >= rects[0].y);
         let zone = zone_rect(400.0, 0.0, FEED_ASPECT);
-        assert!(rects
-            .iter()
-            .all(|r| r.x >= zone.x && r.x + r.w <= zone.x + zone.w));
+        assert!(
+            rects
+                .iter()
+                .all(|r| r.x >= zone.x && r.x + r.w <= zone.x + zone.w)
+        );
     }
 
     #[test]
@@ -770,9 +800,11 @@ mod tests {
             .filter(|n| matches!(n, Node::Image { .. }))
             .count();
         assert_eq!(images, 1);
-        assert!(nodes
-            .iter()
-            .any(|n| matches!(n, Node::Text { text, .. } if text == "TXT")));
+        assert!(
+            nodes
+                .iter()
+                .any(|n| matches!(n, Node::Text { text, .. } if text == "TXT"))
+        );
     }
 
     #[test]
@@ -821,11 +853,20 @@ mod tests {
         let clips = 1; // a clipboard tile sits past the pinned files
         let r = thumb_rects(400.0, 0.0, 3, FEED_ASPECT)[2];
         assert_eq!(
-            click(400.0, 0.0, &items, clips, r.x + 2.0, r.y + 2.0, FEED_ASPECT),
+            click(
+                400.0,
+                300.0,
+                0.0,
+                &items,
+                clips,
+                r.x + 2.0,
+                r.y + 2.0,
+                FEED_ASPECT
+            ),
             Some(Hit::Tile(2))
         );
         assert_eq!(
-            click(400.0, 0.0, &items, clips, -5.0, -5.0, FEED_ASPECT),
+            click(400.0, 300.0, 0.0, &items, clips, -5.0, -5.0, FEED_ASPECT),
             None
         );
         assert_eq!(Hit::Tile(2).index(), 2);
@@ -931,9 +972,11 @@ mod tests {
             None,
         );
         // Not surfaced yet: the tile is not in the scene at all.
-        assert!(!born
-            .iter()
-            .any(|n| matches!(n, Node::Text { text, .. } if text == "a.png")));
+        assert!(
+            !born
+                .iter()
+                .any(|n| matches!(n, Node::Text { text, .. } if text == "a.png"))
+        );
         let landed = content(
             400.0,
             400.0,
@@ -945,9 +988,11 @@ mod tests {
             crate::ui::CameraState::Off,
             None,
         );
-        assert!(landed
-            .iter()
-            .any(|n| matches!(n, Node::Text { text, .. } if text == "a.png")));
+        assert!(
+            landed
+                .iter()
+                .any(|n| matches!(n, Node::Text { text, .. } if text == "a.png"))
+        );
     }
 
     #[test]
@@ -965,6 +1010,7 @@ mod tests {
         assert_eq!(
             click(
                 400.0,
+                300.0,
                 0.0,
                 &[],
                 0,
@@ -1007,13 +1053,16 @@ mod tests {
     }
 
     #[test]
-    fn the_delete_mark_unpins_and_the_rest_open() {
+    fn the_dock_mark_clears_all_and_the_rest_open() {
         let items = [item("C:/a.png", false)];
         let r = thumb_rects(800.0, 0.0, 1, FEED_ASPECT)[0];
-        let t = trash_rect(r);
+        // The mark rides the tray's far corner, well clear of the first tile.
+        let t = dock_trash(800.0, 300.0, 0.0, FEED_ASPECT);
+        assert!(!r.contains(t.x + t.w * 0.5, t.y + t.h * 0.5));
         assert_eq!(
             click(
                 800.0,
+                300.0,
                 0.0,
                 &items,
                 0,
@@ -1021,12 +1070,13 @@ mod tests {
                 t.y + t.h * 0.5,
                 FEED_ASPECT
             ),
-            Some(Hit::Remove(0)),
-            "the corner mark deletes"
+            Some(Hit::Clear),
+            "the dock mark clears"
         );
         assert_eq!(
             click(
                 800.0,
+                300.0,
                 0.0,
                 &items,
                 0,
@@ -1037,7 +1087,7 @@ mod tests {
             Some(Hit::Tile(0)),
             "the picture still opens"
         );
-        assert_eq!(Hit::Remove(2).index(), 2, "the mark keeps its hover slot");
+        assert_eq!(Hit::Clear.index(), usize::MAX, "the mark wears no lift");
         assert!(
             crate::platform::glyphs::GLYPHS
                 .iter()
