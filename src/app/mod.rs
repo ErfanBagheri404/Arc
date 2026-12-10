@@ -1593,6 +1593,12 @@ pub fn run() -> std::process::ExitCode {
                                     view.set_shelf(shelf.items().to_vec(), false);
                                 }
                             }
+                            ui::shelf::Hit::Remove(i) if i < view.shelf.len() => {
+                                let path = view.shelf[i].path.clone();
+                                shelf.unpin(&path);
+                                view.set_shelf(shelf.items().to_vec(), false);
+                                view.hover_shelf = None;
+                            }
                             ui::shelf::Hit::Tile(i) => {
                                 // Clipboard tiles sit past the pinned files.
                                 // An image entry is a label only — the pixels
@@ -1610,6 +1616,7 @@ pub fn run() -> std::process::ExitCode {
                                     view.hud_pct = hud.display_pct();
                                 }
                             }
+                            ui::shelf::Hit::Remove(_) => {}
                         }
                         dbg_reason(8);
                         redraw = true;

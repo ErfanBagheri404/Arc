@@ -33,6 +33,7 @@ MAP = {
     "terminal": "terminal",
     "settings": "settings",
     "pin": "pin",
+    "trash": "trash",
     "cloud": "cloud",
     "battery": "battery",
     "wifi": "wifi",

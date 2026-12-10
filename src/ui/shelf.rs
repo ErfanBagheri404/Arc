@@ -225,6 +225,19 @@ fn dashed_border(rect: Rect, radius: f32) -> Vec<Node> {
 /// reference's per-tile focus ring.
 const HOVER_RING: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.22);
 
+/// Corner delete mark on a hovered pinned tile.
+const TRASH_SIZE: f32 = 18.0;
+
+/// The delete mark's rect inside a thumbnail.
+fn trash_rect(r: Rect) -> Rect {
+    Rect::new(
+        r.x + r.w - TRASH_SIZE - 4.0,
+        r.y + 4.0,
+        TRASH_SIZE,
+        TRASH_SIZE,
+    )
+}
+
 /// A soft 2 px halo outside the hovered tile, the reference's faint bloom.
 fn hover_halo(r: Rect) -> Node {
     const PAD: f32 = 2.0;
@@ -464,6 +477,23 @@ pub fn content(
         });
         if hot {
             out.extend(ring(r));
+            // A hovered pin wears a delete mark in its top-right corner:
+            // clicking the mark unpins; clicking anywhere else opens.
+            let t = trash_rect(r);
+            out.push(Node::RoundRect {
+                rect: put(
+                    fw,
+                    fh,
+                    Rect::new(t.x - 3.0, t.y - 3.0, t.w + 6.0, t.h + 6.0),
+                ),
+                radii: CornerRadii::uniform((t.w + 6.0) * 0.5),
+                fill: Rgba::rgba(0.0, 0.0, 0.0, 0.55),
+            });
+            out.push(Node::Glyph {
+                rect: put(fw, fh, t),
+                name: "trash",
+                color: Rgba::rgba(1.0, 1.0, 1.0, 0.9),
+            });
         }
     }
     // A copied clipboard entry has no file to thumbnail: the same tile, its
@@ -559,14 +589,17 @@ pub fn tile_at(
         .position(|r| r.contains(x, y))
 }
 
-/// What a click hits on the shelf row: the Camera tile, or a thumbnail's
-/// combined index (pinned files first, then clipboard entries).
+/// What a click hits on the shelf row: the Camera tile, a thumbnail's
+/// combined index (pinned files first, then clipboard entries), or the
+/// delete mark of a pinned tile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
     /// The Camera tile: copy the live frame, or start the pipeline.
     Camera,
     /// A thumbnail under `index`.
     Tile(usize),
+    /// The delete mark on the pinned tile at `index`.
+    Remove(usize),
 }
 
 impl Hit {
@@ -574,7 +607,7 @@ impl Hit {
     /// Camera tile wears no lift, so its slot matches no drawn tile.
     pub fn index(self) -> usize {
         match self {
-            Hit::Tile(i) => i,
+            Hit::Tile(i) | Hit::Remove(i) => i,
             Hit::Camera => usize::MAX,
         }
     }
@@ -594,6 +627,14 @@ pub fn click(
         return Some(Hit::Camera);
     }
     let hit = tile_at(fw, top, items, clips, x, y, aspect)?;
+    // Pinned tiles carry a delete mark in their top-right corner; it sits
+    // inside the thumbnail, so it wins over the open action.
+    if hit < items.len() {
+        let r = thumb_rects(fw, top, items.len() + clips, aspect)[hit];
+        if trash_rect(r).contains(x, y) {
+            return Some(Hit::Remove(hit));
+        }
+    }
     Some(Hit::Tile(hit))
 }
 
@@ -963,5 +1004,45 @@ mod tests {
         wire.extend_from_slice(&3u32.to_le_bytes());
         wire.extend_from_slice(&[0u8; 4 * 3 * 4]);
         assert!((feed_aspect(Some(&wire)) - 4.0 / 3.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn the_delete_mark_unpins_and_the_rest_open() {
+        let items = [item("C:/a.png", false)];
+        let r = thumb_rects(800.0, 0.0, 1, FEED_ASPECT)[0];
+        let t = trash_rect(r);
+        assert_eq!(
+            click(
+                800.0,
+                0.0,
+                &items,
+                0,
+                t.x + t.w * 0.5,
+                t.y + t.h * 0.5,
+                FEED_ASPECT
+            ),
+            Some(Hit::Remove(0)),
+            "the corner mark deletes"
+        );
+        assert_eq!(
+            click(
+                800.0,
+                0.0,
+                &items,
+                0,
+                r.x + r.w * 0.25,
+                r.y + r.h * 0.75,
+                FEED_ASPECT
+            ),
+            Some(Hit::Tile(0)),
+            "the picture still opens"
+        );
+        assert_eq!(Hit::Remove(2).index(), 2, "the mark keeps its hover slot");
+        assert!(
+            crate::platform::glyphs::GLYPHS
+                .iter()
+                .any(|g| g.name == "trash"),
+            "the mark resolves to a drawn glyph"
+        );
     }
 }
