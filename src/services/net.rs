@@ -300,9 +300,14 @@ fn radio_states_probe() -> Option<(Option<bool>, Option<bool>)> {
 /// probes keep answering because they only read the cached instances.
 fn spawn_radio_set(kind: &str, on: bool) {
     log::info!("radio spawn {kind} -> {on}");
-    let mut cmd = std::process::Command::new(match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(e) => return log::error!("radio spawn: {e}"),
+    // Tests run from deps/arc-<hash>.exe, which is a libtest harness and does
+    // not speak `--radio-set`; they point this at the real binary instead.
+    let exe = std::env::var_os("ARC_RADIO_HELPER")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_exe().ok());
+    let mut cmd = std::process::Command::new(match exe {
+        Some(exe) => exe,
+        None => return log::error!("radio spawn: no exe"),
     });
     cmd.args(["--radio-set", kind, if on { "on" } else { "off" }]);
     if let Err(e) = cmd.spawn() {
@@ -674,6 +679,14 @@ mod tests {
         assert!(aps.iter().all(|a| a.signal <= 100));
     }
 
+    /// Point the UI path at the real binary: the test harness cannot act as
+    /// the `--radio-set` child.
+    fn use_helper() {
+        let exe = std::env::current_exe().expect("test exe");
+        let app = exe.ancestors().nth(2).expect("target dir").join("arc.exe");
+        std::env::set_var("ARC_RADIO_HELPER", app);
+    }
+
     /// Off and back on through the same path the UI takes. Ignored because it
     /// yanks the real radio; run with `cargo test bluetooth_radio -- --ignored`.
     #[test]
@@ -694,6 +707,7 @@ mod tests {
     #[test]
     #[ignore = "toggles the real Bluetooth radio"]
     fn bluetooth_ui_toggle_reaches_the_radio() {
+        use_helper();
         let before = radio_states_probe().expect("probe").1.expect("no Bluetooth radio");
         set_bluetooth(!before);
         std::thread::sleep(std::time::Duration::from_secs(3));
@@ -708,6 +722,30 @@ mod tests {
             radio_states_probe().expect("probe").1,
             Some(before),
             "radio was not restored"
+        );
+    }
+
+    /// Wi-Fi half of the same contract: `set_wifi` must move the real radio
+    /// through the worker's child process, not just the optimistic cache.
+    /// Run with `cargo test wifi_ui_toggle -- --ignored`.
+    #[test]
+    #[ignore = "toggles the real Wi-Fi radio"]
+    fn wifi_ui_toggle_reaches_the_radio() {
+        use_helper();
+        let before = radio_states_probe().expect("probe").0.expect("no Wi-Fi radio");
+        set_wifi(!before);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert_eq!(
+            radio_states_probe().expect("probe").0,
+            Some(!before),
+            "Wi-Fi radio did not follow the UI set"
+        );
+        set_wifi(before);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert_eq!(
+            radio_states_probe().expect("probe").0,
+            Some(before),
+            "Wi-Fi radio was not restored"
         );
     }
 
