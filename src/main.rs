@@ -43,6 +43,9 @@ impl log::Log for Stderr {
 static LOGGER: Stderr = Stderr;
 
 fn main() -> std::process::ExitCode {
+    if let Some(code) = services::net::radio_cli() {
+        return code;
+    }
     if let Ok(f) = std::fs::File::create(std::env::temp_dir().join("arc.log")) {
         let _ = FILE.set(std::sync::Mutex::new(f));
     }

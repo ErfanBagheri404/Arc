@@ -147,13 +147,8 @@ fn rt_radio() -> &'static Sender<RtJob> {
                 }
                 BT_BUSY.store(false, AtomicOrdering::Relaxed);
             }
-            RtJob::BtSet(on) => {
-                set_radio_now(windows::Devices::Radios::RadioKind::Bluetooth, on);
-            }
-            RtJob::WifiSet(on) => {
-                log::info!("wifi set job {on}");
-                set_radio_now(windows::Devices::Radios::RadioKind::WiFi, on);
-            }
+            RtJob::BtSet(on) => spawn_radio_set("bt", on),
+            RtJob::WifiSet(on) => spawn_radio_set("wifi", on),
             RtJob::BtScan => log::warn!("BtScan on the radio thread"),
         })
     })
@@ -199,7 +194,7 @@ fn radios_on() -> (Option<bool>, Option<bool>) {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let ms = now.duration_since(start).as_millis() as u64;
         let seen = LAST.load(AtomicOrdering::Relaxed);
-        if ms.saturating_sub(seen) >= 1_000
+        if ms.saturating_sub(seen) >= 15_000
             && LAST
                 .compare_exchange(seen, ms, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
                 .is_ok()
@@ -256,41 +251,112 @@ fn wait_op<T: windows_core::RuntimeType + 'static>(
     }
 }
 
-fn radio_states_probe() -> Option<(Option<bool>, Option<bool>)> {
-    use windows::Devices::Radios::{Radio, RadioKind};
+thread_local! {
+    /// The radios, enumerated once on the worker thread. Re-calling
+    /// `GetRadiosAsync` every probe blocked the Radio manager after a couple
+    /// of calls (the switch then read stale and every toggle queued behind
+    /// the hung call forever); the cached objects answer `State()` fine and
+    /// are the only place WinRT creates Radio values.
+    static RADIOS: std::cell::RefCell<Vec<windows::Devices::Radios::Radio>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
-    let mut wifi = None;
-    let mut bt = None;
-    log::info!("probe: factory");
-    let op = Radio::GetRadiosAsync().ok()?;
-    log::info!("probe: op");
-    let radios = wait_op(&op, PROBE_MS)?;
-    log::info!("probe: answered");
-    let n = radios.Size().ok()?;
-    log::info!("probe: size {n}");
-    for i in 0..n {
-        let Ok(radio) = radios.GetAt(i) else { continue };
-        let Ok(kind) = radio.Kind() else { continue };
-        log::info!("probe: radio {i} {kind:?}");
-        let on = radio.State().ok() == Some(windows::Devices::Radios::RadioState::On);
-        match kind {
-            RadioKind::WiFi => wifi = Some(on),
-            RadioKind::Bluetooth => bt = Some(on),
-            _ => {}
+fn radio_states_probe() -> Option<(Option<bool>, Option<bool>)> {
+    use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+
+    RADIOS.with(|cell| {
+        let mut radios = cell.borrow_mut();
+        if radios.is_empty() {
+            log::info!("probe: enumerate");
+            let found = Radio::GetRadiosAsync()
+                .ok()
+                .and_then(|op| wait_op(&op, PROBE_MS))?;
+            for i in 0..found.Size().ok()? {
+                if let Ok(radio) = found.GetAt(i) {
+                    radios.push(radio);
+                }
+            }
+            log::info!("probe: cached {}", radios.len());
         }
+        let mut wifi = None;
+        let mut bt = None;
+        for radio in radios.iter() {
+            let Ok(kind) = radio.Kind() else { continue };
+            let on = radio.State().ok() == Some(RadioState::On);
+            match kind {
+                RadioKind::WiFi => wifi = Some(on),
+                RadioKind::Bluetooth => bt = Some(on),
+                _ => {}
+            }
+        }
+        Some((wifi, bt))
+    })
+}
+
+/// Sets run in a throwaway child of this exe (`--radio-set`). Radios.dll
+/// wedges its manager after a toggle inside a long-lived process: whichever
+/// call comes next (a second `SetStateAsync`, a fresh `GetRadiosAsync`) never
+/// completes. A one-shot process toggles fine every time, and the parent's
+/// probes keep answering because they only read the cached instances.
+fn spawn_radio_set(kind: &str, on: bool) {
+    log::info!("radio spawn {kind} -> {on}");
+    let mut cmd = std::process::Command::new(match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return log::error!("radio spawn: {e}"),
+    });
+    cmd.args(["--radio-set", kind, if on { "on" } else { "off" }]);
+    if let Err(e) = cmd.spawn() {
+        log::error!("radio spawn failed: {e}");
     }
-    Some((wifi, bt))
+}
+
+/// Child half of [`spawn_radio_set`]. `None` when this process is the app.
+pub fn radio_cli() -> Option<std::process::ExitCode> {
+    use windows::Devices::Radios::RadioKind;
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--radio-set") {
+        return None;
+    }
+    let kind = match args.next().as_deref() {
+        Some("bt") => RadioKind::Bluetooth,
+        Some("wifi") => RadioKind::WiFi,
+        _ => return Some(std::process::ExitCode::FAILURE),
+    };
+    let on = args.next().as_deref() == Some("on");
+    unsafe {
+        let _ = windows::Win32::System::WinRT::RoInitialize(
+            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+        );
+    }
+    // Never let a wedged radio call keep the helper alive.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        std::process::exit(3);
+    });
+    let ok = set_radio_now(kind, on) == Some(on);
+    Some(if ok {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    })
 }
 
 /// Set the first Bluetooth radio's state, optimistically.
 ///
-/// Both WinRT joins here block their caller, so the request runs on a worker
-/// and this reports the requested state at once; the next probe publishes
-/// what actually happened.
+/// Both WinRT joins here block their caller, so the request runs on the
+/// radio worker and this reports the requested state at once; the next probe
+/// publishes what actually happened.
+///
+/// Sets share the probe thread on purpose: two apartments calling into
+/// Radios.dll at once wedged the manager (and crashed it) before. The worker
+/// answers from its cached radios, so a set never re-enumerates — that
+/// repeated `GetRadiosAsync` is what used to wedge the queue for good.
 pub fn set_bluetooth(on: bool) -> Option<bool> {
     RADIO_EPOCH.fetch_add(1, AtomicOrdering::SeqCst);
     BT.store(u8::from(on), AtomicOrdering::Relaxed);
-    let _ = rt_radio().send(RtJob::BtSet(on));
+    if let Err(e) = rt_radio().send(RtJob::BtSet(on)) {
+        log::error!("bt set send failed: {e}");
+    }
     Some(on)
 }
 
@@ -619,6 +685,59 @@ mod tests {
         assert_eq!(radio_states_probe().expect("probe").1, Some(!before), "radio did not follow the set");
         assert_eq!(set_radio_now(RadioKind::Bluetooth, before), Some(before));
         assert_eq!(radio_states_probe().expect("probe").1, Some(before), "radio was not restored");
+    }
+
+    /// The path the switch actually takes - `set_bluetooth` (optimistic cache
+    /// plus the worker's cached radios) must move the real radio, not just the
+    /// cache. Needs a Bluetooth radio; run with
+    /// `cargo test bluetooth_ui_toggle -- --ignored`.
+    #[test]
+    #[ignore = "toggles the real Bluetooth radio"]
+    fn bluetooth_ui_toggle_reaches_the_radio() {
+        let before = radio_states_probe().expect("probe").1.expect("no Bluetooth radio");
+        set_bluetooth(!before);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert_eq!(
+            radio_states_probe().expect("probe").1,
+            Some(!before),
+            "radio did not follow the UI set"
+        );
+        set_bluetooth(before);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert_eq!(
+            radio_states_probe().expect("probe").1,
+            Some(before),
+            "radio was not restored"
+        );
+    }
+
+    /// Many probes in one process, then a toggle: the old probe re-enumerated
+    /// every time and hung the Radio manager on the third call, after which
+    /// every toggle silently did nothing. Run with
+    /// `cargo test radio_probe_soak -- --ignored`.
+    #[test]
+    #[ignore = "hardware soak: repeated probes then a toggle"]
+    fn radio_probe_soak_then_toggle() {
+        use windows::Devices::Radios::RadioKind;
+        let before = radio_states_probe().expect("probe").1.expect("no Bluetooth radio");
+        for _ in 0..8 {
+            assert!(radio_states_probe().is_some());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let set = set_radio_now(RadioKind::Bluetooth, !before);
+        assert_eq!(set, Some(!before), "set after repeated probes failed");
+        assert_eq!(radio_states_probe().expect("probe").1, Some(!before));
+        assert_eq!(set_radio_now(RadioKind::Bluetooth, before), Some(before));
+        // And through the worker the UI actually talks to.
+        set_bluetooth(!before);
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert_eq!(
+            radio_states_probe().expect("probe").1,
+            Some(!before),
+            "worker-path set did not flip the radio"
+        );
+        set_bluetooth(before);
+        std::thread::sleep(std::time::Duration::from_millis(800));
     }
 
     /// The Wi-Fi half of the same path, because Bluetooth passing says nothing
