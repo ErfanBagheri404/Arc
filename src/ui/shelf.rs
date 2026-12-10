@@ -420,7 +420,11 @@ pub fn content(
             color: Rgba::rgba(1.0, 1.0, 1.0, 0.45),
         });
         out.push(Node::Text {
-            rect: put(fw, fh, Rect::new(0.0, top_y + glyph + gap, fw, th)),
+            rect: put(
+                fw,
+                fh,
+                Rect::new(zone.x, top_y + glyph + gap, zone.w, th),
+            ),
             text: "Drop files here to pin them".to_string(),
             style: TextStyle {
                 color: Rgba::rgba(1.0, 1.0, 1.0, 0.55),
@@ -762,6 +766,19 @@ mod tests {
         assert!(
             (glyph.x + glyph.w / 2.0 - (dock.x + dock.w / 2.0)).abs() < 0.5,
             "hint sits on the dock's centre line: {glyph:?} vs {dock:?}"
+        );
+        let text = nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Text { rect, text, .. } if text == "Drop files here to pin them" => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("hint text");
+        assert!(
+            (text.x + text.w / 2.0 - (glyph.x + glyph.w / 2.0)).abs() < 0.5,
+            "text is centred under the tray, not on the island: {text:?} vs {glyph:?}"
         );
         assert!(
             glyph.y > dock.y && glyph.y + glyph.h < dock.y + dock.h,
