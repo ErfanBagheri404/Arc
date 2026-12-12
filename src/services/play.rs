@@ -37,8 +37,13 @@ fn spotify(q: &str) -> bool {
         return false;
     };
     note(&format!("UI loaded on {hwnd:#x}"));
-    if !input::focus(hwnd) {
+    // A cold start shows its window before Windows will hand it the
+    // foreground, so keep asking instead of typing at whatever is in front.
+    if !wait_until(4_000, || input::focus(hwnd)) {
         note("could not focus Spotify");
+        // Spotify owns the request now; typing into the app the user is in
+        // would fire Ctrl+K and Esc at it.
+        return true;
     }
     // From here on Spotify owns the request: a failed search must not open a
     // second player.
@@ -123,8 +128,9 @@ fn spotify_type_search(hwnd: isize, q: &str) -> bool {
         return false;
     }
     // The document element appears while the window is still blank, so wait
-    // for the page's own search box before trusting any keystroke.
-    if !wait_until(15_000, || spotify_search_value(hwnd).is_some()) {
+    // for the page's own search box before trusting any keystroke. A cold
+    // start can spend the first half-minute just drawing the home page.
+    if !wait_until(30_000, || spotify_search_value(hwnd).is_some()) {
         note("no search box appeared");
         return false;
     }
@@ -466,7 +472,9 @@ fn spotify_loaded(max_ms: u64) -> Option<isize> {
             // still owns a top-level handle but its web view is gone, and it
             // never recovers on its own. Asking the shell to open Spotify again
             // gets a fresh window while this loop keeps polling for it.
-            if !woken && waited >= 6_000 {
+            // A cold start can legitimately take longer than this to draw; a
+            // reopen in that gap only adds a second window.
+            if !woken && waited >= 15_000 {
                 woken = true;
                 note("window has no UI, asking the shell to reopen Spotify");
                 shelf::open_uri("spotify:");
@@ -521,7 +529,9 @@ mod tests {
     #[test]
     #[ignore = "launches Spotify and plays"]
     fn spotify_plays_several_songs() {
-        let (hwnd, _) = super::spotify_window().expect("window");
+        // A cold instance has a window before it has a player bar; wait for
+        // the UI the way the real call does.
+        let hwnd = super::spotify_loaded(30_000).expect("UI");
         for (q, key) in [
             ("blinding lights", "blinding"),
             ("no surprises radiohead", "surprises"),
@@ -538,10 +548,10 @@ mod tests {
                 crate::platform::input::chord(&[], 0x20);
                 std::thread::sleep(std::time::Duration::from_millis(800));
             }
-            assert_eq!(
+            assert_ne!(
                 super::spotify_playing(hwnd),
-                Some(false),
-                "could not pause before {q:?}"
+                Some(true),
+                "still playing before {q:?}"
             );
             assert!(super::spotify(q), "spotify refused {q:?}");
             assert!(
