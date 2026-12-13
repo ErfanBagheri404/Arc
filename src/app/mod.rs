@@ -84,6 +84,7 @@ fn apply_settings_action(
             }
             None
         }
+        ui::settings::Action::Section(_) => None,
         ui::settings::Action::ClipToggle => {
             let next = !clip.enabled();
             clip.set_enabled(next);
@@ -95,6 +96,12 @@ fn apply_settings_action(
             let next = !view.accent_progress;
             settings::set_bool(&mut t, "accent_progress", next);
             view.accent_progress = next;
+            None
+        }
+        ui::settings::Action::DockFixedToggle => {
+            let next = !view.dock_fixed;
+            settings::set_bool(&mut t, "dock_fixed", next);
+            view.dock_fixed = next;
             None
         }
         ui::settings::Action::PetScaleDown | ui::settings::Action::PetScaleUp => {
@@ -140,6 +147,7 @@ fn settings_model(
     view: &ui::ViewState,
     gallery: pet::GallerySnapshot,
     scroll: f32,
+    section: usize,
 ) -> ui::settings::Model {
     ui::settings::Model {
         pet_on,
@@ -150,6 +158,7 @@ fn settings_model(
         pet_scale: settings::get_f64(&settings::load(), "pet_scale", 1.0),
         gallery: Some(gallery),
         scroll,
+        section,
     }
 }
 
@@ -815,6 +824,11 @@ pub fn run() -> std::process::ExitCode {
     }
 
     let mut state = IslandState::collapsed();
+    if std::env::var("ARC_OPEN_SETTINGS").is_ok() {
+        // Debug/verification path: open the settings sheet on launch so it can
+        // be captured without synthesising the tray click.
+        crate::platform::settings_window::request_open();
+    }
     if std::env::var("ARC_FORCE_EXPANDED").is_ok() {
         // Debug/verification path: launch already expanded so the panel can be
         // captured without synthesising input the overlay can't see.
@@ -864,9 +878,10 @@ pub fn run() -> std::process::ExitCode {
     }
     let mut settings_win: Option<SettingsWindow> = None;
     let mut settings_dirty = false;
-    // Settings-sheet knob springs (pet / clip / accent) and the media cover's
-    // crossfade spring — stepped with the frame, retargeted from live state.
-    let mut knob_springs: [Spring; 3] =
+    // Settings-sheet knob springs (pet / clip / accent / dock) and the media
+    // cover's crossfade spring — stepped with the frame, retargeted from live
+    // state.
+    let mut knob_springs: [Spring; 4] =
         std::array::from_fn(|_| Spring::new(0.0, SpringConfig::GENERIC));
     let mut art_fade = Spring::new(1.0, SpringConfig::SWAP);
     // Cover scale: the album art grows while a track plays and settles back
@@ -906,6 +921,11 @@ pub fn run() -> std::process::ExitCode {
     // Settings window scroll, in logical px. The window is fixed-size, so this
     // is the only thing that moves the sheet's contents.
     let mut settings_scroll = 0.0_f32;
+    // Which rail tab is open; remembered across restarts. Scroll stays
+    // per-session, so switching resets it.
+    let mut settings_section = (settings::get_f64(&settings::load(), "settings_section", 0.0)
+        as usize)
+        .min(ui::settings::SECTIONS.len() - 1);
     overlay.show();
 
     // First paint before the loop: with no events yet, the dirty-frame loop would
@@ -923,6 +943,7 @@ pub fn run() -> std::process::ExitCode {
     view.pinned = state.user_vis() == crate::app::state::UserVis::Pinned;
     view.peek = state.mode() == crate::app::state::WindowMode::Peek;
     view.peek_t = (state.body_offset_y() / crate::app::state::PEEK_DROP).clamp(0.0, 1.0);
+    view.dragging = state.dragging();
     // Warm both ends of the morph, twice each (one pass per back buffer).
     // DirectWrite rasterises glyph runs on the CPU inside `EndDraw` and caches
     // them per render target, so the first frame at a size it has never drawn
@@ -1187,6 +1208,7 @@ pub fn run() -> std::process::ExitCode {
         view.pinned = state.user_vis() == crate::app::state::UserVis::Pinned;
         view.peek = state.mode() == crate::app::state::WindowMode::Peek;
         view.peek_t = (state.body_offset_y() / crate::app::state::PEEK_DROP).clamp(0.0, 1.0);
+        view.dragging = state.dragging();
         overlay.set_body(
             state.logical_width(),
             state.logical_height(),
@@ -1593,12 +1615,6 @@ pub fn run() -> std::process::ExitCode {
                                     view.set_shelf(shelf.items().to_vec(), false);
                                 }
                             }
-                            ui::shelf::Hit::Remove(i) if i < view.shelf.len() => {
-                                let path = view.shelf[i].path.clone();
-                                shelf.unpin(&path);
-                                view.set_shelf(shelf.items().to_vec(), false);
-                                view.hover_shelf = None;
-                            }
                             ui::shelf::Hit::Tile(i) => {
                                 // Clipboard tiles sit past the pinned files.
                                 // An image entry is a label only — the pixels
@@ -1606,9 +1622,11 @@ pub fn run() -> std::process::ExitCode {
                                 // put back.
                                 let entry = &view.clip_entries[i - view.shelf.len()];
                                 if !entry.is_image() {
-                                    let _ = Clipboard::restore(&entry.text.clone());
+                                    let text = entry.text.clone();
+                                    let _ = Clipboard::restore(&text);
+                                    view.note_clip_copied(i);
                                     hud.arm(
-                                        hud::Hud::Copied(entry.text.clone()),
+                                        hud::Hud::Copied(text),
                                         std::time::Instant::now(),
                                     );
                                     view.hud = hud.current();
@@ -1616,7 +1634,7 @@ pub fn run() -> std::process::ExitCode {
                                     view.hud_pct = hud.display_pct();
                                 }
                             }
-                            ui::shelf::Hit::Remove(_) => {}
+
                         }
                         dbg_reason(8);
                         redraw = true;
@@ -2831,7 +2849,7 @@ pub fn run() -> std::process::ExitCode {
         // blends a track's new cover over the old one (started when the
         // snapshot swaps it).
         let mut knob_busy = false;
-        for (i, target) in [pet_on, clip.enabled(), view.accent_progress]
+        for (i, target) in [pet_on, clip.enabled(), view.accent_progress, view.dock_fixed]
             .into_iter()
             .enumerate()
         {
@@ -2845,6 +2863,12 @@ pub fn run() -> std::process::ExitCode {
         for s in &mut view.shelf_pop {
             pop_busy |= s.step(dt.as_secs_f32());
         }
+        // The copy tick holds then fades on wall time; once it is gone the
+        // field clears so the island can park again.
+        if view.clip_copied.is_some() && view.clip_copied_fade().is_none() {
+            view.clip_copied = None;
+        }
+        let copy_busy = view.clip_copied_fade().is_some();
         let art_busy = view.art_prev.is_some() && art_fade.step(dt.as_secs_f32());
         cover_s.set_target(if view.active_tab == ui::MEDIA_TAB && view.media.playing {
             1.0
@@ -3002,11 +3026,17 @@ pub fn run() -> std::process::ExitCode {
             | view.wifi_t.step(dtf)
             | view.bt_t.step(dtf);
         STAGE.store(17, std::sync::atomic::Ordering::Relaxed);
+        // The battery pill crossfades on AC in/out, low charge and each level
+        // change; retarget here so a fade interrupted mid-flight keeps its
+        // on-screen mix instead of snapping to the old end state.
+        view.battery_anim.retarget(view.power.as_ref());
+        let battery_busy = view.battery_anim.step(dtf);
         let morph_dt = if hover_changed { 0.0 } else { dt.as_secs_f32() };
         let animating = state.step_dt(morph_dt)
             || swap_busy
             || viz_busy
             || pop_busy
+            || copy_busy
             || hud.in_flight()
             || art_busy
             || cover_busy
@@ -3014,6 +3044,7 @@ pub fn run() -> std::process::ExitCode {
             || ui::media_ambient(&view)
             || scroll_busy
             || ring_busy
+            || battery_busy
             || water_motion_busy
             || ctl_busy
             || (knob_busy && settings_win.as_ref().is_some_and(|w| w.visible()));
@@ -3101,6 +3132,7 @@ pub fn run() -> std::process::ExitCode {
                             &view,
                             gallery.clone(),
                             settings_scroll,
+                            settings_section,
                         );
                         if let Some(action) = ui::settings::window_hit(
                             fw,
@@ -3109,7 +3141,15 @@ pub fn run() -> std::process::ExitCode {
                             x as f32 / scale,
                             y as f32 / scale,
                         ) {
-                            if let Some(slug) = apply_settings_action(
+                            if let ui::settings::Action::Section(i) = action {
+                                if i != settings_section {
+                                    settings_section = i;
+                                    settings_scroll = 0.0;
+                                    let mut t = settings::load();
+                                    settings::set_f64(&mut t, "settings_section", i as f64);
+                                    settings::save(&t);
+                                }
+                            } else if let Some(slug) = apply_settings_action(
                                 &action,
                                 &mut pet,
                                 &mut pet_on,
@@ -3129,6 +3169,7 @@ pub fn run() -> std::process::ExitCode {
                             &view,
                             gallery.clone(),
                             settings_scroll,
+                            settings_section,
                         );
                         settings_scroll = clamp_settings_scroll(
                             fh,
@@ -3153,6 +3194,7 @@ pub fn run() -> std::process::ExitCode {
                     &view,
                     gallery.clone(),
                     settings_scroll,
+                    settings_section,
                 );
                 let frame = ui::settings::window_frame(fw, fh, &model);
                 win.present(&frame);

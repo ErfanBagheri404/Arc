@@ -284,6 +284,8 @@ pub struct ViewState {
     /// Shelf thumbnail under the cursor, if any (combined files-then-clips
     /// index). The Send tile maps to `usize::MAX`, so it wears no lift.
     pub hover_shelf: Option<usize>,
+    /// A file is being dragged: the dock wears its accept fill.
+    pub dragging: bool,
     /// Per-thumbnail hover springs; the app steps them with the frame.
     /// Content row under the cursor, if any.
     pub hover_row: Option<usize>,
@@ -328,9 +330,9 @@ pub struct ViewState {
     /// The outgoing cover accent while the colour morphs with the art. The
     /// app holds this; `build` only sees `media.accent` already blended.
     pub accent_prev: Option<crate::core::geom::Rgba>,
-    /// Settings-sheet toggle knob positions (pet / clip / accent), 0..1,
-    /// stepped from the app's springs each frame.
-    pub knob_t: [f32; 3],
+    /// Settings-sheet toggle knob positions (pet / clip / accent / dock),
+    /// 0..1, stepped from the app's springs each frame.
+    pub knob_t: [f32; 4],
     /// What the Stats tab draws. Refreshed from the metrics sampler each frame,
     /// same rule as `media`: `build` stays pure.
     pub stats: crate::services::metrics::Stats,
@@ -371,6 +373,8 @@ pub struct ViewState {
     /// Battery/AC state for the header's status strip (temp left, battery right).
     /// `None` on machines with no battery.
     pub power: Option<crate::app::hud::Power>,
+    /// Crossfade between the battery pill's previous and current looks.
+    pub battery_anim: BatteryAnim,
     /// Wall-clock label for the header's status strip, `h:mm AM/PM`.
     pub clock: String,
     /// The Wi-Fi network the capture endpoint reports, else offline.
@@ -413,6 +417,9 @@ pub struct ViewState {
     /// Per-thumbnail entrance springs: kicked from zero the moment a drop
     /// pins a new tile, so a new tile pops in as a bubble.
     pub shelf_pop: Vec<crate::core::anim::Spring>,
+    /// The clip tile just copied: its index and when, for the tick badge's
+    /// hold-and-fade. `None` when nothing was copied this session.
+    pub clip_copied: Option<(usize, std::time::Instant)>,
     /// Calendar subscriptions plus upcoming events.
     pub cal: crate::services::calendars::Snapshot,
     /// The local date, mirrored here each frame for the calendar grid.
@@ -736,6 +743,28 @@ impl ViewState {
         self.shelf = items;
     }
 
+    /// Remember which shelf tile was just copied, so its tick badge can hold
+    /// and then fade from now.
+    pub fn note_clip_copied(&mut self, index: usize) {
+        self.clip_copied = Some((index, std::time::Instant::now()));
+    }
+
+    /// `(index, alpha)` for the copy tick this frame, if it still has time to
+    /// run: hold, then fade. None when nothing was copied or it already left.
+    pub fn clip_copied_fade(&self) -> Option<(usize, f32)> {
+        const HOLD: f32 = 0.9;
+        const FADE: f32 = 0.35;
+        let (i, at) = self.clip_copied?;
+        let s = at.elapsed().as_secs_f32();
+        if s < HOLD {
+            Some((i, 1.0))
+        } else if s < HOLD + FADE {
+            Some((i, 1.0 - (s - HOLD) / FADE))
+        } else {
+            None
+        }
+    }
+
     /// Which shelf tile panel-space `(x, y)` hits, if any.
     ///
     /// Only on the Shelf tab while the panel is open: the pill in collapsed
@@ -748,6 +777,7 @@ impl ViewState {
         // Send tile is one past all of them.
         shelf::click(
             self.island_width,
+            self.island_height,
             row_band_top(),
             &self.shelf,
             self.clip_entries.len(),
@@ -1573,17 +1603,41 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
         // The entrance springs ride along as plain progress: the shelf
         // builder stays pure and never sees the animation itself.
         let pop: Vec<f32> = state.shelf_pop.iter().map(|s| s.value()).collect();
-        shelf::content(
+        let mut nodes = shelf::content(
             fw,
             fh,
             tab_bottom,
             &state.shelf,
             &state.clip_entries,
             state.hover_shelf,
+            state.dragging,
             &pop,
             state.camera,
             state.camera_frame.as_ref(),
-        )
+        );
+        // A copy lands on its own tile: a white tick over the thumb holds,
+        // then fades, so the click reads as done without opening the shelf.
+        if let Some((index, alpha)) = state.clip_copied_fade() {
+            let aspect = shelf::feed_aspect(state.camera_frame.as_deref().map(|v| &v[..]));
+            let count = state.shelf.len() + state.clip_entries.len();
+            if let Some(r) = shelf::thumb_rects(fw, fh, tab_bottom, count, aspect).get(index) {
+                let d = (r.w.min(r.h) * 0.44).max(16.0);
+                let x = r.x + (r.w - d) / 2.0;
+                let y = r.y + (r.h - d) / 2.0;
+                nodes.push(Node::RoundRect {
+                    rect: put(fw, fh, Rect::new(x, y, d, d)),
+                    radii: CornerRadii::uniform(d / 2.0),
+                    fill: Rgba::rgba(1.0, 1.0, 1.0, 0.94 * alpha),
+                });
+                let pad = d * 0.26;
+                nodes.push(Node::Glyph {
+                    rect: put(fw, fh, Rect::new(x + pad, y + pad, d - 2.0 * pad, d - 2.0 * pad)),
+                    name: "check",
+                    color: Rgba::rgba(0.06, 0.06, 0.08, alpha),
+                });
+            }
+        }
+        nodes
     } else if tab == USAGE_TAB {
         usage::content(
             fw,
@@ -1694,6 +1748,118 @@ fn battery_pill(p: &Power) -> BatteryPill {
         glyph_color,
     }
 }
+/// Everything the header pill draws for one power state: the level, the two
+/// colours and the bolt. Plugging in, unplugging or crossing a palette
+/// threshold swaps the whole set at once, so it is blended as one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BatteryLook {
+    pct: u8,
+    color: Rgba,
+    track: Rgba,
+    text: Rgba,
+    glyph: Option<(&'static str, Rgba)>,
+}
+
+impl BatteryLook {
+    fn of(p: &Power) -> Option<Self> {
+        let pct = p.percent?;
+        let pill = battery_pill(p);
+        Some(Self {
+            pct,
+            color: pill.color,
+            track: pill.track,
+            text: pill.text,
+            glyph: pill.glyph.map(|name| (name, pill.glyph_color)),
+        })
+    }
+}
+
+/// Crossfade for the header battery pill. A look change (AC in/out, low
+/// charge, saver, a level gone) eases the colours, the fill, the figures and
+/// the bolt instead of cutting — iOS-like, ~240 ms.
+#[derive(Debug, Clone)]
+pub struct BatteryAnim {
+    prev: Option<BatteryLook>,
+    target: Option<BatteryLook>,
+    t: crate::core::anim::Spring,
+}
+
+impl Default for BatteryAnim {
+    fn default() -> Self {
+        Self {
+            prev: None,
+            target: None,
+            t: crate::core::anim::Spring::new(1.0, crate::core::anim::SpringConfig::OPEN),
+        }
+    }
+}
+
+impl BatteryAnim {
+    /// Called every frame with the latest poll. A changed look fades from
+    /// whatever is on screen, so a mid-fade interrupt never snaps.
+    pub fn retarget(&mut self, p: Option<&Power>) {
+        let cur = p.and_then(BatteryLook::of);
+        if cur == self.target {
+            return;
+        }
+        let at = self.t.value().clamp(0.0, 1.0);
+        self.prev = match (self.target, self.prev, cur) {
+            (Some(to), Some(from), _) => Some(blend_look(&from, &to, at)),
+            (Some(to), None, _) => Some(to),
+            (None, _, Some(c)) => Some(c),
+            _ => self.prev,
+        };
+        self.target = cur;
+        // Restart the fade at its start and let the spring settle it.
+        self.t.snap(0.0);
+        self.t.set_target(1.0);
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        self.t.step(dt)
+    }
+
+    /// `(from, to, t)` for the current frame. When the view was built without
+    /// a retarget (tests, first frame) the live look is drawn as-is.
+    fn frames(&self, cur: BatteryLook) -> (BatteryLook, BatteryLook, f32) {
+        if self.target != Some(cur) {
+            return (cur, cur, 1.0);
+        }
+        (
+            self.prev.unwrap_or(cur),
+            cur,
+            self.t.value().clamp(0.0, 1.0),
+        )
+    }
+}
+
+fn mix_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    Rgba::rgba(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+        a.a + (b.a - a.a) * t,
+    )
+}
+
+fn with_alpha(c: Rgba, a: f32) -> Rgba {
+    Rgba::rgba(c.r, c.g, c.b, c.a * a.clamp(0.0, 1.0))
+}
+
+fn blend_look(a: &BatteryLook, b: &BatteryLook, t: f32) -> BatteryLook {
+    BatteryLook {
+        pct: if t < 0.5 { a.pct } else { b.pct },
+        color: mix_rgba(a.color, b.color, t),
+        track: mix_rgba(a.track, b.track, t),
+        text: mix_rgba(a.text, b.text, t),
+        glyph: match (a.glyph, b.glyph) {
+            (Some((an, ac)), Some((bn, bc))) => {
+                Some((if t < 0.5 { an } else { bn }, mix_rgba(ac, bc, t)))
+            }
+            (g, _) => g.or(b.glyph),
+        },
+    }
+}
 
 #[cfg(test)]
 mod battery_pill_tests {
@@ -1777,6 +1943,53 @@ mod battery_pill_tests {
             text.x >= body.x - 0.01 && glyph.max_x() <= body.max_x() + 0.01,
             "content overflows the pill: text {text:?} bolt {glyph:?} body {body:?}"
         );
+
+        // 100 % off AC: no bolt, so the body sits at its minimum width. The
+        // label must stay centred in it, not hug the left pad.
+        view.power = Some(p(100, false, false, false));
+        let idle = header_block(460.0, 640.0, &view);
+        let pick = |pick: &dyn Fn(&Node) -> Option<Rect>| {
+            idle.iter().find_map(pick).expect("battery node")
+        };
+        let body = pick(&|n| match n {
+            Node::Bar { rect, .. } => Some(*rect),
+            _ => None,
+        });
+        let text = pick(&|n| match n {
+            Node::Text { rect, text, .. } if text == "100" => Some(*rect),
+            _ => None,
+        });
+        assert!(
+            (text.x + text.w / 2.0 - (body.x + body.w / 2.0)).abs() < 0.6,
+            "label is off-centre in the pill: text {text:?} body {body:?}"
+        );
+    }
+
+    /// A look change crossfades from the previous look and lands exactly on
+    /// the new one; the frame right after the change starts at the old look.
+    #[test]
+    fn battery_anim_crossfades_between_looks() {
+        let before = p(80, false, false, false);
+        let after = p(50, true, true, false);
+        let mut anim = BatteryAnim::default();
+        anim.retarget(Some(&before));
+        settle(&mut anim);
+        anim.retarget(Some(&after));
+        let (from, to, t) = anim.frames(BatteryLook::of(&after).unwrap());
+        assert_eq!((from.pct, to.pct, t), (80, 50, 0.0));
+        assert_eq!(from.color, battery_pill(&before).color);
+        settle(&mut anim);
+        let (from, to, t) = anim.frames(BatteryLook::of(&after).unwrap());
+        assert!(t > 0.99, "fade did not settle: {t}");
+        assert_eq!((from.pct, to.pct), (80, 50));
+    }
+
+    fn settle(anim: &mut BatteryAnim) {
+        for _ in 0..50 {
+            if !anim.step(0.05) {
+                break;
+            }
+        }
     }
 }
 
@@ -1831,29 +2044,61 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
     // Right: pill battery with the level inside (+ a bolt on AC),
     // then the corner controls. Hidden entirely on a battery-less box.
     if let Some(p) = &state.power {
-        if let Some(pct) = p.percent {
-            let pill = battery_pill(p);
+        if p.percent.is_some() {
+            let cur = BatteryLook::of(p).unwrap();
+            let (from, to, t) = state.battery_anim.frames(cur);
             // Every length below is a ratio of the reference pill's height
             // (87x46 raster): 2.0 wide, r 0.283, nub 0.13x0.315 with a 0.065
             // gap, figures 0.78, bolt 0.77 tall at 0.62 aspect.
             let bh = 13.5;
-            let bw = bh * 2.1;
             let nub_w = bh * 0.13;
             let nub_h = bh * 0.315;
             let nub_gap = bh * 0.065;
+            let pad = bh * 0.32;
+            // The look's own label/bolt metrics. Bolt and label sizes are the
+            // same on both sides; only presence and level differ.
+            let metrics = |l: &BatteryLook| {
+                let style = TextStyle {
+                    size: bh * 0.78,
+                    weight: Weight::Bold,
+                    color: l.text,
+                    // The renderer has no tnum hook, so proportional figures
+                    // are what ships -- and they are what the reference draws.
+                    tabular: false,
+                    ..style.clone()
+                };
+                let label = l.pct.to_string();
+                let tw = measure(&label, &style) + 0.5;
+                let bs = if l.glyph.is_some() { bh * 0.94 } else { 0.0 };
+                // Figures and bolt sit close, on a common baseline; the pill
+                // body grows to give that pair a little air on both sides.
+                let gap = if bs > 0.0 { bh * 0.015 } else { 0.0 };
+                let content_w = tw + if bs > 0.0 { bs * 0.62 + gap } else { 0.0 };
+                let bw = (content_w + 2.0 * pad).max(bh * 2.1);
+                // Centre the label+bolt block in the body, so the minimum
+                // width of a short label leaves equal air on both sides
+                // ("100" off AC used to hug the left pad).
+                let lead = (bw - content_w) * 0.5;
+                (label, style, tw, gap, bw, lead)
+            };
+            let (from_label, from_style, from_tw, from_gap, from_bw, from_lead) = metrics(&from);
+            let (to_label, to_style, to_tw, to_gap, to_bw, to_lead) = metrics(&to);
+            let lp = |a: f32, b: f32| a + (b - a) * t;
+            let bw = lp(from_bw, to_bw);
             // Nub tip sits a short, deliberate step left of the gear.
             let right = corner_icons_x(fw).0 - 12.0;
             let body = Rect::new(right - nub_w - nub_gap - bw, y + (lh - bh) * 0.5, bw, bh);
+            let track = mix_rgba(from.track, to.track, t);
+            let fill = mix_rgba(from.color, to.color, t);
 
             out.push(Node::Bar {
                 rect: put(fw, fh, body),
-                progress: f32::from(pct) / 100.0,
-                track: pill.track,
-                fill: pill.color,
+                progress: lp(f32::from(from.pct), f32::from(to.pct)) / 100.0,
+                track,
+                fill,
                 radii: CornerRadii::uniform(bh * 0.283),
             });
             // The nub follows the body; only the low state has a gray body.
-            let nub_fill = pill.track;
             out.push(Node::RoundRect {
                 rect: put(
                     fw,
@@ -1861,39 +2106,66 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
                     Rect::new(right - nub_w, body.y + (bh - nub_h) * 0.5, nub_w, nub_h),
                 ),
                 radii: CornerRadii::uniform(nub_w * 0.5),
-                fill: nub_fill,
+                fill: track,
             });
 
-            let label = pct.to_string();
-            let number_style = TextStyle {
-                size: bh * 0.78,
-                weight: Weight::Bold,
-                color: pill.text,
-                // The renderer has no tnum hook, so proportional figures are
-                // what ships -- and they are what the reference draws.
-                tabular: false,
-                ..style.clone()
+            let cx = body.x + lp(from_lead, to_lead);
+            if from.pct == to.pct {
+                let mut st = to_style.clone();
+                st.color = mix_rgba(from.text, to.text, t);
+                out.push(Node::Text {
+                    rect: put(fw, fh, Rect::new(cx, body.y, to_tw, bh)),
+                    text: to_label,
+                    style: st,
+                });
+            } else {
+                // The level changed: crossfade the two figures rather than
+                // flicking the digit.
+                let mut a = from_style.clone();
+                a.color = with_alpha(a.color, 1.0 - t);
+                out.push(Node::Text {
+                    rect: put(fw, fh, Rect::new(cx, body.y, from_tw, bh)),
+                    text: from_label,
+                    style: a,
+                });
+                let mut b = to_style.clone();
+                b.color = with_alpha(b.color, t);
+                out.push(Node::Text {
+                    rect: put(fw, fh, Rect::new(cx, body.y, to_tw, bh)),
+                    text: to_label,
+                    style: b,
+                });
+            }
+
+            // The bolt fades and pops with the AC state; on both sides it
+            // keeps full size and only its colour blends.
+            let (name, glyph_color, alpha, scale) = match (from.glyph, to.glyph) {
+                (Some((an, ac)), Some((bn, bc))) => (
+                    Some(if t < 0.5 { an } else { bn }),
+                    mix_rgba(ac, bc, t),
+                    1.0,
+                    1.0,
+                ),
+                (Some((an, ac)), None) => (Some(an), ac, 1.0 - t, 1.0 - 0.35 * t),
+                (None, Some((bn, bc))) => (Some(bn), bc, t, 0.65 + 0.35 * t),
+                (None, None) => (None, Rgba::TRANSPARENT, 0.0, 0.0),
             };
-            let tw = measure(&label, &number_style) + 0.5;
-            let bs = if pill.glyph.is_some() { bh * 0.94 } else { 0.0 };
-            let gap = if bs > 0.0 { bh * 0.06 } else { 0.0 };
-            let content_w = tw + if bs > 0.0 { bs * 0.62 + gap } else { 0.0 };
-            let cx = body.x + (bw - content_w) * 0.5;
-            out.push(Node::Text {
-                rect: put(fw, fh, Rect::new(cx, body.y, tw, bh)),
-                text: label,
-                style: number_style,
-            });
-            if let Some(name) = pill.glyph {
+            if let Some(name) = name {
                 // The battery bolt is filled and taller than wide.
+                let bs = bh * 0.94 * scale;
                 out.push(Node::Glyph {
                     rect: put(
                         fw,
                         fh,
-                        Rect::new(cx + tw + gap, body.y + (bh - bs) * 0.5, bs * 0.62, bs),
+                        Rect::new(
+                            cx + lp(from_tw + from_gap, to_tw + to_gap),
+                            body.y + (bh - bs) * 0.5,
+                            bs * 0.62,
+                            bs,
+                        ),
                     ),
                     name,
-                    color: pill.glyph_color,
+                    color: with_alpha(glyph_color, alpha),
                 });
             }
         }
@@ -4883,6 +5155,23 @@ mod tests {
         assert_eq!(v.shelf_pop.len(), 2);
         assert_eq!(v.shelf_pop[0].value(), 1.0);
         assert_eq!(v.shelf_pop[1].value(), 0.0);
+    }
+
+    #[test]
+    fn the_copy_tick_holds_then_fades_then_leaves() {
+        let mut v = view(0, None);
+        assert!(v.clip_copied_fade().is_none(), "nothing copied yet");
+        v.note_clip_copied(3);
+        assert_eq!(v.clip_copied_fade(), Some((3, 1.0)), "holds at full");
+        // Wind the clock past the hold: the tick is mid-fade.
+        let back = |s: f32| std::time::Instant::now() - std::time::Duration::from_secs_f32(s);
+        v.clip_copied = Some((3, back(1.0)));
+        let (i, a) = v.clip_copied_fade().expect("still fading");
+        assert_eq!(i, 3);
+        assert!(a > 0.0 && a < 1.0, "fades toward zero, got {a}");
+        // Past the fade it is gone, so the frame loop can park.
+        v.clip_copied = Some((3, back(2.0)));
+        assert!(v.clip_copied_fade().is_none());
     }
 
     #[test]
