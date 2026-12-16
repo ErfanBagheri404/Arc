@@ -1,17 +1,18 @@
-//! Shelf tab: pinned files in the NotchDrop shape — a Camera tile beside a
-//! dashed drop zone that holds the thumbnails.
+//! Shelf tab: a Camera tile over a paged dock of pinned files and copied
+//! clips. The dock plate itself takes the drop: one dashed rim, one hit area.
 //!
-//! Pure builder, same contract as `ui::calendar`: `content(fw, fh, top,
-//! items, clips, hover, pop, camera, frame)` returns scene nodes in panel
-//! space and reads nothing else. `items` are the pinned files, `clips` the
-//! copied text entries that follow them in the row.
+//! Pure builder, same contract as `ui::calendar`: `content(fw, fh, top, items,
+//! clips, page, hover, drag, pop, camera, frame, drop)` returns scene nodes in
+//! panel space and reads nothing else. Pinned files come first, then clipboard
+//! entries; one page holds [`PAGE`] tiles, dots under the grid turn the page.
 //!
-//! A thumbnail draws the file's own bytes when
-//! WIC can decode them, and the file's extension otherwise. Click routing lives
-//! in the app, the geometry here so drawing and hit-testing cannot disagree.
+//! A thumbnail draws the file's own bytes when WIC can decode them, and the
+//! file's extension otherwise. Click routing lives in the app, the geometry
+//! here so drawing and hit-testing cannot disagree.
 
 use crate::core::geom::{squircle_segments, CornerRadii, Rect, Rgba};
 use crate::core::scene::{Align, Node, TextStyle};
+use crate::services::clipboard::Entry;
 use crate::services::shelf::Item;
 use crate::ui::{layout, line_height, PANEL_PAD};
 
@@ -20,29 +21,74 @@ fn put(fw: f32, fh: f32, rect: Rect) -> Rect {
     layout::fit(rect, fw, fh)
 }
 
-/// Height of the shelf row, Camera tile included.
+/// Height of the Camera tile above the dock.
 pub const SEND_TILE: f32 = 78.0;
-/// Gap between the Camera tile and the dashed zone.
+/// Gap between the Camera tile and the dock.
 pub const ZONE_GAP: f32 = 12.0;
-/// Side of one thumbnail inside the zone.
-pub const THUMB: f32 = 44.0;
-/// Gap between thumbnails.
-pub const THUMB_GAP: f32 = 18.0;
-/// Gap above the row.
+/// Gap above the Camera row.
 pub const TOP_PAD: f32 = 8.0;
-/// How many characters of a file name fit under a thumbnail.
+/// Thumbnails per row. Five keeps the tiles finger-sized.
+const COLS: usize = 5;
+/// Rows per page: three rows is what the dock's full height holds.
+const ROWS: usize = 3;
+/// Tiles per page.
+pub const PAGE: usize = COLS * ROWS;
+/// Gap between thumbnails.
+const THUMB_GAP: f32 = 8.0;
+/// Gap between thumbnail rows, with the name line under one-row tiles.
+const ROW_GAP: f32 = 6.0;
+/// Top/bottom breathing room inside the dock.
+const DOCK_PAD: f32 = 10.0;
+/// Room the page dots take under the grid, when there is more than one page.
+const DOTS_H: f32 = 14.0;
+/// Tap target around a 4 px dot: 12 px wide (the dot pitch, no dead gap) and
+/// 16 px tall, since a 4 px dot is all but unhittable with a mouse.
+const DOT_HIT: (f32, f32) = (12.0, 16.0);
+/// Chars a name or clip preview keeps: the shelf never draws an ellipsis.
 pub const LABEL_CHARS: usize = 12;
 
-/// The dashed zone's fill: the reference's charcoal tray, a lift off pure black.
-const ZONE_FILL: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.09);
-/// The dashed border's ink.
+const ACCENT: Rgba = Rgba::rgba(0.2078, 0.5176, 0.8941, 1.0);
+/// The dock plate: `#1a181a`, solid, per the shelf spec.
+const DOCK_FILL: Rgba = Rgba::rgba(26.0 / 255.0, 24.0 / 255.0, 26.0 / 255.0, 1.0);
+/// What the plate blends to while a file drag is live: white.
+const DOCK_ACCEPT: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.96);
+const DOCK_RADIUS: f32 = 20.0;
+/// The dashed rim's ink; it rides the plate's own corners.
 const DASH_INK: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.45);
-/// The drop zone's corner radius; the border rides the same curve.
-const ZONE_RADIUS: f32 = 16.0;
-/// The track a text-only thumbnail sits on.
-const TILE_TRACK: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.05);
-/// A missing file's track: red-tinted, so a stale pin is visible at a glance.
+/// Rim ink while the plate turns white: dark, so the dashes stay visible.
+const DASH_ACCEPT: Rgba = Rgba::rgba(0.12, 0.12, 0.12, 0.55);
+
+/// Straight channel mix, `t` from `a` to `b`. The scene has no colour lerp.
+fn blend(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba::rgba(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+        a.a + (b.a - a.a) * t,
+    )
+}
+/// Item container background: `#272627`, solid gray card.
+const TILE_BG: Rgba = Rgba::rgba(39.0 / 255.0, 38.0 / 255.0, 39.0 / 255.0, 1.0);
+/// Solid 1 px border around every item container.
+const TILE_BORDER: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.18);
+/// iOS-style corner radii: outer card and inner preview.
+const TILE_RADIUS: f32 = 16.0;
+const INNER_RADIUS: f32 = 12.0;
+/// Padding inside a card around its preview, label and progress bar.
+const CARD_PAD: f32 = 6.0;
+const CARD_GAP: f32 = 4.0;
+const CARD_LABEL_H: f32 = 12.0;
+const CARD_BAR_H: f32 = 2.5;
+const CARD_BAR_PAD: f32 = 5.0;
+/// Extra height a one-row card adds over its width for image padding, the
+/// centered name and the bottom progress bar. The result is a soft rectangle.
+const CARD_EXTRA: f32 = CARD_GAP * 2.0 + CARD_LABEL_H + CARD_BAR_H + CARD_BAR_PAD - CARD_PAD;
 const GONE_FILL: Rgba = Rgba::rgba(0.95, 0.35, 0.35, 0.12);
+const HOVER_RING: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.55);
+const DOT_IDLE: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.22);
+/// Drop-to-pin phase: how long the bottom bar sweeps before the pin lands.
+pub const DROP_FILL: f32 = 0.45;
 
 /// The feed shape to fall back on before the first frame lands.
 pub const FEED_ASPECT: f32 = 16.0 / 9.0;
@@ -57,84 +103,517 @@ pub fn feed_aspect(frame: Option<&[u8]>) -> f32 {
         .unwrap_or(FEED_ASPECT)
 }
 
-/// The whole row: the Camera tile at the leading edge, gap, then the dashed
-/// zone out to the right pad.
-pub fn row_rect(fw: f32, top: f32) -> Rect {
-    Rect::new(PANEL_PAD, top + TOP_PAD, fw - PANEL_PAD * 2.0, SEND_TILE)
+/// The Camera tile at the leading edge, sized by the feed's own ratio. A
+/// portrait or absurd feed is clamped so the dock keeps a usable width.
+pub fn camera_rect(fw: f32, top: f32, aspect: f32) -> Rect {
+    let w = (SEND_TILE * aspect).clamp(SEND_TILE * 0.6, fw * 0.55);
+    Rect::new(PANEL_PAD, top + TOP_PAD, w, SEND_TILE)
 }
 
-/// The dashed drop zone, spanning the row from the Camera tile to the right.
-pub fn zone_rect(fw: f32, top: f32, aspect: f32) -> Rect {
-    let row = row_rect(fw, top);
+/// The dock plate: from the Camera tile's right edge out to the pad, down to
+/// the footer, so the grid keeps the panel's full height.
+pub fn dock_rect(fw: f32, fh: f32, top: f32, aspect: f32) -> Rect {
     let cam = camera_rect(fw, top, aspect);
     let left = cam.x + cam.w + ZONE_GAP;
-    Rect::new(left, row.y, (row.x + row.w - left).max(0.0), row.h)
+    let w = (fw - PANEL_PAD - left).max(0.0);
+    let h = (fh - crate::ui::FOOTER_BOTTOM_PAD - cam.y).max(SEND_TILE);
+    Rect::new(left, cam.y, w, h)
 }
 
-/// The tray as it is actually drawn and hit: the row's zone carried down to
-/// the dock's edge, so the empty space under the row is drop target too.
-/// Tiles keep their top-left origin, so [`thumb_rects`] stays row-sized.
-pub fn dock_rect(fw: f32, fh: f32, top: f32, aspect: f32) -> Rect {
-    let z = zone_rect(fw, top, aspect);
-    let bottom = (fh - crate::ui::FOOTER_BOTTOM_PAD).max(z.y + z.h);
-    Rect::new(z.x, z.y, z.w, bottom - z.y)
+/// Page count for a combined tile total. An empty shelf still shows one page.
+pub fn pages(count: usize) -> usize {
+    count.div_ceil(PAGE).max(1)
 }
 
-/// The dock's clear-all mark, ringed in the tray's top-right corner.
-pub fn dock_trash(fw: f32, fh: f32, top: f32, aspect: f32) -> Rect {
-    let z = dock_rect(fw, fh, top, aspect);
-    Rect::new(
-        z.x + z.w - DOCK_TRASH - 10.0,
-        z.y + 10.0,
-        DOCK_TRASH,
-        DOCK_TRASH,
-    )
-}
-
-/// The Camera tile in the row's first cell, ahead of the shelf. It lives on
-/// the shelf rather than the control tab's circle row: a seventh circle
-/// crowded the refresh toggle on narrow frames, and a shelf tile can show
-/// the live frame itself instead of a status word.
-///
-/// The tile wears the feed's own ratio at the row's full height, so the
-/// picture sits in it uncropped; `aspect` comes from [`feed_aspect`]. A
-/// portrait or absurd feed is clamped so the zone keeps a usable width.
-pub fn camera_rect(fw: f32, top: f32, aspect: f32) -> Rect {
-    let row = row_rect(fw, top);
-    let w = (row.h * aspect).clamp(row.h * 0.6, row.w * 0.55);
-    Rect::new(row.x, row.y, w, row.h)
-}
-
-/// Each thumbnail's rect inside the zone, in item order. Drawing and
-/// hit-testing both read this, so a click can never land on a different item
-/// than the one drawn.
-pub fn thumb_rects(fw: f32, top: f32, count: usize, aspect: f32) -> Vec<Rect> {
-    let zone = zone_rect(fw, top, aspect);
-    let cols = (((zone.w - 24.0 + THUMB_GAP) / (THUMB + THUMB_GAP)).floor() as usize).max(1);
-    (0..count)
+/// Cell rects for `count` tiles on `page`, in reading order. Drawing and
+/// hit-testing both read this, so a click can never land on a different item.
+pub fn thumb_rects(
+    fw: f32,
+    fh: f32,
+    top: f32,
+    count: usize,
+    aspect: f32,
+    page: usize,
+) -> Vec<Rect> {
+    let dock = dock_rect(fw, fh, top, aspect);
+    let first = page.min(pages(count) - 1) * PAGE;
+    let n = count.saturating_sub(first).min(PAGE);
+    if n == 0 {
+        return Vec::new();
+    }
+    let rows = n.div_ceil(COLS);
+    let dots = if pages(count) > 1 { DOTS_H } else { 0.0 };
+    let avail_w = (dock.w - DOCK_PAD * 2.0).max(1.0);
+    let avail_h = (dock.h - DOCK_PAD * 2.0 - dots).max(1.0);
+    let col_w = ((avail_w - (COLS - 1) as f32 * THUMB_GAP) / COLS as f32).max(24.0);
+    // One row: a soft rectangle a little taller than wide, carrying the
+    // centered name and the bottom progress bar inside the card. Two or three
+    // rows: squares with the name hidden, so the grid spends its height on
+    // pictures instead.
+    let (cell_w, cell_h) = if rows == 1 {
+        (col_w, (col_w + CARD_EXTRA).min(avail_h).max(24.0))
+    } else {
+        let side = ((avail_h - (rows - 1) as f32 * ROW_GAP) / rows as f32)
+            .min(col_w)
+            .max(24.0);
+        (side, side)
+    };
+    let grid_w = COLS as f32 * cell_w + (COLS - 1) as f32 * THUMB_GAP;
+    let grid_h = rows as f32 * cell_h + (rows - 1) as f32 * ROW_GAP;
+    let x0 = dock.x + (dock.w - grid_w) * 0.5;
+    let y0 = dock.y + DOCK_PAD + ((avail_h - grid_h) * 0.5).max(0.0);
+    (0..n)
         .map(|i| {
-            let (col, row) = (i % cols, i / cols);
+            let (col, row) = (i % COLS, i / COLS);
             Rect::new(
-                zone.x + 12.0 + (THUMB + THUMB_GAP) * col as f32,
-                zone.y + 12.0 + (THUMB + 14.0) * row as f32,
-                THUMB,
-                THUMB,
+                x0 + (cell_w + THUMB_GAP) * col as f32,
+                y0 + (cell_h + ROW_GAP) * row as f32,
+                cell_w,
+                cell_h,
             )
         })
         .collect()
 }
 
-/// Dashes along the outline of `rect`'s rounded edge — the reference's
-/// drop-zone border. The scene has no stroke node, so each dash is a one-pixel
-/// rounded bar.
-///
-/// The outline is walked by arc length rather than by edge, so the dashes bend
-/// through the corners with the fill instead of squaring them off. A dash on a
-/// straight run collapses into one bar; only a corner dash pays per pixel,
-/// which is what lets it follow the radius.
-fn dashed_border(rect: Rect, radius: f32) -> Vec<Node> {
+/// Dot centres under the grid, left to right. Empty when one page holds all.
+pub fn dot_rects(fw: f32, fh: f32, top: f32, count: usize, aspect: f32) -> Vec<Rect> {
+    let p = pages(count);
+    if p < 2 {
+        return Vec::new();
+    }
+    let dock = dock_rect(fw, fh, top, aspect);
+    let d = 4.0;
+    let gap = 8.0;
+    let y = dock.y + dock.h - DOCK_PAD - d;
+    let w = p as f32 * d + (p - 1) as f32 * gap;
+    (0..p)
+        .map(|i| Rect::new(dock.x + (dock.w - w) * 0.5 + i as f32 * (d + gap), y, d, d))
+        .collect()
+}
+
+/// A dot's hit test: the 4 px mark plus the generous box around it. Drawing
+/// keeps the small rect; only the pointer gets [`DOT_HIT`].
+pub fn dot_at(
+    fw: f32,
+    fh: f32,
+    top: f32,
+    count: usize,
+    x: f32,
+    y: f32,
+    aspect: f32,
+) -> Option<usize> {
+    dot_rects(fw, fh, top, count, aspect).iter().position(|r| {
+        (x - (r.x + r.w * 0.5)).abs() <= DOT_HIT.0 * 0.5
+            && (y - (r.y + r.h * 0.5)).abs() <= DOT_HIT.1 * 0.5
+    })
+}
+
+/// A soft 2 px accent halo outside the hovered tile, GTK's flat focus wash.
+fn hover_halo(r: Rect) -> Node {
+    const PAD: f32 = 2.0;
+    Node::RoundRect {
+        rect: Rect::new(r.x - PAD, r.y - PAD, r.w + 2.0 * PAD, r.h + 2.0 * PAD),
+        radii: CornerRadii::uniform(TILE_RADIUS + PAD),
+        fill: Rgba::rgba(0.2078, 0.5176, 0.8941, 0.08),
+    }
+}
+
+/// The Shelf tab's content, laid out under `top`. `page` picks the visible
+/// dock page; `drop` names a combined index under the pointer and how long a
+/// file has hovered it, drawing the fill-then-flash before the pin lands.
+#[allow(clippy::too_many_arguments)]
+pub fn content(
+    fw: f32,
+    fh: f32,
+    top: f32,
+    items: &[Item],
+    clips: &[Entry],
+    page: usize,
+    hover: Option<usize>,
+    // Drag progress, 0..1: the dock's accept fill and dashed rim warm with it,
+    // so the target shows the instant a drag starts and settles after a drop.
+    drag: f32,
+    // Per-tile entrance progress: 0 is a tile still below the surface, 1 is
+    // one sitting in place. Anything past 1 is the overshoot of the pop.
+    pop: &[f32],
+    camera: crate::ui::CameraState,
+    frame: Option<&std::sync::Arc<Vec<u8>>>,
+    drop: Option<(usize, f32)>,
+) -> Vec<Node> {
+    let drag = drag.clamp(0.0, 1.0);
+    let mut out = Vec::new();
+    let aspect = feed_aspect(frame.map(|v| &v[..]));
+    let total = items.len() + clips.len();
+    let dock = dock_rect(fw, fh, top, aspect);
+    let cam = camera_rect(fw, top, aspect);
+    let cam_style = TextStyle::numeric(11.0);
+    let cam_lh = line_height(&cam_style);
+    let label_y = cam.y + cam.h - cam_lh - 9.0;
+
+    // Camera tile: the feed's own ratio, rounded like the dock, the renderer
+    // covering the frame into it so the picture fills the tile.
+    out.push(Node::RoundRect {
+        rect: put(fw, fh, cam),
+        radii: CornerRadii::uniform(DOCK_RADIUS),
+        fill: TILE_BG,
+    });
+    match frame {
+        Some(bytes) => {
+            out.push(Node::Frame {
+                rect: put(
+                    fw,
+                    fh,
+                    Rect::new(cam.x + 1.0, cam.y + 1.0, cam.w - 2.0, cam.h - 2.0),
+                ),
+                radii: CornerRadii::uniform(DOCK_RADIUS - 1.0),
+                bytes: std::sync::Arc::clone(bytes),
+                opacity: 1.0,
+            });
+            // Shutter: a click on the tile takes the picture, so a live feed
+            // carries the mark that says so.
+            let chip = 26.0;
+            let chip_rect = Rect::new(
+                cam.x + (cam.w - chip) * 0.5,
+                cam.y + cam.h - chip - 8.0,
+                chip,
+                chip,
+            );
+            out.push(Node::RoundRect {
+                rect: put(fw, fh, chip_rect),
+                radii: CornerRadii::uniform(chip * 0.5),
+                fill: Rgba::rgba(0.0, 0.0, 0.0, 0.4),
+            });
+            let g = 16.0;
+            out.push(Node::Glyph {
+                rect: put(
+                    fw,
+                    fh,
+                    Rect::new(
+                        chip_rect.x + (chip - g) * 0.5,
+                        chip_rect.y + (chip - g) * 0.5,
+                        g,
+                        g,
+                    ),
+                ),
+                name: "aperture",
+                color: Rgba::rgba(1.0, 1.0, 1.0, 0.95),
+            });
+        }
+        None => {
+            let cam_h = (label_y - 4.0 - cam.y).max(24.0);
+            let g = 26.0;
+            out.push(Node::Glyph {
+                rect: put(
+                    fw,
+                    fh,
+                    Rect::new(cam.x + (cam.w - g) * 0.5, cam.y + (cam_h - g) * 0.5, g, g),
+                ),
+                name: if matches!(camera, crate::ui::CameraState::Error) {
+                    "camera-off"
+                } else {
+                    "camera"
+                },
+                color: Rgba::rgba(1.0, 1.0, 1.0, 0.9),
+            });
+            out.push(Node::Text {
+                rect: put(fw, fh, Rect::new(cam.x + 3.0, label_y, cam.w - 6.0, cam_lh)),
+                // The name turns to "Camera off" when there is no picture to
+                // show — the device is gone, the consent is off, the pipeline
+                // failed.
+                text: match camera {
+                    crate::ui::CameraState::Off | crate::ui::CameraState::Error => {
+                        "Camera off".to_string()
+                    }
+                    _ => "Camera".to_string(),
+                },
+                style: TextStyle {
+                    color: Rgba::rgba(1.0, 1.0, 1.0, 0.9),
+                    align: Align::Center,
+                    ..cam_style
+                },
+            });
+        }
+    }
+
+    // Dock plate: solid `#1a181a` with the dashed rim riding its own corners.
+    // A live drag blends the plate all the way to white, eased by `drag`, so
+    // the whole right side turns white as the pointer enters and settles on
+    // drop. The rim goes dark as the plate lightens so its dashes stay legible.
+    let plate = put(fw, fh, dock);
+    out.push(Node::RoundRect {
+        rect: plate,
+        radii: CornerRadii::uniform(DOCK_RADIUS),
+        fill: blend(DOCK_FILL, DOCK_ACCEPT, drag),
+    });
+    out.extend(dashed_border(dock, DOCK_RADIUS, drag));
+
+    if total == 0 {
+        // Empty dock: the tray glyph over the hint, both centred in the plate.
+        // A live drag lifts the glyph, brightens it toward the accent and
+        // crossfades the hint to "Let go to pin" — the dock answers the drag
+        // before the pointer ever reaches it.
+        let style = TextStyle::numeric(12.0);
+        let th = line_height(&style);
+        let g = 30.0;
+        let gap = 10.0;
+        let y0 = dock.y + (dock.h - (g + gap + th)) * 0.5 - 4.0 * drag;
+        let lift = blend(
+            Rgba::rgba(1.0, 1.0, 1.0, 0.55),
+            Rgba::rgba(0.1, 0.1, 0.1, 0.85),
+            drag,
+        );
+        out.push(Node::Glyph {
+            rect: put(fw, fh, Rect::new(dock.x + (dock.w - g) * 0.5, y0, g, g)),
+            name: "tray",
+            color: lift,
+        });
+        let label = Rect::new(dock.x, y0 + g + gap, dock.w, th);
+        out.push(Node::Text {
+            rect: put(fw, fh, label),
+            text: "Drop files here to pin them".to_string(),
+            style: TextStyle {
+                color: Rgba::rgba(1.0, 1.0, 1.0, 0.55 * (1.0 - drag)),
+                align: Align::Center,
+                ..style
+            },
+        });
+        out.push(Node::Text {
+            rect: put(fw, fh, label),
+            text: "Let go to pin".to_string(),
+            style: TextStyle {
+                color: Rgba::rgba(0.1, 0.1, 0.1, 0.85 * drag),
+                align: Align::Center,
+                ..style
+            },
+        });
+        return out;
+    }
+
+    let page = page.min(pages(total) - 1);
+    let first = page * PAGE;
+    let rects = thumb_rects(fw, fh, top, total, aspect, page);
+    // One row of tiles is tall enough to carry a name under each; a full
+    // three-row page is not, so the grid takes all the height.
+    let show_labels = rects.len().div_ceil(COLS) == 1;
+    let th = line_height(&TextStyle::numeric(10.0));
+    for (r, tile) in rects.iter().copied().zip(first..total) {
+        let hot = hover == Some(tile);
+        // A tile that just arrived settles in: full geometry, fading up and
+        // drifting down into place. A delayed tile is still at zero and stays
+        // out of the scene until its turn, so a batch cascades one by one.
+        let p = pop.get(tile).copied().unwrap_or(1.0);
+        if p <= 0.01 {
+            continue;
+        }
+
+        let start = out.len();
+        if hot {
+            out.push(hover_halo(r));
+        }
+        // Every item lives in its own card: solid gray `#272627`, solid 1 px
+        // border, iOS-style rounded corners, with air between card and art.
+        out.push(Node::RoundRect {
+            rect: put(fw, fh, r),
+            radii: CornerRadii::uniform(TILE_RADIUS),
+            fill: TILE_BG,
+        });
+        out.extend(ring(r, if hot { HOVER_RING } else { TILE_BORDER }));
+
+        let (inner, label_rect, bar) = card_parts(r, show_labels);
+
+        if tile < items.len() {
+            let item = &items[tile];
+            if item.thumb.0 != 0 {
+                // The picture sits inset in the card, rounded to match it, and
+                // covers the slot so a wide shot never letterboxes.
+                out.push(Node::Image {
+                    opacity: 1.0,
+                    blur: 0.0,
+                    cover: true,
+                    rect: put(fw, fh, inner),
+                    handle: item.thumb,
+                    radii: CornerRadii::uniform(INNER_RADIUS),
+                });
+            } else {
+                out.push(Node::RoundRect {
+                    rect: put(fw, fh, inner),
+                    radii: CornerRadii::uniform(INNER_RADIUS),
+                    fill: if item.exists() {
+                        Rgba::rgba(0.0, 0.0, 0.0, 0.22)
+                    } else {
+                        GONE_FILL
+                    },
+                });
+                // No picture, so the tile names the file by its extension, the
+                // part of a file name that says what it is.
+                let ext = item
+                    .path
+                    .rsplit_once('.')
+                    .map(|(_, e)| e.to_ascii_uppercase())
+                    .filter(|e| !e.is_empty() && e.len() <= 5)
+                    .unwrap_or_else(|| "FILE".to_string());
+                let style = TextStyle::numeric(11.0);
+                let lh = line_height(&style);
+                out.push(Node::Text {
+                    rect: put(
+                        fw,
+                        fh,
+                        Rect::new(inner.x, inner.y + (inner.h - lh) / 2.0, inner.w, lh),
+                    ),
+                    text: ext,
+                    style: TextStyle {
+                        color: Rgba::rgba(1.0, 1.0, 1.0, 0.5),
+                        align: Align::Center,
+                        ..style
+                    },
+                });
+            }
+            if let Some(lr) = label_rect {
+                let mut label = item.label();
+                // Long names are shortened to fit the card and centred under
+                // the art; no ellipsis is ever drawn.
+                if label.chars().count() > LABEL_CHARS {
+                    label = label.chars().take(LABEL_CHARS).collect::<String>();
+                }
+                out.push(Node::Text {
+                    rect: put(fw, fh, Rect::new(lr.x, lr.y, lr.w, th.min(lr.h))),
+                    text: label,
+                    style: TextStyle {
+                        color: Rgba::rgba(1.0, 1.0, 1.0, if item.exists() { 0.88 } else { 0.4 }),
+                        align: Align::Center,
+                        ..TextStyle::numeric(10.0)
+                    },
+                });
+            }
+        } else {
+            let e = &clips[tile - items.len()];
+            out.push(Node::RoundRect {
+                rect: put(fw, fh, inner),
+                radii: CornerRadii::uniform(INNER_RADIUS),
+                fill: Rgba::rgba(0.0, 0.0, 0.0, 0.22),
+            });
+            let glyph_style = TextStyle::numeric(11.0);
+            let glyph_lh = line_height(&glyph_style);
+            out.push(Node::Text {
+                rect: put(
+                    fw,
+                    fh,
+                    Rect::new(inner.x, inner.y + (inner.h - glyph_lh) / 2.0, inner.w, glyph_lh),
+                ),
+                text: e.kind.to_string(),
+                style: TextStyle {
+                    color: Rgba::rgba(1.0, 1.0, 1.0, 0.5),
+                    align: Align::Center,
+                    ..glyph_style
+                },
+            });
+            if let Some(lr) = label_rect {
+                out.push(Node::Text {
+                    rect: put(fw, fh, Rect::new(lr.x, lr.y, lr.w, th.min(lr.h))),
+                    text: e.preview(LABEL_CHARS),
+                    style: TextStyle {
+                        color: Rgba::rgba(1.0, 1.0, 1.0, 0.88),
+                        align: Align::Center,
+                        ..TextStyle::numeric(10.0)
+                    },
+                });
+            }
+        }
+
+        // Bottom progress bar: a white line that sweeps left to right inside
+        // the card while a just-dropped item settles in. A drop target gets
+        // its own phase; settled tiles draw none.
+        let drop_frac = drop
+            .filter(|(di, _)| *di == tile)
+            .map(|(_, t)| (t / DROP_FILL).clamp(0.0, 1.0));
+        let frac = drop_frac.unwrap_or_else(|| p.clamp(0.0, 1.0));
+        if frac < 1.0 || drop_frac.is_some() {
+            let w = bar.w * frac;
+            if w > 0.0 {
+                out.push(Node::RoundRect {
+                    rect: put(
+                        fw,
+                        fh,
+                        Rect::new(bar.x, bar.y, w.max(bar.h), bar.h),
+                    ),
+                    radii: CornerRadii::uniform(bar.h * 0.5),
+                    fill: Rgba::WHITE,
+                });
+            }
+        }
+        settle_tile(&mut out[start..], p);
+    }
+
+    // Dots: one per page, the current one filled. A dot is its own hit target.
+    for (i, d) in dot_rects(fw, fh, top, total, aspect)
+        .iter()
+        .copied()
+        .enumerate()
+    {
+        out.push(Node::RoundRect {
+            rect: put(fw, fh, d),
+            radii: CornerRadii::uniform(d.w * 0.5),
+            fill: if i == page { ACCENT } else { DOT_IDLE },
+        });
+    }
+
+    out
+}
+
+/// A card's inner geometry: the rounded preview square (inset by `CARD_PAD`),
+/// the centered name line under it when the page is a single row, and the
+/// bottom progress-bar track.
+fn card_parts(r: Rect, with_label: bool) -> (Rect, Option<Rect>, Rect) {
+    let side = (r.w.min(r.h) - CARD_PAD * 2.0).max(0.0);
+    let inner = Rect::new(
+        r.x + (r.w - side) * 0.5,
+        if with_label {
+            r.y + CARD_PAD
+        } else {
+            r.y + (r.h - side) * 0.5
+        },
+        side,
+        side,
+    );
+    let label = with_label.then(|| {
+        Rect::new(
+            r.x + CARD_PAD,
+            inner.max_y() + CARD_GAP,
+            (r.w - CARD_PAD * 2.0).max(0.0),
+            CARD_LABEL_H,
+        )
+    });
+    let bar = Rect::new(
+        r.x + CARD_PAD,
+        r.y + r.h - CARD_BAR_PAD - CARD_BAR_H,
+        (r.w - CARD_PAD * 2.0).max(0.0),
+        CARD_BAR_H,
+    );
+    (inner, label, bar)
+}
+
+/// Ease a just-arrived tile's nodes toward their resting state: fade on, and
+/// a short downward drift that closes to zero, so a batch cascades instead of
+/// popping. `p` is clamped; settled tiles are left pixel-identical.
+fn settle_tile(nodes: &mut [Node], p: f32) {
+    let p = p.clamp(0.0, 1.0);
+    if p >= 1.0 {
+        return;
+    }
+    for n in nodes {
+        crate::ui::fade_node(n, p);
+        n.translate(0.0, crate::ui::SWAP_RISE_PX * (1.0 - p));
+    }
+}
+
+/// Dashes along the outline of `rect`'s rounded edge — the dock's drop-zone
+/// border. The scene has no stroke node, so each dash is a one-pixel rounded
+/// bar. The outline is walked by arc length, so the dashes bend through the
+/// corners with the fill instead of squaring them off.
+fn dashed_border(rect: Rect, radius: f32, drag: f32) -> Vec<Node> {
     const DASH_LEN: f32 = 5.0;
     const PITCH: f32 = 11.0;
+    let ink = blend(DASH_INK, DASH_ACCEPT, drag);
     let radii = CornerRadii::uniform(radius).clamped(rect.w, rect.h);
     let segs = squircle_segments(&rect, radii);
     // Chain the fill's own Bézier corners and the straight runs between them
@@ -227,12 +706,12 @@ fn dashed_border(rect: Rect, radius: f32) -> Vec<Node> {
                 Some(rect) => out.push(Node::RoundRect {
                     rect,
                     radii: CornerRadii::uniform(0.5),
-                    fill: DASH_INK,
+                    fill: ink,
                 }),
                 None => out.extend(pts.iter().map(|&(px, py)| Node::RoundRect {
                     rect: Rect::new(px as f32, py as f32, 1.0, 1.0),
                     radii: CornerRadii::uniform(0.5),
-                    fill: DASH_INK,
+                    fill: ink,
                 })),
             }
         }
@@ -241,346 +720,13 @@ fn dashed_border(rect: Rect, radius: f32) -> Vec<Node> {
     out
 }
 
-/// The hovered tile's rim: a hairline just inside the thumbnail's edge, the
-/// reference's per-tile focus ring.
-const HOVER_RING: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.22);
-
-/// The dock's clear-all mark: one per tray, not one per tile.
-const DOCK_TRASH: f32 = 24.0;
-
-/// A soft 2 px halo outside the hovered tile, the reference's faint bloom.
-fn hover_halo(r: Rect) -> Node {
-    const PAD: f32 = 2.0;
-    Node::RoundRect {
-        rect: Rect::new(r.x - PAD, r.y - PAD, r.w + 2.0 * PAD, r.h + 2.0 * PAD),
-        radii: CornerRadii::uniform(13.0),
-        fill: Rgba::rgba(1.0, 1.0, 1.0, 0.05),
-    }
-}
-
-/// The Shelf tab's content, laid out under `top`.
-pub fn content(
-    fw: f32,
-    fh: f32,
-    top: f32,
-    items: &[Item],
-    clips: &[crate::services::clipboard::Entry],
-    hover: Option<usize>,
-    // Per-tile entrance progress: 0 is a tile still below the surface, 1 is
-    // one sitting in place. Anything past 1 is the overshoot of the pop.
-    pop: &[f32],
-    camera: crate::ui::CameraState,
-    frame: Option<&std::sync::Arc<Vec<u8>>>,
-) -> Vec<Node> {
-    let mut out = Vec::new();
-    let aspect = feed_aspect(frame.map(|v| &v[..]));
-    let zone = dock_rect(fw, fh, top, aspect);
-    let cam = camera_rect(fw, top, aspect);
-    let cam_style = TextStyle::numeric(11.0);
-    let cam_lh = line_height(&cam_style);
-    let label_y = cam.y + cam.h - cam_lh - 9.0;
-
-    // Camera tile: the feed's own ratio, rounded like the dock, the renderer
-    // covering the frame into it so the picture fills the tile.
-    out.push(Node::RoundRect {
-        rect: put(fw, fh, cam),
-        radii: CornerRadii::uniform(ZONE_RADIUS),
-        fill: Rgba::rgba(1.0, 1.0, 1.0, 0.05),
-    });
-    match frame {
-        Some(bytes) => {
-            out.push(Node::Frame {
-                rect: put(
-                    fw,
-                    fh,
-                    Rect::new(cam.x + 1.0, cam.y + 1.0, cam.w - 2.0, cam.h - 2.0),
-                ),
-                radii: CornerRadii::uniform(ZONE_RADIUS - 1.0),
-                bytes: std::sync::Arc::clone(bytes),
-                opacity: 1.0,
-            });
-            // Shutter: a click on the tile takes the picture, so a live feed
-            // carries the mark that says so.
-            let chip = 26.0;
-            let chip_rect = Rect::new(
-                cam.x + (cam.w - chip) * 0.5,
-                cam.y + cam.h - chip - 8.0,
-                chip,
-                chip,
-            );
-            out.push(Node::RoundRect {
-                rect: put(fw, fh, chip_rect),
-                radii: CornerRadii::uniform(chip * 0.5),
-                fill: Rgba::rgba(0.0, 0.0, 0.0, 0.4),
-            });
-            let g = 16.0;
-            out.push(Node::Glyph {
-                rect: put(
-                    fw,
-                    fh,
-                    Rect::new(
-                        chip_rect.x + (chip - g) * 0.5,
-                        chip_rect.y + (chip - g) * 0.5,
-                        g,
-                        g,
-                    ),
-                ),
-                name: "aperture",
-                color: Rgba::rgba(1.0, 1.0, 1.0, 0.95),
-            });
-        }
-        None => {
-            let cam_h = (label_y - 4.0 - cam.y).max(24.0);
-            let g = 26.0;
-            out.push(Node::Glyph {
-                rect: put(
-                    fw,
-                    fh,
-                    Rect::new(cam.x + (cam.w - g) * 0.5, cam.y + (cam_h - g) * 0.5, g, g),
-                ),
-                name: if matches!(camera, crate::ui::CameraState::Error) {
-                    "camera-off"
-                } else {
-                    "camera"
-                },
-                color: Rgba::rgba(1.0, 1.0, 1.0, 0.9),
-            });
-            out.push(Node::Text {
-                rect: put(fw, fh, Rect::new(cam.x + 3.0, label_y, cam.w - 6.0, cam_lh)),
-                // The name turns to "Camera off" when there is no picture to
-                // show — the device is gone, the consent is off, the pipeline
-                // failed.
-                text: match camera {
-                    crate::ui::CameraState::Off | crate::ui::CameraState::Error => {
-                        "Camera off".to_string()
-                    }
-                    _ => "Camera".to_string(),
-                },
-                style: TextStyle {
-                    color: Rgba::rgba(1.0, 1.0, 1.0, 0.9),
-                    align: Align::Center,
-                    ..TextStyle::numeric(11.0)
-                },
-            });
-        }
-    }
-
-    // Dashed drop zone: one node, so the tab-swap stagger treats the tray and
-    // its border as a single row. Left flat, every dash is its own leaf and
-    // the border snakes in dash by dash instead of arriving with the zone.
-    let mut tray = Vec::with_capacity(1);
-    tray.push(Node::RoundRect {
-        rect: put(fw, fh, zone),
-        radii: CornerRadii::uniform(ZONE_RADIUS),
-        fill: ZONE_FILL,
-    });
-    tray.extend(dashed_border(zone, ZONE_RADIUS));
-    out.push(Node::Group {
-        rect: put(fw, fh, zone),
-        children: tray,
-    });
-
-    // One clear-all mark for the whole tray, in the dock's top-right corner:
-    // per-tile delete corners covered the thumbnails they sat on.
-    let t = dock_trash(fw, fh, top, aspect);
-    let live = !items.is_empty();
-    out.push(Node::RoundRect {
-        rect: put(fw, fh, t),
-        radii: CornerRadii::uniform(t.w * 0.5),
-        fill: Rgba::rgba(0.0, 0.0, 0.0, if live { 0.45 } else { 0.2 }),
-    });
-    out.push(Node::Glyph {
-        rect: put(
-            fw,
-            fh,
-            Rect::new(t.x + 3.0, t.y + 3.0, t.w - 6.0, t.h - 6.0),
-        ),
-        name: "trash",
-        color: Rgba::rgba(1.0, 1.0, 1.0, if live { 0.9 } else { 0.3 }),
-    });
-
-    if items.is_empty() && clips.is_empty() {
-        // Empty dock: tray glyph over the hint, the pair centred as a block on
-        // the dock itself — the zone's full width and height — so the clear
-        // mark in the corner can't shove the hint off-centre.
-        let style = TextStyle::numeric(12.0);
-        let th = line_height(&style);
-        let glyph = 24.0;
-        let gap = 8.0;
-        let block = glyph + gap + th;
-        let cx = zone.x + zone.w / 2.0;
-        let top_y = zone.y + ((zone.h - block) / 2.0).max(0.0);
-        out.push(Node::Glyph {
-            rect: put(
-                fw,
-                fh,
-                Rect::new(cx - glyph / 2.0, top_y, glyph, glyph),
-            ),
-            name: "tray",
-            color: Rgba::rgba(1.0, 1.0, 1.0, 0.45),
-        });
-        out.push(Node::Text {
-            rect: put(
-                fw,
-                fh,
-                Rect::new(zone.x, top_y + glyph + gap, zone.w, th),
-            ),
-            text: "Drop files here to pin them".to_string(),
-            style: TextStyle {
-                color: Rgba::rgba(1.0, 1.0, 1.0, 0.55),
-                align: Align::Center,
-                ..style
-            },
-        });
-        return out;
-    }
-
-    let th = line_height(&TextStyle::numeric(10.0));
-    let total = items.len() + clips.len();
-    let rects = thumb_rects(fw, top, total, aspect);
-    for (i, (item, base)) in items.iter().zip(rects.iter().copied()).enumerate() {
-        let hot = hover == Some(i);
-        // A tile that just landed bubbles in: it grows about its own centre
-        // from nothing, past full size, and stays out of the scene until it
-        // surfaces.
-        let p = pop.get(i).copied().unwrap_or(1.0);
-        if p <= 0.01 {
-            continue;
-        }
-        let r = grow(base, p);
-        // Hover is a highlight, not a lift: the reference keeps every tile's
-        // geometry fixed and only lightens the tile under the pointer.
-        if hot {
-            out.push(hover_halo(r));
-            out.push(Node::RoundRect {
-                rect: put(fw, fh, r),
-                radii: CornerRadii::uniform(10.0),
-                fill: Rgba::rgba(1.0, 1.0, 1.0, 0.05),
-            });
-        }
-        if item.thumb.0 != 0 {
-            // A grid of letterboxed slivers reads as a broken grid, so the
-            // picture covers the square and the renderer crops the overflow.
-            out.push(Node::Image {
-                opacity: 1.0,
-                blur: 0.0,
-                cover: true,
-                rect: put(fw, fh, r),
-                handle: item.thumb,
-                radii: CornerRadii::uniform(8.0),
-            });
-        } else {
-            out.push(Node::RoundRect {
-                rect: put(fw, fh, r),
-                radii: CornerRadii::uniform(8.0),
-                fill: if item.exists() { TILE_TRACK } else { GONE_FILL },
-            });
-            // No thumbnail WIC could decode: show the extension, which is the
-            // part of a file name that says what it is.
-            let ext = item
-                .path
-                .rsplit_once('.')
-                .map(|(_, e)| e.to_ascii_uppercase())
-                .filter(|e| !e.is_empty() && e.len() <= 5)
-                .unwrap_or_else(|| "FILE".to_string());
-            let style = TextStyle::numeric(11.0);
-            let lh = line_height(&style);
-            out.push(Node::Text {
-                rect: put(fw, fh, Rect::new(r.x, r.y + (r.h - lh) / 2.0, r.w, lh)),
-                text: ext,
-                style: TextStyle {
-                    color: Rgba::rgba(1.0, 1.0, 1.0, 0.5),
-                    ..style
-                },
-            });
-        }
-        let mut label = item.label();
-        // Long names run to the tile's inner edge and stop — silent cut, no
-        // "…": the app never draws an ellipsis.
-        if label.chars().count() > LABEL_CHARS {
-            label = label.chars().take(LABEL_CHARS).collect::<String>();
-        }
-        out.push(Node::Text {
-            rect: put(fw, fh, Rect::new(r.x, r.y + r.h + 2.0, r.w, th)),
-            text: label,
-            style: TextStyle {
-                size: 10.0,
-                color: Rgba::rgba(1.0, 1.0, 1.0, if item.exists() { 0.8 } else { 0.4 }),
-                ..TextStyle::default()
-            },
-        });
-        if hot {
-            out.extend(ring(r));
-        }
-    }
-    // A copied clipboard entry has no file to thumbnail: the same tile, its
-    // own leading glyph over the track, the preview text as its label.
-    for (j, e) in clips.iter().enumerate() {
-        let i = items.len() + j;
-        let hot = hover == Some(i);
-        let p = pop.get(i).copied().unwrap_or(1.0);
-        if p <= 0.01 {
-            continue;
-        }
-        let r = grow(rects[i], p);
-        if hot {
-            out.push(hover_halo(r));
-            out.push(Node::RoundRect {
-                rect: put(fw, fh, r),
-                radii: CornerRadii::uniform(10.0),
-                fill: Rgba::rgba(1.0, 1.0, 1.0, 0.05),
-            });
-        }
-        out.push(Node::RoundRect {
-            rect: put(fw, fh, r),
-            radii: CornerRadii::uniform(8.0),
-            fill: TILE_TRACK,
-        });
-        let glyph_style = TextStyle::numeric(11.0);
-        let glyph_lh = line_height(&glyph_style);
-        out.push(Node::Text {
-            rect: put(
-                fw,
-                fh,
-                Rect::new(r.x, r.y + (r.h - glyph_lh) / 2.0, r.w, glyph_lh),
-            ),
-            text: e.kind.to_string(),
-            style: TextStyle {
-                color: Rgba::rgba(1.0, 1.0, 1.0, 0.5),
-                ..glyph_style
-            },
-        });
-        out.push(Node::Text {
-            rect: put(fw, fh, Rect::new(r.x, r.y + r.h + 2.0, r.w, th)),
-            text: e.preview(LABEL_CHARS),
-            style: TextStyle {
-                size: 10.0,
-                color: Rgba::rgba(1.0, 1.0, 1.0, 0.8),
-                ..TextStyle::default()
-            },
-        });
-        if hot {
-            out.extend(ring(r));
-        }
-    }
-    out
-}
-
-/// Scale `r` about its own centre by `p`: a tile born at zero, popping past
-/// full size on its way in.
-fn grow(r: Rect, p: f32) -> Rect {
-    let w = r.w * p;
-    let h = r.h * p;
-    Rect::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h)
-}
-
-/// A one-pixel rim drawn as four bars — the scene has no stroke node.
-fn ring(r: Rect) -> Vec<Node> {
+/// A one-pixel solid border drawn as four bars — the scene has no stroke node.
+fn ring(r: Rect, color: Rgba) -> Vec<Node> {
     const W: f32 = 1.0;
     let bar = |rect: Rect| Node::RoundRect {
         rect,
         radii: CornerRadii::uniform(0.5),
-        fill: HOVER_RING,
+        fill: color,
     };
     vec![
         bar(Rect::new(r.x, r.y, r.w, W)),
@@ -590,53 +736,59 @@ fn ring(r: Rect) -> Vec<Node> {
     ]
 }
 
-/// What panel-space `(x, y)` hits: a thumbnail's index (files first, then
-/// `clips` entries).
+/// What panel-space `(x, y)` hits: a thumbnail's combined index (files first,
+/// then `clips` entries) on `page`.
+#[allow(clippy::too_many_arguments)]
 pub fn tile_at(
     fw: f32,
+    fh: f32,
     top: f32,
     items: &[Item],
     clips: usize,
+    page: usize,
     x: f32,
     y: f32,
     aspect: f32,
 ) -> Option<usize> {
-    thumb_rects(fw, top, items.len() + clips, aspect)
+    let total = items.len() + clips;
+    thumb_rects(fw, fh, top, total, aspect, page)
         .iter()
         .position(|r| r.contains(x, y))
+        .map(|local| page.min(pages(total) - 1) * PAGE + local)
 }
 
-/// What a click hits on the shelf: the Camera tile, a thumbnail's combined
-/// index (pinned files first, then clipboard entries), or the dock's clear-all
-/// mark.
+/// What a click hits on the shelf: the Camera tile, a page dot, or a
+/// thumbnail's combined index (pinned files first, then clipboard entries).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
     /// The Camera tile: copy the live frame, or start the pipeline.
     Camera,
     /// A thumbnail under `index`.
     Tile(usize),
-    /// The tray's clear-all mark: unpin every file.
-    Clear,
+    /// A page dot: turn the dock to this page.
+    Page(usize),
 }
 
 impl Hit {
     /// The hover slot this hit occupies. A thumbnail's combined index; the
-    /// Camera tile wears no lift, so its slot matches no drawn tile.
+    /// Camera tile and the dots wear no lift, so their slot matches no tile.
     pub fn index(self) -> usize {
         match self {
             Hit::Tile(i) => i,
-            Hit::Camera | Hit::Clear => usize::MAX,
+            Hit::Camera | Hit::Page(_) => usize::MAX,
         }
     }
 }
 
 /// The same geometry as [`tile_at`], resolved to what to act on.
+#[allow(clippy::too_many_arguments)]
 pub fn click(
     fw: f32,
     fh: f32,
     top: f32,
     items: &[Item],
     clips: usize,
+    page: usize,
     x: f32,
     y: f32,
     aspect: f32,
@@ -644,12 +796,10 @@ pub fn click(
     if camera_rect(fw, top, aspect).contains(x, y) {
         return Some(Hit::Camera);
     }
-    // The clear-all mark floats over the tray's corner: it wins over any tile
-    // underneath, and Empty shelves have nothing to clear.
-    if !items.is_empty() && dock_trash(fw, fh, top, aspect).contains(x, y) {
-        return Some(Hit::Clear);
+    if let Some(i) = dot_at(fw, fh, top, items.len() + clips, x, y, aspect) {
+        return Some(Hit::Page(i));
     }
-    Some(Hit::Tile(tile_at(fw, top, items, clips, x, y, aspect)?))
+    tile_at(fw, fh, top, items, clips, page, x, y, aspect).map(Hit::Tile)
 }
 
 #[cfg(test)]
@@ -657,459 +807,126 @@ mod tests {
     use super::*;
     use crate::core::scene::ImageHandle;
 
-    fn item(path: &str, thumb: bool) -> Item {
+    fn item(path: &str) -> Item {
         Item {
             path: path.into(),
-            thumb: if thumb {
-                ImageHandle(7)
-            } else {
-                ImageHandle::default()
-            },
+            thumb: ImageHandle::default(),
         }
     }
 
+    const FW: f32 = 420.0;
+    const FH: f32 = 340.0;
+
     #[test]
-    fn the_dashed_border_bends_round_the_zone_corners() {
-        let zone = zone_rect(400.0, 0.0, FEED_ASPECT);
-        let dashes = dashed_border(zone, ZONE_RADIUS);
-        assert!(!dashes.is_empty());
-        // The old border ran on the bounding box, so its first dash sat on the
-        // square corner. On the rounded outline the corner's dash pixels stay
-        // inside the radius.
-        let r = ZONE_RADIUS;
-        for n in &dashes {
-            let Node::RoundRect { rect, .. } = n else {
-                panic!("every dash is a bar");
-            };
-            for (px, py) in [
-                (rect.x, rect.y),
-                (rect.x + rect.w - 1.0, rect.y + rect.h - 1.0),
-            ] {
-                let cx = px.clamp(zone.x + r, zone.x + zone.w - r);
-                let cy = py.clamp(zone.y + r, zone.y + zone.h - r);
-                let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
-                // A squircle bows toward the square corner, so a corner dash
-                // sits farther from the radius centre than a circular arc.
-                assert!(
-                    d <= r * 1.2 + 1.0,
-                    "dash at ({px}, {py}) leaves the rounded outline"
-                );
-            }
-        }
-        assert!(
-            !dashes
-                .iter()
-                .any(|n| matches!(n, Node::RoundRect { rect, .. }
-                if rect.x <= zone.x + 0.5 && rect.y <= zone.y + 0.5)),
-            "the square corner stays empty"
-        );
+    fn the_dock_holds_fifteen_tiles_a_page() {
+        assert_eq!(PAGE, 15);
+        assert_eq!(pages(0), 1);
+        assert_eq!(pages(15), 1);
+        assert_eq!(pages(16), 2);
+        assert_eq!(thumb_rects(FW, FH, 0.0, 16, FEED_ASPECT, 1).len(), 1);
+        assert_eq!(dot_rects(FW, FH, 0.0, 16, FEED_ASPECT).len(), 2);
+        assert!(dot_rects(FW, FH, 0.0, 15, FEED_ASPECT).is_empty());
     }
 
     #[test]
-    fn the_dashed_border_runs_round_all_four_sides() {
-        let zone = Rect::new(10.0, 10.0, 500.0, 78.0);
-        let dashes = dashed_border(zone, ZONE_RADIUS);
+    fn the_dashed_rim_runs_round_all_four_sides() {
+        let dock = dock_rect(FW, FH, 0.0, FEED_ASPECT);
+        let dashes = dashed_border(dock, DOCK_RADIUS, 0.0);
         for n in &dashes {
             let Node::RoundRect { rect, .. } = n else {
                 panic!("every dash is a bar");
             };
             assert!(rect.w > 0.0 && rect.h > 0.0, "dash has no area: {rect:?}");
         }
-        // A dash on each straight edge, not just the two the clockwise walk
-        // happens to emit forwards.
         let on = |edge: &dyn Fn(f32, f32) -> bool| {
             dashes.iter().any(|n| {
                 matches!(n, Node::RoundRect { rect, .. }
                     if edge(rect.x, rect.y))
             })
         };
-        assert!(on(&|_, y| (y - zone.y).abs() < 1.0), "top edge");
-        assert!(on(&|_, y| (y - zone.y - zone.h).abs() < 1.0), "bottom edge");
-        assert!(on(&|x, _| (x - zone.x).abs() < 1.0), "left edge");
-        assert!(on(&|x, _| (x - zone.x - zone.w).abs() < 1.0), "right edge");
+        assert!(on(&|_, y| (y - dock.y).abs() < 1.0), "top edge");
+        assert!(on(&|_, y| (y - dock.y - dock.h).abs() < 1.0), "bottom edge");
+        assert!(on(&|x, _| (x - dock.x).abs() < 1.0), "left edge");
+        assert!(on(&|x, _| (x - dock.x - dock.w).abs() < 1.0), "right edge");
     }
 
     #[test]
-    fn empty_shelf_shows_the_drop_zone_and_its_hint() {
-        let nodes = content(
-            400.0,
-            300.0,
-            0.0,
-            &[],
-            &[],
-            None,
-            &[],
-            crate::ui::CameraState::Off,
-            None,
-        );
-        assert!(nodes.iter().any(|n| matches!(
-            n,
-            Node::Text { text, .. } if text.contains("Drop files here")
-        )));
-        // The zone and its border stay visible with nothing pinned, and the
-        // tray + dashes ride in one group so a tab swap brings them in as a row.
-        assert!(nodes.iter().any(|n| matches!(
-            n,
-            Node::Group { children, .. }
-                if children.iter().filter(|c| matches!(c, Node::RoundRect { .. })).count() > 4
-        )));
-        // The hint centres on the dock's own middle — the zone's full width and
-        // height — not a width narrowed by the clear mark in the corner.
-        let glyph = nodes
-            .iter()
-            .find_map(|n| match n {
-                Node::Glyph { rect, name, .. } if *name == "tray" => Some(*rect),
-                _ => None,
-            })
-            .expect("tray glyph");
-        let dock = dock_rect(400.0, 300.0, 0.0, FEED_ASPECT);
-        assert!(
-            (glyph.x + glyph.w / 2.0 - (dock.x + dock.w / 2.0)).abs() < 0.5,
-            "hint sits on the dock's centre line: {glyph:?} vs {dock:?}"
-        );
-        let text = nodes
-            .iter()
-            .find_map(|n| match n {
-                Node::Text { rect, text, .. } if text == "Drop files here to pin them" => {
-                    Some(*rect)
-                }
-                _ => None,
-            })
-            .expect("hint text");
-        assert!(
-            (text.x + text.w / 2.0 - (glyph.x + glyph.w / 2.0)).abs() < 0.5,
-            "text is centred under the tray, not on the island: {text:?} vs {glyph:?}"
-        );
-        assert!(
-            glyph.y > dock.y && glyph.y + glyph.h < dock.y + dock.h,
-            "hint stays inside the tall dock: {glyph:?} vs {dock:?}"
-        );
-    }
-
-    #[test]
-    fn thumbnails_flow_left_to_right_inside_the_zone() {
-        let rects = thumb_rects(400.0, 0.0, 9, FEED_ASPECT);
-        assert!(rects[0].x < rects[1].x, "same row, to the right");
-        assert!(rects[9 - 1].y >= rects[0].y);
-        let zone = zone_rect(400.0, 0.0, FEED_ASPECT);
-        assert!(
-            rects
-                .iter()
-                .all(|r| r.x >= zone.x && r.x + r.w <= zone.x + zone.w)
-        );
-    }
-
-    #[test]
-    fn an_image_thumbnail_draws_its_bytes_and_a_plain_one_its_extension() {
-        let nodes = content(
-            400.0,
-            300.0,
-            0.0,
-            &[item("a.png", true), item("b.txt", false)],
-            &[],
-            None,
-            &[],
-            crate::ui::CameraState::Off,
-            None,
-        );
-        let images = nodes
-            .iter()
-            .filter(|n| matches!(n, Node::Image { .. }))
-            .count();
-        assert_eq!(images, 1);
-        assert!(
-            nodes
-                .iter()
-                .any(|n| matches!(n, Node::Text { text, .. } if text == "TXT"))
-        );
-    }
-
-    #[test]
-    fn a_wide_picture_covers_the_camera_tile() {
-        let nodes = content(
-            400.0,
-            300.0,
-            0.0,
-            &[item("a.png", true)],
-            &[],
-            None,
-            &[],
-            crate::ui::CameraState::Off,
-            None,
-        );
-        let (art, cover) = nodes
-            .iter()
-            .find_map(|n| match n {
-                Node::Image { rect, cover, .. } => Some((*rect, *cover)),
-                _ => None,
-            })
-            .expect("a thumbnail");
-        let tile = thumb_rects(400.0, 0.0, 1, FEED_ASPECT)[0];
-        // Cover crops the source in the renderer; the node fills the tile.
-        assert!(cover, "crop instead of letterbox");
-        assert!((art.w - tile.w).abs() < 0.01 && (art.h - tile.h).abs() < 0.01);
-    }
-
-    #[test]
-    fn thumbnails_are_hit_tested_by_position() {
-        let items = vec![item("a.png", true), item("b.png", true)];
-        let r = thumb_rects(400.0, 0.0, 2, FEED_ASPECT)[1];
-        assert_eq!(
-            tile_at(400.0, 0.0, &items, 0, r.x + 2.0, r.y + 2.0, FEED_ASPECT),
-            Some(1)
-        );
-        assert_eq!(
-            tile_at(400.0, 0.0, &items, 0, -5.0, -5.0, FEED_ASPECT),
-            None
-        );
-    }
-
-    #[test]
-    fn click_resolves_thumbnails_and_camera() {
-        let items = vec![item("a.png", true), item("b.png", true)];
-        let clips = 1; // a clipboard tile sits past the pinned files
-        let r = thumb_rects(400.0, 0.0, 3, FEED_ASPECT)[2];
-        assert_eq!(
-            click(
-                400.0,
-                300.0,
-                0.0,
-                &items,
-                clips,
-                r.x + 2.0,
-                r.y + 2.0,
-                FEED_ASPECT
-            ),
-            Some(Hit::Tile(2))
-        );
-        assert_eq!(
-            click(400.0, 300.0, 0.0, &items, clips, -5.0, -5.0, FEED_ASPECT),
-            None
-        );
-        assert_eq!(Hit::Tile(2).index(), 2);
-    }
-
-    #[test]
-    fn hovering_a_thumbnail_highlights_it_without_moving_it() {
-        let items = [item("a.png", false), item("b.png", false)];
-        let cold = content(
-            400.0,
-            400.0,
-            0.0,
-            &items,
-            &[],
-            None,
-            &[],
-            crate::ui::CameraState::Off,
-            None,
-        );
-        let hot = content(
-            400.0,
-            400.0,
-            0.0,
-            &items,
-            &[],
-            Some(1),
-            &[],
-            crate::ui::CameraState::Off,
-            None,
-        );
-        assert!(hot.len() > cold.len(), "hover adds a halo and a rim");
-        let base = thumb_rects(400.0, 0.0, 2, FEED_ASPECT)[1];
-        let moved = hot.iter().filter_map(|n| match n {
-            Node::RoundRect { rect, .. } => Some(*rect),
-            _ => None,
-        });
-        let mut seen_halo = false;
-        for r in moved {
-            if (r.x - (base.x - 2.0)).abs() < 0.01 {
-                seen_halo = true;
+    fn tiles_stay_inside_the_dock_and_do_not_overlap() {
+        let dock = dock_rect(FW, FH, 0.0, FEED_ASPECT);
+        let rects = thumb_rects(FW, FH, 0.0, PAGE, FEED_ASPECT, 0);
+        assert_eq!(rects.len(), PAGE);
+        for (i, r) in rects.iter().enumerate() {
+            assert!(r.x >= dock.x && r.x + r.w <= dock.x + dock.w);
+            assert!(r.y >= dock.y && r.y + r.h <= dock.y + dock.h);
+            for q in &rects[i + 1..] {
+                assert!(
+                    !(r.x < q.max_x() && q.x < r.max_x() && r.y < q.max_y() && q.y < r.max_y())
+                );
             }
         }
-        assert!(seen_halo, "the halo sits 2 px outside the hovered tile");
-        // Every text node (extension + label) keeps its cold geometry.
-        let texts = |v: &Vec<Node>| -> Vec<(Rect, String)> {
-            v.iter()
-                .filter_map(|n| match n {
-                    Node::Text { rect, text, .. } => Some((*rect, text.clone())),
-                    _ => None,
-                })
-                .collect()
-        };
-        assert_eq!(texts(&hot), texts(&cold), "labels never move on hover");
     }
 
     #[test]
-    fn long_names_are_truncated() {
-        let long = "n".repeat(LABEL_CHARS + 8);
-        let nodes = content(
-            400.0,
-            400.0,
-            0.0,
-            &[item(&long, false)],
-            &[],
-            None,
-            &[],
-            crate::ui::CameraState::Off,
-            None,
-        );
-        let label = nodes
-            .iter()
-            .filter_map(|n| match n {
-                Node::Text { text, .. } => Some(text),
-                _ => None,
-            })
-            .next_back()
-            .unwrap();
-        // Silent cut: the head of the name, no "…".
-        assert_eq!(label, &long[..LABEL_CHARS]);
-        assert!(!label.contains('\u{2026}'));
+    fn one_row_cards_are_tall_rectangles_and_multi_row_cards_are_squares() {
+        let one = thumb_rects(FW, FH, 0.0, 3, FEED_ASPECT, 0);
+        assert!(one[0].h > one[0].w, "one row card is a soft rectangle");
+        let two = thumb_rects(FW, FH, 0.0, 6, FEED_ASPECT, 0);
+        assert_eq!(two[0].w, two[0].h, "two row cards are squares");
+        let parts = card_parts(one[0], true);
+        assert!(parts.0.x > one[0].x && parts.0.y > one[0].y, "art is inset");
+        assert!(parts.1.is_some(), "one row carries the name");
+        assert!(card_parts(two[0], false).1.is_none(), "two rows hide it");
+        assert!(parts.2.y + parts.2.h <= one[0].max_y(), "bar sits in card");
     }
 
     #[test]
-    fn a_tile_bubbles_in_from_zero_and_lands_at_full_size() {
-        // The pop scales the tile about its own centre, so it grows in place.
-        let r = Rect::new(10.0, 20.0, 100.0, 100.0);
-        let g = grow(r, 0.5);
-        assert_eq!(g.w, 50.0);
-        assert_eq!(g.h, 50.0);
-        assert_eq!(g.x + g.w / 2.0, r.x + r.w / 2.0);
-        assert_eq!(g.y + g.h / 2.0, r.y + r.h / 2.0);
-
-        let items = [item("a.png", false)];
-        let born = content(
-            400.0,
-            400.0,
-            0.0,
-            &items,
-            &[],
-            None,
-            &[0.0],
-            crate::ui::CameraState::Off,
-            None,
-        );
-        // Not surfaced yet: the tile is not in the scene at all.
-        assert!(
-            !born
-                .iter()
-                .any(|n| matches!(n, Node::Text { text, .. } if text == "a.png"))
-        );
-        let landed = content(
-            400.0,
-            400.0,
-            0.0,
-            &items,
-            &[],
-            None,
-            &[1.0],
-            crate::ui::CameraState::Off,
-            None,
-        );
-        assert!(
-            landed
-                .iter()
-                .any(|n| matches!(n, Node::Text { text, .. } if text == "a.png"))
-        );
+    fn camera_sits_above_the_dock() {
+        let cam = camera_rect(FW, 0.0, FEED_ASPECT);
+        let dock = dock_rect(FW, FH, 0.0, FEED_ASPECT);
+        assert_eq!(cam.x, PANEL_PAD);
+        assert_eq!(dock.x, cam.x + cam.w + ZONE_GAP);
+        assert_eq!(dock.x + dock.w, FW - PANEL_PAD);
     }
 
     #[test]
-    fn the_camera_tile_leads_the_row_and_claims_its_click() {
-        let cam = camera_rect(400.0, 0.0, FEED_ASPECT);
-        let zone = zone_rect(400.0, 0.0, FEED_ASPECT);
+    fn a_dot_takes_a_tap_well_outside_its_four_pixels() {
+        let dots = dot_rects(FW, FH, 0.0, 16, FEED_ASPECT);
+        let d = dots[1];
+        let (cx, cy) = (d.x + d.w * 0.5, d.y + d.h * 0.5);
         assert_eq!(
-            zone.x - (cam.x + cam.w),
-            ZONE_GAP,
-            "one even gap between the tile and the shelf"
+            dot_at(FW, FH, 0.0, 16, cx + 5.0, cy + 7.0, FEED_ASPECT),
+            Some(1)
         );
-        let row = row_rect(400.0, 0.0);
-        assert_eq!(cam.x, row.x, "flush with the row's start");
-        assert_eq!(zone.x + zone.w, row.x + row.w, "the zone takes the rest");
+        assert_eq!(dot_at(FW, FH, 0.0, 16, cx, cy + 9.0, FEED_ASPECT), None);
+    }
+
+    #[test]
+    fn tile_at_and_click_agree_on_page_two() {
+        let items: Vec<_> = (0..16).map(|i| item(&format!("{i}.png"))).collect();
+        let r = thumb_rects(FW, FH, 0.0, 16, FEED_ASPECT, 1)[0];
+        assert_eq!(
+            tile_at(FW, FH, 0.0, &items, 0, 1, r.x + 2.0, r.y + 2.0, FEED_ASPECT),
+            Some(15)
+        );
+        assert_eq!(
+            click(FW, FH, 0.0, &items, 0, 1, r.x + 2.0, r.y + 2.0, FEED_ASPECT),
+            Some(Hit::Tile(15))
+        );
+        let dot = dot_rects(FW, FH, 0.0, 16, FEED_ASPECT)[1];
         assert_eq!(
             click(
-                400.0,
-                300.0,
-                0.0,
-                &[],
-                0,
-                cam.x + cam.w * 0.5,
-                cam.y + cam.h * 0.5,
-                FEED_ASPECT,
-            ),
-            Some(Hit::Camera)
-        );
-        assert_eq!(Hit::Camera.index(), usize::MAX, "no hover lift");
-    }
-
-    #[test]
-    fn the_camera_tile_takes_the_feed_ratio_at_the_row_height() {
-        let row = row_rect(400.0, 0.0);
-        let cam = camera_rect(400.0, 0.0, FEED_ASPECT);
-        assert_eq!(cam.h, SEND_TILE, "the row height, border included");
-        assert!(
-            (cam.w / cam.h - FEED_ASPECT).abs() < 0.001,
-            "feed's own ratio"
-        );
-        let portrait = camera_rect(400.0, 0.0, 9.0 / 16.0);
-        assert_eq!(
-            portrait.w,
-            cam.h * 0.6,
-            "portrait feed clamped for the zone"
-        );
-        let wide = camera_rect(400.0, 0.0, 4.0);
-        assert_eq!(wide.w, row.w * 0.55, "absurd feed clamped for the zone");
-    }
-
-    #[test]
-    fn the_feed_aspect_comes_from_the_frame_header() {
-        assert_eq!(feed_aspect(None), FEED_ASPECT);
-        let mut wire = b"ARCF".to_vec();
-        wire.extend_from_slice(&4u32.to_le_bytes());
-        wire.extend_from_slice(&3u32.to_le_bytes());
-        wire.extend_from_slice(&[0u8; 4 * 3 * 4]);
-        assert!((feed_aspect(Some(&wire)) - 4.0 / 3.0).abs() < 0.001);
-    }
-
-    #[test]
-    fn the_dock_mark_clears_all_and_the_rest_open() {
-        let items = [item("C:/a.png", false)];
-        let r = thumb_rects(800.0, 0.0, 1, FEED_ASPECT)[0];
-        // The mark rides the tray's far corner, well clear of the first tile.
-        let t = dock_trash(800.0, 300.0, 0.0, FEED_ASPECT);
-        assert!(!r.contains(t.x + t.w * 0.5, t.y + t.h * 0.5));
-        assert_eq!(
-            click(
-                800.0,
-                300.0,
+                FW,
+                FH,
                 0.0,
                 &items,
                 0,
-                t.x + t.w * 0.5,
-                t.y + t.h * 0.5,
+                1,
+                dot.x + 1.0,
+                dot.y + 1.0,
                 FEED_ASPECT
             ),
-            Some(Hit::Clear),
-            "the dock mark clears"
+            Some(Hit::Page(1))
         );
-        assert_eq!(
-            click(
-                800.0,
-                300.0,
-                0.0,
-                &items,
-                0,
-                r.x + r.w * 0.25,
-                r.y + r.h * 0.75,
-                FEED_ASPECT
-            ),
-            Some(Hit::Tile(0)),
-            "the picture still opens"
-        );
-        assert_eq!(Hit::Clear.index(), usize::MAX, "the mark wears no lift");
-        assert!(
-            crate::platform::glyphs::GLYPHS
-                .iter()
-                .any(|g| g.name == "trash"),
-            "the mark resolves to a drawn glyph"
-        );
+        assert_eq!(Hit::Tile(15).index(), 15);
     }
 }

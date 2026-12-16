@@ -123,6 +123,26 @@ fn spawn(name: &str, handle: fn(RtJob)) -> Sender<RtJob> {
     tx
 }
 
+/// Same worker loop, but without `RoInitialize`.
+///
+/// Only for workers that never touch WinRT in-process and merely re-launch
+/// this exe (`--radio-query`, `--radio-set`): creating a process from a
+/// thread with an MTA apartment corrupted ntdll's CSR heap and killed the
+/// app inside `CreateProcessW`/`RtlAllocateHeap` every ~2 minutes.
+fn spawn_plain(name: &str, handle: fn(RtJob)) -> Sender<RtJob> {
+    let (tx, rx) = mpsc::channel::<RtJob>();
+    let name = name.to_string();
+    let _ = std::thread::Builder::new()
+        .name(name.clone())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                log::info!("{name} job {}", job.name());
+                handle(job);
+            }
+        });
+    tx
+}
+
 /// Reads and toggles share this one thread on purpose. Two WinRT threads
 /// calling into Radios.dll at once (a probe landing inside a set) corrupted
 /// its COM state and took the process down in an access violation; earlier,
@@ -132,12 +152,16 @@ fn spawn(name: &str, handle: fn(RtJob)) -> Sender<RtJob> {
 fn rt_radio() -> &'static Sender<RtJob> {
     static RT: OnceLock<Sender<RtJob>> = OnceLock::new();
     RT.get_or_init(|| {
-        spawn("winrt-radio", |job| match job {
+        // Plain thread on purpose: this worker never calls WinRT in-process —
+        // it only re-launches the helper child. `CreateProcessW` from an
+        // MTA-initialised thread corrupted ntdll's CSR heap and killed arc.exe
+        // inside `RtlAllocateHeap` after a couple of minutes (~8 probes).
+        spawn_plain("radio-helper", |job| match job {
             RtJob::RadioState => {
                 let epoch = RADIO_EPOCH.load(AtomicOrdering::SeqCst);
-                // A timed-out probe answers nothing: keep the cache rather
+                // A failed probe answers nothing: keep the cache rather
                 // than blanking the switches.
-                if let Some((wifi, bt)) = radio_states_probe() {
+                if let Some((wifi, bt)) = probe_child() {
                     // Drop the answer if a toggle landed while the probe was
                     // running; it describes the old state.
                     if RADIO_EPOCH.load(AtomicOrdering::SeqCst) == epoch {
@@ -162,7 +186,11 @@ fn rt_bt() -> &'static Sender<RtJob> {
         spawn("bt-scan", |job| match job {
             RtJob::BtScan => {
                 let mut devs = bt_devices_probe();
-                devs.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.cmp(&b.name)));
+                devs.sort_by(|a, b| {
+                    b.connected
+                        .cmp(&a.connected)
+                        .then_with(|| a.name.cmp(&b.name))
+                });
                 *BT_DEVS.lock().unwrap_or_else(|e| e.into_inner()) = (false, devs);
             }
             _ => log::warn!("non-scan job on bt thread"),
@@ -252,13 +280,107 @@ fn wait_op<T: windows_core::RuntimeType + 'static>(
 }
 
 thread_local! {
-    /// The radios, enumerated once on the worker thread. Re-calling
+    /// The radios, enumerated once in the helper child. Re-calling
     /// `GetRadiosAsync` every probe blocked the Radio manager after a couple
     /// of calls (the switch then read stale and every toggle queued behind
     /// the hung call forever); the cached objects answer `State()` fine and
     /// are the only place WinRT creates Radio values.
+    ///
+    /// Child-only: Radios.dll corrupts its heap inside a long-lived process
+    /// (a bare state probe took arc.exe down after ~2 minutes), so no radio
+    /// call runs in the app — see [`probe_child`].
     static RADIOS: std::cell::RefCell<Vec<windows::Devices::Radios::Radio>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One long-lived radio helper child (`--radio-serve`), started on the first
+/// call and reused for every query and set.
+///
+/// Creating a throwaway child per probe put `CreateProcessW` on the radio
+/// thread every few seconds, and that path kept taking the app down inside
+/// ntdll (`CsrCaptureMessageMultiUnicodeStringsInPlace`). One child per app
+/// lifetime stops the churn. Radios.dll still lives outside the app, and if
+/// the helper dies the next call spawns a fresh one.
+struct Helper {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+static HELPER: std::sync::Mutex<Option<Helper>> = std::sync::Mutex::new(None);
+
+/// Send one command line to the helper and return its one line of reply.
+fn helper_call(line: &str) -> Option<String> {
+    use std::io::{BufRead, Write};
+    let mut slot = HELPER.lock().unwrap_or_else(|e| e.into_inner());
+    let dead = slot
+        .as_mut()
+        .map(|h| matches!(h.child.try_wait(), Ok(Some(_))))
+        .unwrap_or(false);
+    if dead {
+        *slot = None;
+    }
+    if slot.is_none() {
+        use std::os::windows::process::CommandExt as _;
+        let mut cmd = std::process::Command::new(radio_exe()?);
+        cmd.arg("--radio-serve")
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = std::io::BufReader::new(child.stdout.take()?);
+        log::info!("radio helper: started {}", child.id());
+        *slot = Some(Helper {
+            child,
+            stdin,
+            stdout,
+        });
+    }
+    let mut out = String::new();
+    let ok = {
+        let h = slot.as_mut()?;
+        writeln!(h.stdin, "{line}")
+            .and_then(|()| h.stdin.flush())
+            .is_ok()
+            && h.stdout.read_line(&mut out).is_ok()
+    };
+    if !ok || out.is_empty() {
+        if let Some(mut h) = slot.take() {
+            let _ = h.child.kill();
+        }
+        return None;
+    }
+    Some(out.trim().to_string())
+}
+
+/// Both radio states from the helper child. `None` when it fails, so a bad
+/// probe leaves the switches as they were.
+fn probe_child() -> Option<(Option<bool>, Option<bool>)> {
+    if std::env::var_os("ARC_NO_RADIO_QUERY").is_some() {
+        return None;
+    }
+    let text = helper_call("q")?;
+    log::info!("radio query: {text}");
+    let mut wifi = None;
+    let mut bt = None;
+    for field in text.split_whitespace() {
+        let Some((key, val)) = field.split_once('=') else {
+            continue;
+        };
+        let val = match val {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
+        match key {
+            "wifi" => wifi = val,
+            "bt" => bt = val,
+            _ => {}
+        }
+    }
+    Some((wifi, bt))
 }
 
 fn radio_states_probe() -> Option<(Option<bool>, Option<bool>)> {
@@ -293,34 +415,49 @@ fn radio_states_probe() -> Option<(Option<bool>, Option<bool>)> {
     })
 }
 
-/// Sets run in a throwaway child of this exe (`--radio-set`). Radios.dll
-/// wedges its manager after a toggle inside a long-lived process: whichever
-/// call comes next (a second `SetStateAsync`, a fresh `GetRadiosAsync`) never
-/// completes. A one-shot process toggles fine every time, and the parent's
-/// probes keep answering because they only read the cached instances.
+/// Radio set through the helper child (`s <kind> on|off`).
 fn spawn_radio_set(kind: &str, on: bool) {
-    log::info!("radio spawn {kind} -> {on}");
-    // Tests run from deps/arc-<hash>.exe, which is a libtest harness and does
-    // not speak `--radio-set`; they point this at the real binary instead.
-    let exe = std::env::var_os("ARC_RADIO_HELPER")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::current_exe().ok());
-    let mut cmd = std::process::Command::new(match exe {
-        Some(exe) => exe,
-        None => return log::error!("radio spawn: no exe"),
-    });
-    cmd.args(["--radio-set", kind, if on { "on" } else { "off" }]);
-    if let Err(e) = cmd.spawn() {
-        log::error!("radio spawn failed: {e}");
+    log::info!("radio set {kind} -> {on}");
+    let line = format!("s {kind} {}", if on { "on" } else { "off" });
+    match helper_call(&line) {
+        Some(reply) => log::info!("radio set done: {reply}"),
+        None => log::error!("radio set: helper unavailable"),
     }
 }
 
-/// Child half of [`spawn_radio_set`]. `None` when this process is the app.
+/// The exe every radio helper re-launches. Tests run from
+/// `deps/arc-<hash>.exe`, which is a libtest harness and does not speak
+/// `--radio-set`; they point this at the real binary instead.
+fn radio_exe() -> Option<std::path::PathBuf> {
+    std::env::var_os("ARC_RADIO_HELPER")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())
+}
+
+/// Child half of the radio helper. `None` when this process is the app.
+/// Every WinRT radio call happens here: inside the long-lived app the same
+/// calls corrupt Radios.dll's heap and kill it.
 pub fn radio_cli() -> Option<std::process::ExitCode> {
     use windows::Devices::Radios::RadioKind;
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("--radio-set") {
-        return None;
+    let mode = args.next()?;
+    unsafe {
+        let _ = windows::Win32::System::WinRT::RoInitialize(
+            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+        );
+    }
+    if mode == "--radio-serve" {
+        return Some(radio_serve());
+    }
+    // Never let a wedged radio call keep the helper alive.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        std::process::exit(3);
+    });
+    if mode == "--radio-query" {
+        let (wifi, bt) = radio_states_probe().unwrap_or((None, None));
+        println!("wifi={} bt={}", flag(wifi), flag(bt));
+        return Some(std::process::ExitCode::SUCCESS);
     }
     let kind = match args.next().as_deref() {
         Some("bt") => RadioKind::Bluetooth,
@@ -328,22 +465,81 @@ pub fn radio_cli() -> Option<std::process::ExitCode> {
         _ => return Some(std::process::ExitCode::FAILURE),
     };
     let on = args.next().as_deref() == Some("on");
-    unsafe {
-        let _ = windows::Win32::System::WinRT::RoInitialize(
-            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-        );
-    }
-    // Never let a wedged radio call keep the helper alive.
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_secs(8));
-        std::process::exit(3);
-    });
     let ok = set_radio_now(kind, on) == Some(on);
     Some(if ok {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE
     })
+}
+
+fn flag(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "-",
+    }
+}
+
+/// Serve `q` / `s <kind> on|off` lines until stdin closes.
+///
+/// Every WinRT call runs on one dedicated thread so the cached radio
+/// instances stay apartment-bound; the loop gives a command six seconds and
+/// exits (which the parent sees as EOF) if Radios.dll wedges.
+fn radio_serve() -> std::process::ExitCode {
+    use std::io::{BufRead, Write};
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<String>();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = windows::Win32::System::WinRT::RoInitialize(
+                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+            );
+        }
+        for line in job_rx {
+            if reply_tx.send(serve_cmd(&line)).is_err() {
+                break;
+            }
+        }
+    });
+    let mut out = std::io::stdout();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if job_tx.send(line).is_err() {
+            break;
+        }
+        match reply_rx.recv_timeout(std::time::Duration::from_secs(6)) {
+            Ok(reply) => {
+                if writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
+                    break;
+                }
+            }
+            Err(_) => return std::process::ExitCode::from(3),
+        }
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+fn serve_cmd(line: &str) -> String {
+    use windows::Devices::Radios::RadioKind;
+    let mut it = line.split_whitespace();
+    match it.next() {
+        Some("q") => {
+            let (wifi, bt) = radio_states_probe().unwrap_or((None, None));
+            format!("wifi={} bt={}", flag(wifi), flag(bt))
+        }
+        Some("s") => {
+            let kind = match it.next() {
+                Some("bt") => RadioKind::Bluetooth,
+                Some("wifi") => RadioKind::WiFi,
+                _ => return "err=kind".into(),
+            };
+            let on = it.next() == Some("on");
+            let ok = set_radio_now(kind, on) == Some(on);
+            format!("ok={}", u8::from(ok))
+        }
+        _ => "err=cmd".into(),
+    }
 }
 
 /// Set the first Bluetooth radio's state, optimistically.
@@ -393,7 +589,9 @@ pub fn wifi_requested() -> Option<bool> {
 /// only ever runs on the radio worker.
 fn set_radio_now(kind: windows::Devices::Radios::RadioKind, on: bool) -> Option<bool> {
     use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioState};
-    let radios = Radio::GetRadiosAsync().ok().and_then(|o| wait_op(&o, SET_MS))?;
+    let radios = Radio::GetRadiosAsync()
+        .ok()
+        .and_then(|o| wait_op(&o, SET_MS))?;
     let radio = (0..radios.Size().ok()?)
         .filter_map(|i| radios.GetAt(i).ok())
         .find(|r| r.Kind().ok() == Some(kind))?;
@@ -693,11 +891,22 @@ mod tests {
     #[ignore = "toggles the real Bluetooth radio"]
     fn bluetooth_radio_toggles() {
         use windows::Devices::Radios::RadioKind;
-        let before = radio_states_probe().expect("probe").1.expect("no Bluetooth radio");
+        let before = radio_states_probe()
+            .expect("probe")
+            .1
+            .expect("no Bluetooth radio");
         assert_eq!(set_radio_now(RadioKind::Bluetooth, !before), Some(!before));
-        assert_eq!(radio_states_probe().expect("probe").1, Some(!before), "radio did not follow the set");
+        assert_eq!(
+            radio_states_probe().expect("probe").1,
+            Some(!before),
+            "radio did not follow the set"
+        );
         assert_eq!(set_radio_now(RadioKind::Bluetooth, before), Some(before));
-        assert_eq!(radio_states_probe().expect("probe").1, Some(before), "radio was not restored");
+        assert_eq!(
+            radio_states_probe().expect("probe").1,
+            Some(before),
+            "radio was not restored"
+        );
     }
 
     /// The path the switch actually takes - `set_bluetooth` (optimistic cache
@@ -708,7 +917,10 @@ mod tests {
     #[ignore = "toggles the real Bluetooth radio"]
     fn bluetooth_ui_toggle_reaches_the_radio() {
         use_helper();
-        let before = radio_states_probe().expect("probe").1.expect("no Bluetooth radio");
+        let before = radio_states_probe()
+            .expect("probe")
+            .1
+            .expect("no Bluetooth radio");
         set_bluetooth(!before);
         std::thread::sleep(std::time::Duration::from_secs(3));
         assert_eq!(
@@ -732,7 +944,10 @@ mod tests {
     #[ignore = "toggles the real Wi-Fi radio"]
     fn wifi_ui_toggle_reaches_the_radio() {
         use_helper();
-        let before = radio_states_probe().expect("probe").0.expect("no Wi-Fi radio");
+        let before = radio_states_probe()
+            .expect("probe")
+            .0
+            .expect("no Wi-Fi radio");
         set_wifi(!before);
         std::thread::sleep(std::time::Duration::from_secs(3));
         assert_eq!(
@@ -757,7 +972,10 @@ mod tests {
     #[ignore = "hardware soak: repeated probes then a toggle"]
     fn radio_probe_soak_then_toggle() {
         use windows::Devices::Radios::RadioKind;
-        let before = radio_states_probe().expect("probe").1.expect("no Bluetooth radio");
+        let before = radio_states_probe()
+            .expect("probe")
+            .1
+            .expect("no Bluetooth radio");
         for _ in 0..8 {
             assert!(radio_states_probe().is_some());
             std::thread::sleep(std::time::Duration::from_millis(300));
@@ -784,14 +1002,21 @@ mod tests {
     #[ignore = "toggles the real Wi-Fi radio"]
     fn wifi_radio_toggles() {
         use windows::Devices::Radios::RadioKind;
-        let before = radio_states_probe().expect("probe").0.expect("no Wi-Fi radio exposed");
+        let before = radio_states_probe()
+            .expect("probe")
+            .0
+            .expect("no Wi-Fi radio exposed");
         let set = set_radio_now(RadioKind::WiFi, !before);
         let after = radio_states_probe().expect("probe").0;
         println!("wifi before={before} set={set:?} after={after:?}");
         assert_eq!(set, Some(!before));
         assert_eq!(after, Some(!before), "Wi-Fi radio did not follow the set");
         assert_eq!(set_radio_now(RadioKind::WiFi, before), Some(before));
-        assert_eq!(radio_states_probe().expect("probe").0, Some(before), "Wi-Fi not restored");
+        assert_eq!(
+            radio_states_probe().expect("probe").0,
+            Some(before),
+            "Wi-Fi not restored"
+        );
     }
 }
 

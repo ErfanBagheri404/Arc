@@ -84,7 +84,10 @@ fn apply_settings_action(
             }
             None
         }
-        ui::settings::Action::Section(_) => None,
+        ui::settings::Action::Section(_)
+        | ui::settings::Action::SearchFocus
+        | ui::settings::Action::ClearSearch
+        | ui::settings::Action::SearchHit(_) => None,
         ui::settings::Action::ClipToggle => {
             let next = !clip.enabled();
             clip.set_enabled(next);
@@ -114,6 +117,36 @@ fn apply_settings_action(
             view.pet_zoom = (next - 1.0) as f32;
             None
         }
+        ui::settings::Action::TtsToggle => {
+            let next = !view.tts_on;
+            settings::set_bool(&mut t, "tts_enabled", next);
+            view.tts_on = next;
+            if !next {
+                crate::services::tts::stop();
+            }
+            None
+        }
+        ui::settings::Action::VoiceInstall(id) => {
+            crate::services::tts::install(id);
+            None
+        }
+        ui::settings::Action::VoiceRemove(id) => {
+            crate::services::tts::remove(id);
+            if view.tts_voice == *id {
+                view.tts_voice.clear();
+                settings::set_string(&mut t, "tts_voice", "");
+                crate::services::tts::stop();
+            }
+            None
+        }
+        ui::settings::Action::VoiceEquip(id) => {
+            if crate::services::tts::is_installed(id) {
+                crate::services::tts::stop();
+                view.tts_voice = id.clone();
+                settings::set_string(&mut t, "tts_voice", id);
+            }
+            None
+        }
     };
     settings::save(&t);
     equipped
@@ -138,6 +171,18 @@ fn mark_listen_out(view: &mut ui::ViewState) {
     }
 }
 
+/// Window-local settings state: what the search box holds, what the pointer is
+/// over, and the two animation clocks (hover fade + tab reveal).
+#[derive(Default)]
+struct SettingsUi {
+    search: String,
+    focus: bool,
+    caret: bool,
+    hover: Option<ui::settings::Action>,
+    hover_t: f32,
+    tab_t: f32,
+}
+
 /// Build the Settings sheet's state for one paint: the knobs' current values
 /// plus the gallery the user is actually looking at.
 fn settings_model(
@@ -148,6 +193,7 @@ fn settings_model(
     gallery: pet::GallerySnapshot,
     scroll: f32,
     section: usize,
+    sui: &SettingsUi,
 ) -> ui::settings::Model {
     ui::settings::Model {
         pet_on,
@@ -156,9 +202,30 @@ fn settings_model(
         notch_bg: view.notch_bg,
         knob_t: view.knob_t,
         pet_scale: settings::get_f64(&settings::load(), "pet_scale", 1.0),
+        tts_equipped: if view.tts_voice.is_empty() {
+            None
+        } else {
+            Some(view.tts_voice.clone())
+        },
+        voices: crate::services::tts::snapshot()
+            .into_iter()
+            .map(|v| ui::settings::VoiceTile {
+                id: v.id.to_string(),
+                name: v.name.to_string(),
+                detail: v.detail.to_string(),
+                installed: v.installed,
+                busy: v.busy,
+            })
+            .collect(),
         gallery: Some(gallery),
         scroll,
         section,
+        search: sui.search.clone(),
+        search_focus: sui.focus,
+        caret: sui.caret,
+        hover: sui.hover.clone(),
+        hover_t: sui.hover_t,
+        tab_t: sui.tab_t,
     }
 }
 
@@ -167,8 +234,8 @@ fn settings_model(
 /// Rebuilds the sheet from the caller's already-built model to learn its height,
 /// which is cheap (it is pure layout, no I/O) and keeps the two from disagreeing.
 /// `content_h` does not depend on the model's scroll, so the caller's value is fine.
-fn clamp_settings_scroll(fh: f32, model: &ui::settings::Model, wanted: f32) -> f32 {
-    let max = (ui::settings::sheet(settings_window::LOGICAL_W, fh, model).content_h - fh).max(0.0);
+fn clamp_settings_scroll(fw: f32, fh: f32, model: &ui::settings::Model, wanted: f32) -> f32 {
+    let max = (ui::settings::sheet(fw, fh, model).content_h - fh).max(0.0);
     wanted.clamp(0.0, max)
 }
 
@@ -502,6 +569,55 @@ fn shift_held() -> bool {
             .iter()
             .any(|k| GetAsyncKeyState(k.0 as i32) < 0)
     }
+}
+
+/// Map a Win32 virtual-key code to the character it types on a US layout.
+/// Only printable keys reach here — the keyboard relay swallows them while
+/// the Clipboard search is focused.
+fn vk_char(vk: u32, shift: bool) -> Option<char> {
+    let c = match vk {
+        0x20 => ' ',
+        0x30..=0x39 => {
+            if shift {
+                match vk {
+                    0x30 => ')',
+                    0x31 => '!',
+                    0x32 => '@',
+                    0x33 => '#',
+                    0x34 => '$',
+                    0x35 => '%',
+                    0x36 => '^',
+                    0x37 => '&',
+                    0x38 => '*',
+                    0x39 => '(',
+                    _ => return None,
+                }
+            } else {
+                char::from_u32(vk)?
+            }
+        }
+        0x41..=0x5A => {
+            let c = char::from_u32(vk)?;
+            if shift {
+                c
+            } else {
+                c.to_ascii_lowercase()
+            }
+        }
+        0xBA => if shift { ':' } else { ';' },
+        0xBB => if shift { '+' } else { '=' },
+        0xBC => if shift { '<' } else { ',' },
+        0xBD => if shift { '_' } else { '-' },
+        0xBE => if shift { '>' } else { '.' },
+        0xBF => if shift { '?' } else { '/' },
+        0xC0 => if shift { '~' } else { '`' },
+        0xDB => if shift { '{' } else { '[' },
+        0xDC => if shift { '|' } else { '\\' },
+        0xDD => if shift { '}' } else { ']' },
+        0xDE => if shift { '"' } else { '\'' },
+        _ => return None,
+    };
+    Some(c)
 }
 
 /// A subscription's display name from its URL: the host, which is what the
@@ -863,6 +979,12 @@ pub fn run() -> std::process::ExitCode {
         .run
         .snap(if view.water.running { 1.0 } else { 0.0 });
     view.water_motion.bars = ui::water::bars(&view.water);
+    if let Ok(text) = std::env::var("ARC_TTS_SAY") {
+        // Debug/verification: speak a line on launch, no mic/LLM needed. With
+        // ARC_TTS_DEBUG=1 the worker logs synth timings to arc.log.
+        let voice = std::env::var("ARC_TTS_VOICE").unwrap_or_else(|_| "heart".to_string());
+        crate::services::tts::speak(&text, &voice);
+    }
     if std::env::var("ARC_DBG_LISTEN").is_ok() {
         // Debug/verification: hold the listening pill open so its edge can be
         // captured without a live mic run.
@@ -881,8 +1003,16 @@ pub fn run() -> std::process::ExitCode {
     // Settings-sheet knob springs (pet / clip / accent / dock) and the media
     // cover's crossfade spring — stepped with the frame, retargeted from live
     // state.
-    let mut knob_springs: [Spring; 4] =
+    let mut knob_springs: [Spring; 5] =
         std::array::from_fn(|_| Spring::new(0.0, SpringConfig::GENERIC));
+    // Settings window animation clocks: hover fade and the tab-switch reveal.
+    let mut hover_s = Spring::new(0.0, SpringConfig::GENERIC);
+    let mut tab_s = Spring::new(1.0, SpringConfig::GENERIC);
+    let mut settings_ui = SettingsUi {
+        tab_t: 1.0,
+        ..Default::default()
+    };
+    let mut last_caret_blink = Instant::now();
     let mut art_fade = Spring::new(1.0, SpringConfig::SWAP);
     // Cover scale: the album art grows while a track plays and settles back
     // when it pauses, so the idle tab reads calmer without a layout jump.
@@ -906,6 +1036,11 @@ pub fn run() -> std::process::ExitCode {
     view.accent_progress = settings::get_bool(&boot, "accent_progress", false);
     // Dock Mode survives restarts; the tile's "Peek"/"Fixed" reads it.
     view.dock_fixed = settings::get_bool(&boot, "dock_fixed", false);
+    // Spoken answers: master switch + which downloaded voice is equipped
+    // ("" = none, so the pill stays text-only).
+    view.tts_on = settings::get_bool(&boot, "tts_enabled", false);
+    view.tts_voice = settings::get_string(&boot, "tts_voice", "");
+    let mut tts_v = crate::services::tts::version();
     // The gallery lives in the pet service's worker; asking for a snapshot at
     // boot starts the manifest fetch, so the sheet has tiles to show the first
     // time the user opens it instead of an empty "Loading…".
@@ -923,9 +1058,17 @@ pub fn run() -> std::process::ExitCode {
     let mut settings_scroll = 0.0_f32;
     // Which rail tab is open; remembered across restarts. Scroll stays
     // per-session, so switching resets it.
-    let mut settings_section = (settings::get_f64(&settings::load(), "settings_section", 0.0)
-        as usize)
-        .min(ui::settings::SECTIONS.len() - 1);
+    let mut settings_section = {
+        let boot_t = settings::load();
+        let named = settings::get_string(&boot_t, "settings_pane", "");
+        ui::settings::SECTIONS
+            .iter()
+            .position(|n| *n == named)
+            .unwrap_or_else(|| {
+                (settings::get_f64(&boot_t, "settings_section", 0.0) as usize)
+                    .min(ui::settings::SECTIONS.len() - 1)
+            })
+    };
     overlay.show();
 
     // First paint before the loop: with no events yet, the dirty-frame loop would
@@ -1081,6 +1224,7 @@ pub fn run() -> std::process::ExitCode {
         crate::services::stt::set_speech_hook(move || {
             // Barge-in: the moment the user starts talking, cut anything the
             // voice is still saying so the mic hears them.
+            crate::services::tts::stop();
             let _ = tx_hook.send(VlmReply::Listening);
         });
         let tx_partial = tx.clone();
@@ -1209,6 +1353,16 @@ pub fn run() -> std::process::ExitCode {
         view.peek = state.mode() == crate::app::state::WindowMode::Peek;
         view.peek_t = (state.body_offset_y() / crate::app::state::PEEK_DROP).clamp(0.0, 1.0);
         view.dragging = state.dragging();
+        // Clipboard search focus only survives while its tab is open and the
+        // panel is expanded; leaving either releases the keyboard relay.
+        if view.clip_focus && (view.active_tab != ui::CLIPBOARD_TAB || !state.expanded()) {
+            view.clip_focus = false;
+            crate::platform::window::set_typing(false);
+            redraw = true;
+        }
+        crate::platform::window::set_nav(
+            view.active_tab == ui::CLIPBOARD_TAB && state.expanded(),
+        );
         overlay.set_body(
             state.logical_width(),
             state.logical_height(),
@@ -1379,14 +1533,11 @@ pub fn run() -> std::process::ExitCode {
                     // controls exactly without solving screen geometry.
                     if let Ok(path) = std::env::var("ARC_CLICK_FILE") {
                         if let Ok(text) = std::fs::read_to_string(&path) {
-                            let mut lines: Vec<String> =
-                                text.lines().map(str::to_owned).collect();
+                            let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
                             if !lines.is_empty() {
                                 let first = lines.remove(0);
                                 if let Some((a, b)) = first.split_once(',') {
-                                    if let (Ok(a), Ok(b)) =
-                                        (a.trim().parse(), b.trim().parse())
-                                    {
+                                    if let (Ok(a), Ok(b)) = (a.trim().parse(), b.trim().parse()) {
                                         lx = a;
                                         ly = b;
                                         let _ = std::fs::write(&path, lines.join("\n"));
@@ -1437,6 +1588,13 @@ pub fn run() -> std::process::ExitCode {
                         if was_listening {
                             continue;
                         }
+                    }
+                    // Clicking anywhere but the Clipboard search box drops its
+                    // focus and hands the keyboard back to the app underneath.
+                    let on_search = view.clipboard_hit(lx, ly) == Some(ui::clipboard::Hit::Search);
+                    if view.clip_focus && !on_search {
+                        view.clip_focus = false;
+                        crate::platform::window::set_typing(false);
                     }
                     // The tab strip is checked FIRST, above every content
                     // hit. Content controls may be drawn close to the strip;
@@ -1513,6 +1671,71 @@ pub fn run() -> std::process::ExitCode {
                             }
                         }
                         dbg_reason(7);
+                        redraw = true;
+                    } else if let Some(hit) = view.clipboard_hit(lx, ly) {
+                        use ui::clipboard::Hit;
+                        match hit {
+                            Hit::Search => {
+                                view.clip_focus = true;
+                                view.clip_caret = 0.0;
+                                crate::platform::window::set_typing(true);
+                            }
+                            Hit::Tool(0) => {
+                                // Compose button: jump into the search field.
+                                view.clip_focus = true;
+                                view.clip_caret = 0.0;
+                                crate::platform::window::set_typing(true);
+                            }
+                            Hit::Tool(_) => {}
+                            Hit::Circle(0) => {
+                                view.clip_star_only = !view.clip_star_only;
+                            }
+                            Hit::Circle(_) => {}
+                            Hit::Chip(999) => {
+                                let label = {
+                                    let q = view.clip_query.trim();
+                                    if q.is_empty() {
+                                        format!("Custom {}", view.clip_custom.len() + 1)
+                                    } else {
+                                        q.to_string()
+                                    }
+                                };
+                                view.clip_custom.push(label);
+                                view.clip_filter = 6 + view.clip_custom.len() - 1;
+                                view.clip_chip_anim = 0.0;
+                                // reveal the freshly added chip at the row end
+                                view.clip_chip_scroll = f32::MAX.min(1e6);
+                            }
+                            Hit::Chip(id) => {
+                                view.clip_filter = id;
+                            }
+                            Hit::Card(index) => {
+                                if let Some(entry) = view.clip_entries.get(index) {
+                                    if !entry.is_image() {
+                                        let text = entry.text.clone();
+                                        let _ = Clipboard::restore(&text);
+                                    }
+                                }
+                                view.clip_sel = Some(index);
+                            }
+                            Hit::Star(index) => {
+                                if let Some(entry) = view.clip_entries.get(index) {
+                                    let key = entry.at;
+                                    if let Some(pos) = view.clip_fav.iter().position(|&k| k == key) {
+                                        view.clip_fav.remove(pos);
+                                    } else {
+                                        view.clip_fav.push(key);
+                                    }
+                                }
+                            }
+                            Hit::Trash(index) => {
+                                clip.remove(index);
+                                view.clip_entries = clip.snapshot();
+                                view.clip_sel = None;
+                                view.clip_hover = None;
+                            }
+                        }
+                        dbg_reason(5);
                         redraw = true;
                     } else if let Some(hit) = view.shelf_hit(lx, ly) {
                         log::info!("shelf consumed {hit:?}");
@@ -1602,6 +1825,12 @@ pub fn run() -> std::process::ExitCode {
                                     }
                                 }
                             }
+                            ui::shelf::Hit::Page(i) => {
+                                // A dot jumps straight to its page; the hover
+                                // slot belongs to the old page, so drop it.
+                                view.shelf_page = i;
+                                view.hover_shelf = None;
+                            }
                             ui::shelf::Hit::Tile(i) if i < view.shelf.len() => {
                                 let item = &view.shelf[i];
                                 if shift_held() {
@@ -1625,16 +1854,12 @@ pub fn run() -> std::process::ExitCode {
                                     let text = entry.text.clone();
                                     let _ = Clipboard::restore(&text);
                                     view.note_clip_copied(i);
-                                    hud.arm(
-                                        hud::Hud::Copied(text),
-                                        std::time::Instant::now(),
-                                    );
+                                    hud.arm(hud::Hud::Copied(text), std::time::Instant::now());
                                     view.hud = hud.current();
                                     view.hud_alpha = hud.fade;
                                     view.hud_pct = hud.display_pct();
                                 }
                             }
-
                         }
                         dbg_reason(8);
                         redraw = true;
@@ -1751,6 +1976,16 @@ pub fn run() -> std::process::ExitCode {
                         redraw = true;
                     }
                 }
+                Event::RightClick { x, y } => {
+                    let lx = x / scale - state.body_offset_x();
+                    let ly = y / scale - state.body_offset_y();
+                    if let Some(ui::shelf::Hit::Tile(i)) = view.shelf_hit(lx, ly) {
+                        if let Some(item) = view.shelf.get(i) {
+                            crate::services::shelf::reveal(std::path::Path::new(&item.path));
+                            redraw = true;
+                        }
+                    }
+                }
                 Event::CursorMoved { x, y } => {
                     // Same body-space translation as clicks (only arrives while
                     // the panel is interactive, so the frame-vs-body gap is the
@@ -1761,6 +1996,20 @@ pub fn run() -> std::process::ExitCode {
                     let row = view.row_at(lx, ly);
                     let ctl = view.control_hit(lx, ly);
                     let shelf = view.shelf_hit(lx, ly).map(ui::shelf::Hit::index);
+                    let clip = if view.active_tab == ui::CLIPBOARD_TAB && view.content_visible() {
+                        ui::clipboard::card_at(
+                            view.island_width,
+                            view.island_height,
+                            ui::row_band_top(),
+                            &view.clip_entries,
+                            &view,
+                            crate::services::usage::now_secs(),
+                            lx,
+                            ly,
+                        )
+                    } else {
+                        None
+                    };
                     let lyric = ui::media::lyric_at(
                         view.island_width,
                         view.island_height,
@@ -1774,12 +2023,14 @@ pub fn run() -> std::process::ExitCode {
                         || ctl != view.hover_ctl
                         || shelf != view.hover_shelf
                         || lyric != view.hover_lyric
+                        || clip != view.clip_hover
                     {
                         view.hover_tab = tab;
                         view.hover_row = row;
                         view.hover_ctl = ctl;
                         view.hover_shelf = shelf;
                         view.hover_lyric = lyric;
+                        view.clip_hover = clip;
                         dbg_reason(11);
                     }
                     // Latched slider drag: the value follows the pointer's x.
@@ -1797,6 +2048,7 @@ pub fn run() -> std::process::ExitCode {
                         | view.hover_ctl.take().is_some()
                         | view.hover_shelf.take().is_some()
                         | view.hover_lyric.take().is_some()
+                        | view.clip_hover.take().is_some()
                     {
                         dbg_reason(12);
                     }
@@ -1811,10 +2063,74 @@ pub fn run() -> std::process::ExitCode {
                         view.timer = timer.view;
                         dbg_reason(5);
                         redraw = true;
+                    } else if view.active_tab == ui::CLIPBOARD_TAB && (0x25..=0x28).contains(&vk) {
+                        // Arrow-key card navigation: right starts at the first
+                        // card; further presses walk across rows/cards.
+                        let list = ui::clipboard::visible_default(&view.clip_entries, &view);
+                        if !list.is_empty() {
+                            let cur = view
+                                .clip_sel
+                                .and_then(|sel| list.iter().position(|&i| i == sel));
+                            let next = match vk {
+                                0x27 => cur.map_or(0, |p| (p + 1).min(list.len() - 1)),
+                                0x25 => cur.map_or(0, |p| p.saturating_sub(1)),
+                                0x28 => cur.map_or(0, |p| (p + 3).min(list.len() - 1)),
+                                0x26 => cur.map_or(0, |p| p.saturating_sub(3)),
+                                _ => 0,
+                            };
+                            view.clip_sel = Some(list[next]);
+                        }
+                        redraw = true;
+                    } else if view.clip_focus && view.active_tab == ui::CLIPBOARD_TAB {
+                        if vk == 0x1B {
+                            view.clip_focus = false;
+                            crate::platform::window::set_typing(false);
+                        } else if vk == 0x08 {
+                            view.clip_query.pop();
+                        } else if let Some(c) = vk_char(vk, shift_held()) {
+                            if view.clip_query.chars().count() < 64 {
+                                view.clip_query.push(c);
+                            }
+                        }
+                        view.clip_caret = 0.0;
+                        redraw = true;
                     }
                 }
-                Event::Wheel { delta, x } => {
-                    if view.active_tab == ui::USAGE_TAB && !view.peek {
+                Event::Wheel { delta, x, y } => {
+                    if view.active_tab == ui::CLIPBOARD_TAB && !view.peek {
+                        let lx = x / scale - state.body_offset_x();
+                        let ly = y / scale - state.body_offset_y();
+                        let top = ui::row_band_top();
+                        let steps = delta as f32
+                            / crate::platform::settings_window::WHEEL_DELTA as f32;
+                        let band = ui::clipboard::chips_band(view.island_width, top);
+                        if band.contains(lx, ly) {
+                            let max_s = ui::clipboard::chip_scroll_max(
+                                &view.clip_entries,
+                                &view.clip_custom,
+                                band.w,
+                            );
+                            view.clip_chip_scroll =
+                                (view.clip_chip_scroll - steps * 46.0).clamp(0.0, max_s);
+                        } else {
+                            let max_h = (ui::clipboard::content_height(
+                                view.island_width,
+                                top,
+                                &view.clip_entries,
+                                &view,
+                                crate::services::usage::now_secs(),
+                            ) - ui::clipboard::history_band(
+                                view.island_width,
+                                view.island_height,
+                                top,
+                            )
+                            .h)
+                                .max(0.0);
+                            view.clip_hist_scroll =
+                                (view.clip_hist_scroll - steps * 42.0).clamp(0.0, max_h);
+                        }
+                        redraw = true;
+                    }else if view.active_tab == ui::USAGE_TAB && !view.peek {
                         let top = ui::row_band_top();
                         let col = ui::usage::column_at(
                             view.island_width,
@@ -2302,7 +2618,13 @@ pub fn run() -> std::process::ExitCode {
                     title = "cancelled".into();
                     body = "stopped — the rest was not done".into();
                 }
-                if speak_answer {}
+                if speak_answer
+                    && view.tts_on
+                    && !view.tts_voice.is_empty()
+                    && !body.is_empty()
+                {
+                    crate::services::tts::speak(&body, &view.tts_voice);
+                }
                 // Answers and action receipts stay on the pill: it holds the
                 // reply, types it in, then folds on its own clock. Panel
                 // commands stay quiet, cancellations keep the banner.
@@ -2849,20 +3171,40 @@ pub fn run() -> std::process::ExitCode {
         // blends a track's new cover over the old one (started when the
         // snapshot swaps it).
         let mut knob_busy = false;
-        for (i, target) in [pet_on, clip.enabled(), view.accent_progress, view.dock_fixed]
-            .into_iter()
-            .enumerate()
+        for (i, target) in [
+            pet_on,
+            clip.enabled(),
+            view.accent_progress,
+            view.dock_fixed,
+            view.tts_on,
+        ]
+        .into_iter()
+        .enumerate()
         {
             knob_springs[i].set_target(if target { 1.0 } else { 0.0 });
             knob_busy |= knob_springs[i].step(dt.as_secs_f32());
             view.knob_t[i] = knob_springs[i].value().clamp(0.0, 1.0);
         }
-        // A tile that just landed bubbles in: its spring rides the frame
-        // until it settles, and the island keeps repainting until then.
-        let mut pop_busy = false;
-        for s in &mut view.shelf_pop {
-            pop_busy |= s.step(dt.as_secs_f32());
+        // Settings window: hover fade + the tab-reveal spring (0 on a section
+        // switch → 1 settled). Both keep repainting only while the window is up.
+        hover_s.set_target(if settings_ui.hover.is_some() { 1.0 } else { 0.0 });
+        knob_busy |= hover_s.step(dt.as_secs_f32());
+        settings_ui.hover_t = hover_s.value().clamp(0.0, 1.0);
+        tab_s.set_target(1.0);
+        knob_busy |= tab_s.step(dt.as_secs_f32());
+        settings_ui.tab_t = tab_s.value().clamp(0.0, 1.0);
+        if settings_ui.focus {
+            let on = (last_caret_blink.elapsed().as_millis() / 530) % 2 == 0;
+            if on != settings_ui.caret {
+                settings_ui.caret = on;
+                settings_dirty = true;
+            }
+        } else {
+            settings_ui.caret = false;
         }
+        // New tiles fade and settle upward; the delayed springs keep the
+        // island repainting until the last one has arrived.
+        let pop_busy = view.step_shelf_pop(dt.as_secs_f32());
         // The copy tick holds then fades on wall time; once it is gone the
         // field clears so the island can park again.
         if view.clip_copied.is_some() && view.clip_copied_fade().is_none() {
@@ -3031,6 +3373,33 @@ pub fn run() -> std::process::ExitCode {
         // on-screen mix instead of snapping to the old end state.
         view.battery_anim.retarget(view.power.as_ref());
         let battery_busy = view.battery_anim.step(dtf);
+        // Shelf dock: the accept wash eases in with the drag and out after the
+        // drop. Exponential approach rather than a spring — the fill has no
+        // overshoot to spend, and a drop mid-flight keeps its on-screen mix.
+        let drag_target = if view.dragging { 1.0 } else { 0.0 };
+        let drag_before = view.drag_t;
+        view.drag_t += (drag_target - view.drag_t) * (1.0 - (-dtf / 0.09).exp());
+        if (drag_target - view.drag_t).abs() < 0.002 {
+            view.drag_t = drag_target;
+        }
+        let drag_busy = view.drag_t != drag_before;
+        let caret_busy = view.clip_focus && view.active_tab == ui::CLIPBOARD_TAB;
+        if caret_busy {
+            view.clip_caret = (view.clip_caret + dtf * 0.9) % 1.0;
+        }
+        let focus_target = if view.clip_focus { 1.0 } else { 0.0 };
+        let focus_before = view.clip_focus_t;
+        view.clip_focus_t +=
+            (focus_target - view.clip_focus_t) * (1.0 - (-dtf / 0.09).exp());
+        if (focus_target - view.clip_focus_t).abs() < 0.002 {
+            view.clip_focus_t = focus_target;
+        }
+        let focus_busy = view.clip_focus_t != focus_before;
+        let chip_anim_busy =
+            view.active_tab == ui::CLIPBOARD_TAB && view.clip_chip_anim < 0.999;
+        if chip_anim_busy {
+            view.clip_chip_anim = (view.clip_chip_anim + dtf / 0.28).min(1.0);
+        }
         let morph_dt = if hover_changed { 0.0 } else { dt.as_secs_f32() };
         let animating = state.step_dt(morph_dt)
             || swap_busy
@@ -3045,6 +3414,10 @@ pub fn run() -> std::process::ExitCode {
             || scroll_busy
             || ring_busy
             || battery_busy
+            || drag_busy
+            || caret_busy
+            || focus_busy
+            || chip_anim_busy
             || water_motion_busy
             || ctl_busy
             || (knob_busy && settings_win.as_ref().is_some_and(|w| w.visible()));
@@ -3090,6 +3463,11 @@ pub fn run() -> std::process::ExitCode {
         // tile that does not yet have one; the worker ignores slugs it has
         // already tried, so this converges instead of looping.
         let snap = pet::snapshot();
+        let now_tts = crate::services::tts::version();
+        if now_tts != tts_v {
+            tts_v = now_tts;
+            settings_dirty = true;
+        }
         if snap.version != gallery_v {
             gallery_v = snap.version;
             gallery = snap;
@@ -3120,11 +3498,11 @@ pub fn run() -> std::process::ExitCode {
         if let Some(win) = settings_win.as_mut() {
             win.pump();
             let (fw, fh) = win.logical_size();
-            let scale = win.scale().max(0.01);
+            let mut changed = false;
             for ev in win.take_events() {
+                changed = true;
                 match ev {
                     SettingsEvent::Click { x, y } => {
-                        // Client-space physical px → logical px.
                         let model = settings_model(
                             pet_on,
                             &pet_slugs,
@@ -3133,32 +3511,89 @@ pub fn run() -> std::process::ExitCode {
                             gallery.clone(),
                             settings_scroll,
                             settings_section,
+                            &settings_ui,
                         );
-                        if let Some(action) = ui::settings::window_hit(
-                            fw,
-                            fh,
-                            &model,
-                            x as f32 / scale,
-                            y as f32 / scale,
-                        ) {
-                            if let ui::settings::Action::Section(i) = action {
+                        match ui::settings::window_hit(fw, fh, &model, x, y) {
+                            Some(ui::settings::Action::SearchFocus) => {
+                                settings_ui.focus = true;
+                                last_caret_blink = Instant::now();
+                                settings_ui.caret = true;
+                            }
+                            Some(ui::settings::Action::ClearSearch) => {
+                                settings_ui.search.clear();
+                                settings_ui.focus = false;
+                                settings_scroll = 0.0;
+                            }
+                            Some(ui::settings::Action::Section(i)) => {
                                 if i != settings_section {
                                     settings_section = i;
                                     settings_scroll = 0.0;
+                                    tab_s.snap(0.0);
+                                    settings_ui.tab_t = 0.0;
                                     let mut t = settings::load();
                                     settings::set_f64(&mut t, "settings_section", i as f64);
+                                    settings::set_string(
+                                        &mut t,
+                                        "settings_pane",
+                                        ui::settings::SECTIONS[i],
+                                    );
                                     settings::save(&t);
                                 }
-                            } else if let Some(slug) = apply_settings_action(
-                                &action,
-                                &mut pet,
-                                &mut pet_on,
-                                &clip,
-                                &mut view,
-                            ) {
-                                pet_slug = slug;
+                                settings_ui.focus = false;
+                            }
+                            Some(ui::settings::Action::SearchHit(i)) => {
+                                settings_ui.search.clear();
+                                settings_ui.focus = false;
+                                settings_scroll = 0.0;
+                                if i != settings_section {
+                                    settings_section = i;
+                                    tab_s.snap(0.0);
+                                    settings_ui.tab_t = 0.0;
+                                    let mut t = settings::load();
+                                    settings::set_f64(&mut t, "settings_section", i as f64);
+                                    settings::set_string(
+                                        &mut t,
+                                        "settings_pane",
+                                        ui::settings::SECTIONS[i],
+                                    );
+                                    settings::save(&t);
+                                }
+                            }
+                            Some(action) => {
+                                settings_ui.focus = false;
+                                if let Some(slug) = apply_settings_action(
+                                    &action,
+                                    &mut pet,
+                                    &mut pet_on,
+                                    &clip,
+                                    &mut view,
+                                ) {
+                                    pet_slug = slug;
+                                }
+                            }
+                            None => {
+                                settings_ui.focus = false;
                             }
                         }
+                    }
+                    SettingsEvent::Hover { x, y } => {
+                        let model = settings_model(
+                            pet_on,
+                            &pet_slugs,
+                            pet.name().map(str::to_string),
+                            &view,
+                            gallery.clone(),
+                            settings_scroll,
+                            settings_section,
+                            &settings_ui,
+                        );
+                        let hit = ui::settings::window_hit(fw, fh, &model, x, y);
+                        if hit != settings_ui.hover {
+                            settings_ui.hover = hit;
+                        }
+                    }
+                    SettingsEvent::Leave => {
+                        settings_ui.hover = None;
                     }
                     SettingsEvent::Scroll { delta } => {
                         let step = delta as f32 / settings_window::WHEEL_DELTA as f32;
@@ -3170,19 +3605,65 @@ pub fn run() -> std::process::ExitCode {
                             gallery.clone(),
                             settings_scroll,
                             settings_section,
+                            &settings_ui,
                         );
                         settings_scroll = clamp_settings_scroll(
+                            fw,
                             fh,
                             &model,
                             settings_scroll - step * settings_window::SCROLL_STEP,
                         );
                     }
-                    SettingsEvent::Closed => {}
+                    SettingsEvent::Char(c) if settings_ui.focus => {
+                        match c {
+                            '\u{8}' => {
+                                settings_ui.search.pop();
+                            }
+                            '\u{1b}' => {
+                                settings_ui.search.clear();
+                                settings_ui.focus = false;
+                            }
+                            '\n' | '\r' => {
+                                settings_ui.focus = false;
+                            }
+                            c if !c.is_control() => {
+                                if settings_ui.search.chars().count() < 48 {
+                                    settings_ui.search.push(c);
+                                }
+                            }
+                            _ => {}
+                        }
+                        settings_scroll = 0.0;
+                        last_caret_blink = Instant::now();
+                    }
+                    SettingsEvent::Char(_) => {}
+                    SettingsEvent::Focus(on) => {
+                        if !on {
+                            settings_ui.focus = false;
+                        }
+                    }
+                    SettingsEvent::Resized => {
+                        let model = settings_model(
+                            pet_on,
+                            &pet_slugs,
+                            pet.name().map(str::to_string),
+                            &view,
+                            gallery.clone(),
+                            settings_scroll,
+                            settings_section,
+                            &settings_ui,
+                        );
+                        settings_scroll =
+                            clamp_settings_scroll(fw, fh, &model, settings_scroll);
+                    }
+                    SettingsEvent::Closed => {
+                        settings_ui.focus = false;
+                        settings_ui.hover = None;
+                    }
                 }
-                settings_dirty = true;
             }
-            // A knob spring in flight repaints the sheet until it settles.
-            if knob_busy {
+            // A knob/hover/tab spring in flight repaints the sheet until it settles.
+            if knob_busy || changed {
                 settings_dirty = true;
             }
             if settings_dirty && win.visible() {
@@ -3195,6 +3676,7 @@ pub fn run() -> std::process::ExitCode {
                     gallery.clone(),
                     settings_scroll,
                     settings_section,
+                    &settings_ui,
                 );
                 let frame = ui::settings::window_frame(fw, fh, &model);
                 win.present(&frame);

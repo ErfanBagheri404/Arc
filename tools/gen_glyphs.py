@@ -58,6 +58,16 @@ MAP = {
     "camera": "camera",
     "aperture": "aperture",
     "camera-off": "camera-off",
+    "search": "search",
+    "info": "info",
+    "waveform": "audio-lines",
+    "sliders": "sliders-horizontal",
+    "paw": "paw-print",
+    "sparkles": "sparkles",
+    "palette": "palette",
+    "timer": "timer",
+    "monitor": "monitor",
+    "chevron-down": "chevron-down",
 }
 
 # Solid silhouettes: transport marks read better filled than as 1 px strokes.

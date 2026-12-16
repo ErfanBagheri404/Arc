@@ -290,6 +290,19 @@ impl Clipboard {
         });
     }
 
+    /// Drop one entry from the history and persist.
+    pub fn remove(&self, index: usize) {
+        if let Ok(mut e) = self.shared.lock() {
+            if index < e.len() {
+                e.remove(index);
+            }
+            let _ = save(&Store {
+                enabled: self.enabled(),
+                entries: e.clone(),
+            });
+        }
+    }
+
     /// Put `entry`'s text back on the clipboard.
     pub fn restore(text: &str) -> bool {
         set_text(text)

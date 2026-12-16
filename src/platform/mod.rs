@@ -7,9 +7,11 @@
 //!
 //! Both are created against the same HWND: window first, then renderer.
 
+pub mod crash;
 pub mod dpi;
 pub mod drop;
 pub mod glyphs;
+pub mod guard;
 pub mod input;
 pub mod registry;
 pub mod render;
@@ -48,6 +50,7 @@ pub enum Event {
     Wheel {
         delta: i32,
         x: f32,
+        y: f32,
     },
     /// Left button went down at this point (slider drags latch here; the
     /// click itself still fires on release).
@@ -56,6 +59,10 @@ pub enum Event {
         y: f32,
     },
     LeftClick {
+        x: f32,
+        y: f32,
+    },
+    RightClick {
         x: f32,
         y: f32,
     },

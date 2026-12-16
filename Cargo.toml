@@ -26,6 +26,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Imaging",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
     "Win32_System_LibraryLoader",
@@ -43,6 +44,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     # kill-on-close job: the resident whisper-server must not outlive Arc.
     "Win32_System_JobObjects",
+    "Win32_System_Kernel",
     "Win32_System_Registry",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
@@ -104,6 +106,13 @@ toml = "0.8"
 # grid types only exist behind that feature. Full vte feature set would drag in
 # crossbeam + other crates we don't need.
 vte = { version = "0.15.0", default-features = false, features = ["ansi"] }
+# `ort` is built with `load-dynamic`, so the runtime DLL is loaded from beside
+# the exe instead of linked; build.rs copies vendor/ort/onnxruntime.dll there.
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+# Text -> phoneme ids for the mesm-tts voices: the misaki G2P the models were
+# trained on. US English only; `silver` adds the secondary lexicon. No espeak
+# (unknown words are skipped via G2P::unk = "").
+misaki-rs = { version = "0.12", default-features = false, features = ["silver"] }
 # opencode keeps its transcripts in SQLite, not JSONL — read-only opens only.
 rusqlite = { version = "0.32", features = ["bundled"] }
 

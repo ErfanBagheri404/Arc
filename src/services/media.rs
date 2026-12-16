@@ -151,6 +151,7 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
     let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
     let mut last_art_key: Option<String> = None;
     let mut last_art: Option<(crate::core::scene::ImageHandle, crate::core::geom::Rgba)> = None;
+    let mut art_attempts: u32 = 0;
     // `None` = not looked up yet for this track; `Some(empty)` = looked, nothing
     // found. One network attempt per track, never a retry loop.
     let mut last_lyrics: Option<Vec<LyricLine>> = None;
@@ -194,6 +195,7 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                     // New track: forget any cover and lyrics from the previous one.
                     last_art_key = Some(key.clone());
                     last_art = None;
+                    art_attempts = 0;
                     last_lyrics = None;
                 }
                 // Publish the read before artwork and lyrics: both fetch over
@@ -205,10 +207,16 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                 if snapshot.art.is_none() {
                     // Retry until the cover actually arrives; a session that
                     // publishes its title before its thumbnail stream must not be
-                    // locked out until the track changes.
-                    if last_art.is_none() {
+                    // locked out until the track changes. Bounded so a source that
+                    // only ever offers an undecodable image stops costing a
+                    // network read four times a second.
+                    const ART_ATTEMPTS: u32 = 120;
+                    if last_art.is_none() && art_attempts < ART_ATTEMPTS {
+                        art_attempts += 1;
                         if let Some((handle, accent)) = fetch_art(&session) {
                             last_art = Some((handle, accent));
+                        } else if art_attempts == ART_ATTEMPTS {
+                            log::warn!("media: no decodable artwork for {key:?}");
                         }
                     }
                     // Carry the (possibly just fetched) cover onto this snapshot,
@@ -235,6 +243,7 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                 *guard = MediaState::default();
                 last_art_key = None;
                 last_art = None;
+                art_attempts = 0;
                 last_lyrics = None;
             }
         }
@@ -338,7 +347,10 @@ fn apply(
 }
 
 /// Decode the cover into `core::imagedb` and extract its accent. Returns the
-/// handle plus accent, or `None` when the session has no thumbnail.
+/// handle plus accent, or `None` when the session has no thumbnail or it does
+/// not decode. A handle we cannot decode must never be published: the renderer
+/// caches a failed decode for the handle's lifetime, so it would paint the gray
+/// box until the track changed, with no second look.
 fn fetch_art(
     session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
 ) -> Option<(crate::core::scene::ImageHandle, crate::core::geom::Rgba)> {
@@ -353,32 +365,46 @@ fn fetch_art(
     if bytes.is_empty() {
         return None;
     }
-    let handle = crate::core::imagedb::intern(&bytes);
-    // Decode once for the accent. `extract_accent` wants raw RGBA, so this is a
-    // separate WIC pass on the worker; the renderer decodes again for display,
-    // which keeps the two caches independent and the UI thread free.
-    let accent = decode_rgba(&bytes)
-        .map(|(pixels, w, h)| crate::core::color::extract_accent(&pixels, w, h))
-        .unwrap_or_else(|| crate::core::geom::Rgba::rgb(0.8, 0.2, 0.3));
-    Some((handle, accent))
+    // Decode once for the accent, and use that same pass as the gate for
+    // display: WIC here and in the renderer agree on what they can read.
+    let (pixels, w, h) = decode_rgba(&bytes)?;
+    let accent = crate::core::color::extract_accent(&pixels, w, h);
+    Some((crate::core::imagedb::intern(&bytes), accent))
 }
 
 fn read_stream(
     stream: &windows::Storage::Streams::IRandomAccessStreamWithContentType,
 ) -> Option<Vec<u8>> {
-    let size = stream.Size().ok()?;
-    if size == 0 || size > 16 * 1024 * 1024 {
-        return None;
-    }
-    let size = size as u32;
+    const MAX: usize = 16 * 1024 * 1024;
+    // Do not trust `Size()`: for HTTP-backed thumbnails it can be reported as
+    // zero before the response lands, and `LoadAsync` may hand back fewer bytes
+    // than asked for. Read to EOF in chunks and go by what actually loaded.
     let input = stream.clone().cast::<IInputStream>().ok()?;
     let reader = DataReader::CreateDataReader(&input).ok()?;
     reader
         .SetInputStreamOptions(InputStreamOptions::ReadAhead)
         .ok()?;
-    reader.LoadAsync(size).ok()?.join().ok()?;
-    let mut bytes = vec![0u8; size as usize];
-    reader.ReadBytes(&mut bytes).ok()?;
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let loaded = reader.LoadAsync(buf.len() as u32).ok()?.join().ok()? as usize;
+        if loaded == 0 {
+            break;
+        }
+        bytes.reserve(loaded);
+        let end = bytes.len() + loaded;
+        if end > MAX {
+            return None;
+        }
+        reader.ReadBytes(&mut buf[..loaded]).ok()?;
+        bytes.extend_from_slice(&buf[..loaded]);
+        if loaded < buf.len() {
+            break;
+        }
+    }
+    if bytes.is_empty() {
+        return None;
+    }
     Some(bytes)
 }
 
@@ -607,7 +633,10 @@ mod tests {
             .join()
             .unwrap();
         match manager.GetCurrentSession() {
-            Ok(s) => eprintln!("current: {:?}", s.SourceAppUserModelId().map(|v| v.to_string())),
+            Ok(s) => eprintln!(
+                "current: {:?}",
+                s.SourceAppUserModelId().map(|v| v.to_string())
+            ),
             Err(e) => eprintln!("current: ERR {e:?}"),
         }
         for session in manager.GetSessions().unwrap() {
@@ -646,8 +675,21 @@ mod tests {
                 "source={source} playing={status} thumb={thumb_size:?} bytes={} title={title}",
                 bytes.as_ref().map(|b| b.len()).unwrap_or(0)
             );
+            if let Some(b) = &bytes {
+                let magic = &b[..b.len().min(12)];
+                eprintln!(
+                    "  magic={:02X?} decode={:?}",
+                    magic,
+                    decode_rgba(b).map(|(_, w, h)| (w, h))
+                );
+                let _ = std::fs::write("thumbnail-probe.bin", b);
+            }
             let art = fetch_art(&session).map(|(h, a)| (h.0, a.a));
             eprintln!("  fetch_art: {art:?}");
+            for i in 0..3 {
+                let again = fetch_art(&session).map(|(h, a)| (h.0, a.a));
+                eprintln!("  fetch_art again[{i}]: {again:?}");
+            }
         }
     }
 }

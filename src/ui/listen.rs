@@ -41,7 +41,6 @@ pub const HOLD_SECS: f32 = 3.2;
 /// than per character so a long line still finishes well inside the hold.
 const TYPE_SECS: f32 = 1.2;
 
-
 /// Burst decay: the pop is gone within about a second.
 const BURST_DECAY: f32 = 3.6;
 

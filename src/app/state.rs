@@ -189,6 +189,11 @@ impl IslandState {
         true
     }
 
+    /// Whether a drag is currently active (hovering over the shelf).
+    pub fn dragging(&self) -> bool {
+        self.drag_hover
+    }
+
     /// A wake-word run started (`true`) or ended (`false`). Widens the pill to
     /// the listening size while the recognizer is live.
     pub fn set_listen(&mut self, on: bool) -> bool {

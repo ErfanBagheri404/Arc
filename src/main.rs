@@ -9,6 +9,11 @@ mod platform;
 mod services;
 mod ui;
 
+/// Guard-page allocator, inert unless `ARC_GUARD_HEAP=1`. Heap overruns then
+/// fault where they happen instead of aborting in ntdll minutes later.
+#[global_allocator]
+static HEAP: platform::guard::GuardHeap = platform::guard::GuardHeap;
+
 /// Minimal stderr logger, so a failed GPU chain is visible in a console or a
 /// captured log instead of vanishing. `ponytail: no file/rolling sinks, no level
 /// filter — swap in `env_logger` if Arc ever needs a log file.`
@@ -51,6 +56,7 @@ fn main() -> std::process::ExitCode {
     }
     // Fails only if something else already claimed the global logger.
     let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Info));
+    platform::crash::install();
     // Release aborts on panic, so without a hook a panic in any service thread
     // kills the overlay with no trace. This hook runs before the abort.
     std::panic::set_hook(Box::new(|info| {
@@ -64,7 +70,10 @@ fn main() -> std::process::ExitCode {
             .create(true)
             .append(true)
             .open(path)
-            .and_then(|mut f| writeln!(f, "{at} :: {info}"));
+            .and_then(|mut f| {
+                writeln!(f, "{at} :: {info}")?;
+                writeln!(f, "{}", std::backtrace::Backtrace::force_capture())
+            });
     }));
     app::run()
 }

@@ -99,6 +99,28 @@ pub fn open(path: &Path) -> bool {
     shell_open(&target)
 }
 
+/// Show `path` in Explorer with the file selected.
+pub fn reveal(path: &Path) -> bool {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if !path.exists() {
+        log::warn!("shelf: no such file: {}", path.display());
+        return false;
+    }
+    let ok = std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok();
+    if !ok {
+        log::warn!("shelf: reveal failed: {}", path.display());
+    }
+    ok
+}
+
 /// Open a URI with the OS handler (`ms-settings:bluetooth`, the network
 /// page): same one call and same NO-UI failure mode as [`open`]. The
 /// OS's own settings UI is the right surface for a radio toggle Arc should

@@ -53,8 +53,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_QUIT, WM_SIZE, WM_SYSKEYDOWN, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CAPTION,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE, WS_POPUP,
+    WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
+    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE, WS_POPUP,
 };
 /// TEMP hover-diag: WM_MOUSEMOVE hits on this thread's window.
 pub static DBG_MOUSEMOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -322,6 +322,9 @@ fn push_event(hwnd: HWND, event: Event) {
 /// True while the timer's digits are in edit mode: the low-level hook then
 /// swallows the keys it relays, so typed digits never leak into the app below.
 static TYPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// True while the Clipboard tab wants the four arrow keys for card
+/// navigation. Arrows are swallowed even when the search box is not focused.
+static NAV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// HWND the hook posts into; 0 until the overlay exists.
 static HOOK_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -332,6 +335,11 @@ pub fn set_typing(on: bool) {
         log::info!("arc-set-typing {on}");
     }
     TYPING.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Arm/disarm arrow-key capture for the Clipboard tab's card navigation.
+pub fn set_nav(on: bool) {
+    NAV.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// `WH_KEYBOARD_LL` proc. The island is `WS_EX_NOACTIVATE`, so it never owns
@@ -349,7 +357,12 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     }
     let hwnd = HWND(HOOK_HWND.load(SeqCst) as *mut std::ffi::c_void);
     // A low bit count (`code < 0`) means "call the next hook" by contract.
-    if code < 0 || !TYPING.load(SeqCst) || hwnd.0.is_null() {
+    if code < 0 || hwnd.0.is_null() {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    let typing = TYPING.load(SeqCst);
+    let nav = NAV.load(SeqCst);
+    if !typing && !nav {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
     let msg = wparam.0 as u32;
@@ -360,14 +373,35 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     let vk = unsafe {
         (*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::KBDLLHOOKSTRUCT)).vkCode
     };
+    let arrow = (0x25..=0x28).contains(&vk);
+    if nav && arrow {
+        push_event(hwnd, Event::Key { vk });
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_MOUSE_WAKE, WPARAM(0), LPARAM(0));
+        }
+        return LRESULT(1);
+    }
+    if !typing {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
     let digit = (0x30..=0x39).contains(&vk) || (0x60..=0x69).contains(&vk);
+    let letter = (0x41..=0x5A).contains(&vk);
+    let oem = vk == 0x20 || (0xBA..=0xC0).contains(&vk) || (0xDB..=0xDE).contains(&vk) || vk == 0xBC
+        || vk == 0xBD
+        || vk == 0xBE;
     if std::env::var("ARC_DBG_KEY").is_ok() {
         log::info!(
             "arc-key hook vk={vk:#x} typing={}",
             TYPING.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
-    if !(digit || vk == VK_BACK.0 as u32 || vk == VK_RETURN.0 as u32 || vk == VK_ESCAPE.0 as u32) {
+    if !(digit
+        || letter
+        || oem
+        || vk == VK_BACK.0 as u32
+        || vk == VK_RETURN.0 as u32
+        || vk == VK_ESCAPE.0 as u32)
+    {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
     push_event(hwnd, Event::Key { vk });
@@ -652,6 +686,7 @@ unsafe extern "system" fn wnd_proc(
                 Event::Wheel {
                     delta: (wparam.0 >> 16) as u16 as i16 as i32,
                     x: p.x as f32,
+                    y: p.y as f32,
                 },
             );
             LRESULT(0)
@@ -699,6 +734,18 @@ unsafe extern "system" fn wnd_proc(
             push_event(
                 hwnd,
                 Event::LeftClick {
+                    x: x as f32,
+                    y: y as f32,
+                },
+            );
+            LRESULT(0)
+        }
+
+        WM_RBUTTONUP => {
+            let (x, y) = lparam_xy(lparam);
+            push_event(
+                hwnd,
+                Event::RightClick {
                     x: x as f32,
                     y: y as f32,
                 },

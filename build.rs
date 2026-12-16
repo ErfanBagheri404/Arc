@@ -40,6 +40,7 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() != Some("windows") {
         return;
     }
+    copy_ort_dll();
     let Some(rc) = find_rc() else {
         println!("cargo:warning=rc.exe not found — building without the Arc icon resource");
         return;
@@ -56,5 +57,30 @@ fn main() {
         Ok(s) if s.success() => println!("cargo:rustc-link-arg={}", res.display()),
         Ok(s) => println!("cargo:warning=rc.exe exited {s} — no icon resource"),
         Err(e) => println!("cargo:warning=rc.exe could not run ({e}) — no icon resource"),
+    }
+}
+
+/// Copy `vendor/ort/onnxruntime.dll` beside the exe (target/<profile>/) so the
+/// `ort` load-dynamic runtime finds it. Only rewrites when the bytes differ, so
+/// incremental builds do not churn.
+fn copy_ort_dll() {
+    println!("cargo:rerun-if-changed=vendor/ort/onnxruntime.dll");
+    let src = PathBuf::from("vendor/ort/onnxruntime.dll");
+    let Ok(out) = env::var("OUT_DIR") else { return };
+    // OUT_DIR is target/<profile>/build/<pkg>-<hash>/out — the profile dir is
+    // three levels up. Cargo also points PROFILE at the dir name.
+    let Some(dst_dir) = PathBuf::from(out).ancestors().nth(3).map(PathBuf::from) else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&src) else {
+        println!("cargo:warning=vendor/ort/onnxruntime.dll missing — TTS disabled");
+        return;
+    };
+    let dst = dst_dir.join("onnxruntime.dll");
+    if std::fs::read(&dst).ok().as_deref() == Some(bytes.as_slice()) {
+        return;
+    }
+    if let Err(e) = std::fs::write(&dst, bytes) {
+        println!("cargo:warning=could not copy onnxruntime.dll to {}: {e}", dst.display());
     }
 }

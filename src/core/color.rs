@@ -27,9 +27,11 @@ pub fn extract_accent(pixels: &[u8], width: u32, height: u32) -> Rgba {
             if idx + 3 >= pixels.len() {
                 continue;
             }
-            let b = pixels[idx] as f32 / 255.0;
+            // decode_rgba hands back RGBA (GUID_WICPixelFormat32bppRGBA):
+            // R, G, B, A in memory order, not BGRA.
+            let r = pixels[idx] as f32 / 255.0;
             let g = pixels[idx + 1] as f32 / 255.0;
-            let r = pixels[idx + 2] as f32 / 255.0;
+            let b = pixels[idx + 2] as f32 / 255.0;
             let a = pixels[idx + 3] as f32 / 255.0;
             if a < 0.1 {
                 continue;
@@ -90,7 +92,7 @@ mod tests {
         // 4×4 all red.
         let mut pixels = Vec::with_capacity(4 * 4 * 4);
         for _ in 0..16 {
-            pixels.extend_from_slice(&[0, 0, 255, 255]); // BGRA red
+            pixels.extend_from_slice(&[255, 0, 0, 255]); // RGBA red
         }
         let c = extract_accent(&pixels, 4, 4);
         assert!(c.r > 0.7, "red dominant: {c:?}");
@@ -101,7 +103,7 @@ mod tests {
     fn blue_image_yields_blue_accent() {
         let mut pixels = Vec::with_capacity(4 * 4 * 4);
         for _ in 0..16 {
-            pixels.extend_from_slice(&[255, 0, 0, 255]); // BGRA blue
+            pixels.extend_from_slice(&[0, 0, 255, 255]); // RGBA blue
         }
         let c = extract_accent(&pixels, 4, 4);
         assert!(c.b > 0.7, "blue dominant: {c:?}");
@@ -112,7 +114,7 @@ mod tests {
         // Very dark red.
         let mut pixels = Vec::with_capacity(4 * 4 * 4);
         for _ in 0..16 {
-            pixels.extend_from_slice(&[0, 0, 30, 255]); // BGRA dark red
+            pixels.extend_from_slice(&[30, 0, 0, 255]); // RGBA dark red
         }
         let c = extract_accent(&pixels, 4, 4);
         assert!(c.luminance() >= 0.34, "clamped up: {c:?}");
@@ -123,7 +125,7 @@ mod tests {
         // Very bright green.
         let mut pixels = Vec::with_capacity(4 * 4 * 4);
         for _ in 0..16 {
-            pixels.extend_from_slice(&[0, 255, 0, 255]); // BGRA bright green
+            pixels.extend_from_slice(&[0, 255, 0, 255]); // RGBA bright green
         }
         let c = extract_accent(&pixels, 4, 4);
         assert!(c.luminance() <= 0.86, "clamped down: {c:?}");

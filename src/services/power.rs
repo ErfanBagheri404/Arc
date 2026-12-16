@@ -55,6 +55,12 @@ fn forced() -> Option<Power> {
             charging: false,
             saver: false,
         },
+        "fulloff" => Power {
+            percent: Some(100),
+            plugged: false,
+            charging: false,
+            saver: false,
+        },
         "plugged" => Power {
             percent: Some(90),
             plugged: true,
