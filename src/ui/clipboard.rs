@@ -579,37 +579,22 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState, now: u64) -> Vec<N
         radii: CornerRadii::uniform(SEARCH_H * 0.5),
         fill: blend(FIELD, Rgba::rgba(1.0, 1.0, 1.0, 0.12), focus_t),
     });
-    let border_col = blend(
-        Rgba::rgba(1.0, 1.0, 1.0, 0.10),
-        Rgba::rgba(1.0, 1.0, 1.0, 0.16),
-        focus_t,
-    );
-    out.extend(border(s, border_col, 1.0));
+    let border_col = blend(Rgba::rgba(1.0, 1.0, 1.0, 0.12), ACCENT, focus_t);
     if focus_t > 0.01 {
-        // Soft accent halo ring growing out of the pill: the iOS-style focus
-        // transition, driven by the eased `clip_focus_t`.
-        let grow = 1.0 + 2.5 * focus_t;
+        // Soft accent glow growing outside the pill — eased on `clip_focus_t`
+        // so the blue rim blooms in instead of snapping on press.
+        let grow = 1.5 + 2.5 * focus_t;
         out.push(Node::RoundRect {
             rect: put(
                 fw,
                 fh,
-                Rect::new(
-                    s.x - grow,
-                    s.y - grow,
-                    s.w + grow * 2.0,
-                    s.h + grow * 2.0,
-                ),
+                Rect::new(s.x - grow, s.y - grow, s.w + grow * 2.0, s.h + grow * 2.0),
             ),
             radii: CornerRadii::uniform(SEARCH_H * 0.5 + grow),
-            fill: Rgba::rgba(1.0, 1.0, 1.0, 0.0),
+            fill: Rgba::rgba(ACCENT.r, ACCENT.g, ACCENT.b, 0.20 * focus_t),
         });
-        // Thin accent ring inside the rim.
-        out.extend(border(
-            Rect::new(s.x + 1.0, s.y + 1.0, s.w - 2.0, s.h - 2.0),
-            blend(ACCENT, ACCENT, 1.0),
-            1.0,
-        ));
     }
+    out.extend(border(s, border_col, 1.0));
     let mag = 14.0;
     out.push(glyph_box(
         fw,

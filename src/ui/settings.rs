@@ -29,10 +29,6 @@ const ITEM_GAP: f32 = 2.0;
 /// First sidebar row's top (below the search box and the first group label).
 const ITEMS_TOP: f32 = 92.0;
 
-/// Default logical client size; the window resizes, the layout is fluid.
-pub const LOGICAL_W: f32 = 880.0;
-pub const LOGICAL_H: f32 = 600.0;
-
 /// Height of one settings row inside a card.
 pub const ROW_H: f32 = 54.0;
 /// Card corner radius (iOS inset-grouped look).
@@ -56,15 +52,12 @@ const SIDEBAR_BG: Rgba = Rgba::rgb(17.0 / 255.0, 17.0 / 255.0, 19.0 / 255.0);
 const CARD_BG: Rgba = Rgba::rgb(28.0 / 255.0, 28.0 / 255.0, 31.0 / 255.0);
 const FIELD_BG: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.07);
 const HAIRLINE: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.07);
-const TRACK: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.13);
 const BTN_BG: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.12);
 const DIM: Rgba = Rgba::rgb(0.56, 0.56, 0.60);
 const DIM2: Rgba = Rgba::rgb(0.44, 0.44, 0.48);
 const INK: Rgba = Rgba::rgb(0.96, 0.96, 0.97);
-const SELECTED: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.11);
 const SWITCH_ON: Rgba = Rgba::rgb(0.204, 0.780, 0.349); // #34C759
 const SWITCH_OFF: Rgba = Rgba::rgba(1.0, 1.0, 1.0, 0.15);
-const ACCENT: Rgba = Rgba::rgb(0.82, 0.84, 0.88);
 const BLUE: Rgba = Rgba::rgb(0.04, 0.52, 1.0);
 
 /// Rail entries, in draw order; the index is [`Model::section`].
@@ -219,7 +212,6 @@ struct Ctx {
     fh: f32,
     scroll: f32,
     pane_x: f32,
-    pane_w: f32,
 }
 
 impl Ctx {
@@ -323,7 +315,6 @@ pub fn sheet(fw: f32, fh: f32, model: &Model) -> Sheet {
         fh,
         scroll: model.scroll,
         pane_x,
-        pane_w,
     };
     let mut nodes: Vec<Node> = Vec::new();
     let mut hits: Vec<(Rect, Action)> = Vec::new();
@@ -399,6 +390,20 @@ pub fn sheet(fw: f32, fh: f32, model: &Model) -> Sheet {
             radii: CornerRadii::uniform(0.75),
             fill: BLUE,
         });
+    }
+    if !model.search.is_empty() {
+        let clear = Rect::new(srect.max_x() - 26.0, srect.y + (srect.h - 18.0) * 0.5, 18.0, 18.0);
+        nodes.push(Node::RoundRect {
+            rect: clear,
+            radii: CornerRadii::uniform(9.0),
+            fill: Rgba::rgba(1.0, 1.0, 1.0, 0.12),
+        });
+        nodes.push(Node::Glyph {
+            rect: Rect::new(clear.x + 3.0, clear.y + 3.0, 12.0, 12.0),
+            name: "x",
+            color: DIM,
+        });
+        hits.push((clear, Action::ClearSearch));
     }
     hits.push((srect, Action::SearchFocus));
 

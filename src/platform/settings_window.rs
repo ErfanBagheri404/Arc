@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
     GetWindowLongPtrW, IsIconic, IsWindowVisible, LoadIconW, PeekMessageW, RegisterClassExW,
     SetForegroundWindow, SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    GWLP_USERDATA, MSG, PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    GWLP_USERDATA, MSG, PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOW,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW,
     WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
@@ -51,11 +51,9 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WHEEL_DELTA: i32 = 120;
 /// Logical px a wheel notch travels. A notch is a small flick, not a page.
 pub const SCROLL_STEP: f32 = 36.0;
-/// Minimum logical client size the layout stays usable at.
+/// Default logical client size; the window resizes and the layout is fluid.
 pub const LOGICAL_W: f32 = 880.0;
 pub const LOGICAL_H: f32 = 600.0;
-const MIN_LOGICAL_W: f32 = 640.0;
-const MIN_LOGICAL_H: f32 = 420.0;
 
 /// Events the app hands to `app` after each pump. Coordinates are logical px.
 #[derive(Debug, Clone, PartialEq)]
@@ -386,10 +384,6 @@ impl SettingsWindow {
         }
     }
 
-    pub fn scale(&self) -> f32 {
-        self.state.scale
-    }
-
     /// Client size in logical px — what `ui::settings` lays out against.
     pub fn logical_size(&self) -> (f32, f32) {
         let s = self.state.scale.max(0.01);
@@ -425,14 +419,6 @@ impl SettingsWindow {
         }
     }
 
-    /// Hide without destroying (tray toggle / Escape when nothing is focused).
-    pub fn hide(&mut self) {
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            hide(self.hwnd);
-        }
-    }
-
     pub fn visible(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd).as_bool() }
     }
@@ -448,15 +434,8 @@ impl SettingsWindow {
                 let _ = DispatchMessageW(&msg);
             }
         }
-        // Keep the logical contract honest after a resize: when Windows shrank
-        // the client below the minimum the layout still gets what exists.
+        // Keep the client size fresh after a resize.
         self.refresh_metrics();
-        if let Some(st) = userdata(self.hwnd) {
-            if st.scale < MIN_LOGICAL_W / LOGICAL_W {
-                // no-op placeholder: the layout is fluid, the clamp lives in
-                // the WM_GETMINMAXINFO default below.
-            }
-        }
     }
 }
 
@@ -482,12 +461,6 @@ mod tests {
     fn client_px_scales_with_dpi() {
         assert_eq!(client_px(1.0), (880, 600));
         assert_eq!(client_px(1.25), (1100, 750));
-    }
-
-    #[test]
-    fn minimum_size_stays_below_the_default() {
-        assert!(MIN_LOGICAL_W < LOGICAL_W);
-        assert!(MIN_LOGICAL_H < LOGICAL_H);
     }
 
     #[test]
