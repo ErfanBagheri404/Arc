@@ -149,18 +149,59 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<bool>>) {
     let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
-    let mut last_art_key: Option<String> = None;
-    let mut last_art: Option<(crate::core::scene::ImageHandle, crate::core::geom::Rgba)> = None;
+    // Key of the track the snapshot belongs to. `art_ready` distinguishes a
+    // cover fetched for this track from the previous track's cover, which we
+    // keep on screen during the first fetch instead of flashing a placeholder.
+    let mut track_key: Option<String> = None;
+    let mut art: Option<(crate::core::scene::ImageHandle, crate::core::geom::Rgba)> = None;
+    let mut art_ready = false;
     let mut art_attempts: u32 = 0;
-    // `None` = not looked up yet for this track; `Some(empty)` = looked, nothing
-    // found. One network attempt per track, never a retry loop.
-    let mut last_lyrics: Option<Vec<LyricLine>> = None;
+    let mut lyrics: Vec<LyricLine> = Vec::new();
+    let mut lyrics_requested: Option<String> = None;
     let mut next_poll = Instant::now();
+
+    // Lyrics are a status feature and LRCLIB can be slow or unreachable.
+    // Fetching them on this thread used to hold the freshly fetched cover back
+    // until the HTTP request finished (and blocked transport commands/polling
+    // entirely). One background worker fetches them; stale jobs/results are
+    // skipped by track key.
+    let (job_tx, job_rx) = mpsc::channel::<(String, String, String)>();
+    let (result_tx, result_rx) = mpsc::channel::<(String, Vec<LyricLine>)>();
+    let _ = std::thread::Builder::new()
+        .name("arc-lyrics".into())
+        .spawn(move || {
+            while let Ok(mut job) = job_rx.recv() {
+                while let Ok(newer) = job_rx.try_recv() {
+                    job = newer;
+                }
+                let (key, title, artist) = job;
+                let lines = fetch_lyrics(&title, &artist);
+                if result_tx.send((key, lines)).is_err() {
+                    break;
+                }
+            }
+        });
 
     loop {
         crate::app::dbg_spawn_log("media.rs");
         if stop.lock().map(|s| *s).unwrap_or(true) {
             return;
+        }
+
+        // Apply lyrics that finished for the track still on screen. The result
+        // carries the track key: a late reply for a song the user skipped past
+        // must not land on the new track's sheet.
+        let mut lyrics_updated = false;
+        while let Ok((key, lines)) = result_rx.try_recv() {
+            if track_key.as_deref() == Some(key.as_str()) {
+                lyrics = lines;
+                lyrics_updated = true;
+            }
+        }
+        if lyrics_updated {
+            if let Ok(mut guard) = state.lock() {
+                guard.lyrics = lyrics.clone();
+            }
         }
 
         // Drain commands first so a click feels immediate. Applying a transport
@@ -191,60 +232,74 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                     "{}\u{1}{}\u{1}{}\u{1}{}",
                     snapshot.source, snapshot.title, snapshot.artist, snapshot.album
                 );
-                if last_art_key.as_deref() != Some(key.as_str()) {
-                    // New track: forget any cover and lyrics from the previous one.
-                    last_art_key = Some(key.clone());
-                    last_art = None;
+                if track_key.as_deref() != Some(key.as_str()) {
+                    // New track: the old lyrics must go away immediately, but
+                    // keep the old cover for the first publish below so the
+                    // title can update without a placeholder flash.
+                    track_key = Some(key.clone());
+                    art_ready = false;
                     art_attempts = 0;
-                    last_lyrics = None;
+                    lyrics.clear();
+                    lyrics_requested = None;
                 }
-                // Publish the read before artwork and lyrics: both fetch over
-                // the network, and holding the new title back until they
-                // finish leaves the pill on the previous track for seconds.
+                // Carry the cover onto the snapshot (`read()` never produces
+                // artwork itself). On a fresh track this is still the previous
+                // cover until `fetch_art` returns below.
+                if let Some((handle, accent)) = art {
+                    snapshot.art = Some(handle.0);
+                    snapshot.accent = Some(accent);
+                }
+                snapshot.lyrics = lyrics.clone();
+                // Publish the read before artwork: the cover fetch can do a
+                // network read, and holding the new title back until it
+                // finishes leaves the pill on the previous track for seconds.
                 if let Ok(mut guard) = state.lock() {
                     *guard = snapshot.clone();
                 }
-                if snapshot.art.is_none() {
+                if !art_ready {
                     // Retry until the cover actually arrives; a session that
                     // publishes its title before its thumbnail stream must not be
                     // locked out until the track changes. Bounded so a source that
-                    // only ever offers an undecodable image stops costing a
-                    // network read four times a second.
+                    // only ever offers an undecodable image stops costing reads.
                     const ART_ATTEMPTS: u32 = 120;
-                    if last_art.is_none() && art_attempts < ART_ATTEMPTS {
+                    if art_attempts < ART_ATTEMPTS {
                         art_attempts += 1;
                         if let Some((handle, accent)) = fetch_art(&session) {
-                            last_art = Some((handle, accent));
+                            art = Some((handle, accent));
+                            art_ready = true;
+                        } else if art_attempts == 1 {
+                            // First miss on a new track: drop the previous cover
+                            // so a wrong cover is not left sitting there while
+                            // retries run.
+                            art = None;
                         } else if art_attempts == ART_ATTEMPTS {
                             log::warn!("media: no decodable artwork for {key:?}");
                         }
                     }
-                    // Carry the (possibly just fetched) cover onto this snapshot,
-                    // since `read()` never produces artwork itself.
-                    if let Some((handle, accent)) = last_art {
-                        snapshot.art = Some(handle.0);
-                        snapshot.accent = Some(accent);
+                    snapshot.art = art.map(|(handle, _)| handle.0);
+                    snapshot.accent = art.map(|(_, accent)| accent);
+                    // Publish the fetched cover immediately -- do not wait for
+                    // lyrics (now fetched off this thread) before the UI sees it.
+                    if let Ok(mut guard) = state.lock() {
+                        *guard = snapshot.clone();
                     }
                 }
-                // Lyrics: ONE attempt per track; an empty result is remembered
-                // as "no lyrics" so an instrumental never re-hits the network.
-                if last_lyrics.is_none() && !snapshot.title.is_empty() {
-                    last_lyrics = Some(fetch_lyrics(&snapshot.title, &snapshot.artist));
-                }
-                if let Some(lyrics) = &last_lyrics {
-                    snapshot.lyrics = lyrics.clone();
-                }
-                if let Ok(mut guard) = state.lock() {
-                    *guard = snapshot;
+                // Lyrics: ONE background attempt per track; an empty result is
+                // remembered as "no lyrics" so an instrumental never re-hits.
+                if !snapshot.title.is_empty() && lyrics_requested.as_deref() != Some(key.as_str()) {
+                    lyrics_requested = Some(key.clone());
+                    let _ = job_tx.send((key, snapshot.title.clone(), snapshot.artist.clone()));
                 }
             } else if let Ok(mut guard) = state.lock() {
                 // No session: clear, so a closed Spotify stops showing its last
                 // track forever.
                 *guard = MediaState::default();
-                last_art_key = None;
-                last_art = None;
+                track_key = None;
+                art = None;
+                art_ready = false;
                 art_attempts = 0;
-                last_lyrics = None;
+                lyrics.clear();
+                lyrics_requested = None;
             }
         }
 
@@ -375,37 +430,57 @@ fn fetch_art(
 fn read_stream(
     stream: &windows::Storage::Streams::IRandomAccessStreamWithContentType,
 ) -> Option<Vec<u8>> {
-    const MAX: usize = 16 * 1024 * 1024;
     // Do not trust `Size()`: for HTTP-backed thumbnails it can be reported as
-    // zero before the response lands, and `LoadAsync` may hand back fewer bytes
-    // than asked for. Read to EOF in chunks and go by what actually loaded.
+    // zero before the response lands, and `LoadAsync(ReadAhead)` may hand back
+    // fewer bytes than asked for on ANY chunk, not just the last. A short read
+    // is not EOF: only LoadAsync returning 0 is. Stopping on `loaded < buf.len()`
+    // truncated network-backed artwork, which then failed WIC decoding.
     let input = stream.clone().cast::<IInputStream>().ok()?;
     let reader = DataReader::CreateDataReader(&input).ok()?;
     reader
         .SetInputStreamOptions(InputStreamOptions::ReadAhead)
         .ok()?;
+    let mut buf = [0u8; CHUNK];
+    collect_chunks(|out| {
+        let loaded = reader.LoadAsync(out.len() as u32).ok()?.join().ok()? as usize;
+        if loaded == 0 {
+            return Some(0);
+        }
+        if loaded > out.len() {
+            return None;
+        }
+        reader.ReadBytes(&mut out[..loaded]).ok()?;
+        Some(loaded)
+    })
+}
+
+const CHUNK: usize = 64 * 1024;
+const MAX_ART_BYTES: usize = 16 * 1024 * 1024;
+
+/// Drain a byte source until it reports EOF (`0`), regardless of how short the
+/// individual reads are. Returns `None` on a read error, an empty stream, or if
+/// the payload exceeds the artwork cap.
+fn collect_chunks<F>(mut next: F) -> Option<Vec<u8>>
+where
+    F: FnMut(&mut [u8]) -> Option<usize>,
+{
     let mut bytes = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = [0u8; CHUNK];
     loop {
-        let loaded = reader.LoadAsync(buf.len() as u32).ok()?.join().ok()? as usize;
+        let loaded = next(&mut buf)?;
         if loaded == 0 {
             break;
         }
-        bytes.reserve(loaded);
-        let end = bytes.len() + loaded;
-        if end > MAX {
+        if loaded > buf.len() || bytes.len().saturating_add(loaded) > MAX_ART_BYTES {
             return None;
         }
-        reader.ReadBytes(&mut buf[..loaded]).ok()?;
         bytes.extend_from_slice(&buf[..loaded]);
-        if loaded < buf.len() {
-            break;
-        }
     }
     if bytes.is_empty() {
-        return None;
+        None
+    } else {
+        Some(bytes)
     }
-    Some(bytes)
 }
 
 /// Minimal RGBA decode for accent extraction, via WIC. Mirrors the renderer's
@@ -620,6 +695,43 @@ mod tests {
         // `start` must not block on WinRT, so this returns immediately.
         let media = Media::start();
         assert!(!media.snapshot().has_session());
+    }
+
+    #[test]
+    fn collect_chunks_keeps_reading_after_short_reads() {
+        // ReadAhead may hand back packets of any size mid-stream. A short read
+        // is data, not EOF -- only a 0-length read ends the stream.
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let mut pos = 0usize;
+        let sizes = [1usize, 17, 4096, 30_000, 55_000, 1_000];
+        let mut step = 0usize;
+        let got = collect_chunks(|out| {
+            if pos >= data.len() {
+                return Some(0);
+            }
+            let want = sizes[step % sizes.len()].min(out.len()).min(data.len() - pos);
+            step += 1;
+            out[..want].copy_from_slice(&data[pos..pos + want]);
+            pos += want;
+            Some(want)
+        })
+        .expect("chunked stream should assemble");
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn collect_chunks_rejects_empty_and_oversize_streams() {
+        assert!(collect_chunks(|_| Some(0)).is_none());
+        let mut served = 0usize;
+        let oversize = collect_chunks(|out| {
+            if served > MAX_ART_BYTES {
+                return Some(0);
+            }
+            let n = out.len().min(MAX_ART_BYTES + 1 - served);
+            served += n;
+            Some(n)
+        });
+        assert!(oversize.is_none(), "more than MAX_ART_BYTES must be refused");
     }
 
     /// Manual diagnostic for the artwork pipeline; run with a live player:

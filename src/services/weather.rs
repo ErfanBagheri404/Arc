@@ -167,8 +167,9 @@ pub(crate) fn http(url: &str) -> Option<String> {
     use windows::core::PCWSTR;
     use windows::Win32::Networking::WinInet::{
         InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile,
-        INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_RELOAD, INTERNET_FLAG_SECURE,
-        INTERNET_OPEN_TYPE_PRECONFIG,
+        InternetSetOptionW, INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_RELOAD,
+        INTERNET_FLAG_SECURE, INTERNET_OPEN_TYPE_PRECONFIG, INTERNET_OPTION_CONNECT_TIMEOUT,
+        INTERNET_OPTION_RECEIVE_TIMEOUT, INTERNET_OPTION_SEND_TIMEOUT,
     };
 
     // The agent string is ASCII, so building a wide copy by hand is safe.
@@ -194,6 +195,24 @@ pub(crate) fn http(url: &str) -> Option<String> {
             }
         }
         let _s = S(h);
+
+        // Bound the blocking WinINet call: LRCLIB (and a flaky route to
+        // Open-Meteo) must not park a thread for minutes on a silent connect
+        // or a stalled response. Applied per session before opening the URL.
+        let timeout_ms: u32 = 5_000;
+        let timeout_ptr = (&timeout_ms as *const u32).cast::<core::ffi::c_void>();
+        for option in [
+            INTERNET_OPTION_CONNECT_TIMEOUT,
+            INTERNET_OPTION_SEND_TIMEOUT,
+            INTERNET_OPTION_RECEIVE_TIMEOUT,
+        ] {
+            let _ = InternetSetOptionW(
+                Some(h as *const core::ffi::c_void),
+                option,
+                Some(timeout_ptr),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
 
         // URL is ASCII-only for our two endpoints; hand-widen it.
         let mut wide: Vec<u16> = url.encode_utf16().collect();
