@@ -81,6 +81,9 @@ fn copy_ort_dll() {
         return;
     }
     if let Err(e) = std::fs::write(&dst, bytes) {
-        println!("cargo:warning=could not copy onnxruntime.dll to {}: {e}", dst.display());
+        println!(
+            "cargo:warning=could not copy onnxruntime.dll to {}: {e}",
+            dst.display()
+        );
     }
 }
