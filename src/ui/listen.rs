@@ -67,6 +67,10 @@ pub struct Listen {
     /// in flight, and the ring runs the working beat. `None` while the mic is
     /// still open — the ring stays on the calm gear.
     pub heard: Option<f32>,
+    /// Spoken-character fraction from the TTS worker (0..1), when a voice is
+    /// actually playing this answer. Drives the typewriter so the words land
+    /// exactly with the speech instead of on a fixed 1.2 s clock.
+    pub speech: Option<f32>,
 }
 
 /// Start a run: the clock restarts, so the intro and the burst always play
@@ -78,6 +82,7 @@ pub fn arm(listen: &mut Listen) {
     listen.done = false;
     listen.hold = 0.0;
     listen.heard = None;
+    listen.speech = None;
 }
 
 /// The run's answer replaces the transcript and types itself in over
@@ -87,6 +92,7 @@ pub fn answer(listen: &mut Listen, text: &str) {
     listen.done = true;
     listen.hold = 0.0;
     listen.out = false;
+    listen.speech = None;
 }
 
 /// Hue travel on the calm gear, in turns of the ring per second: the light
@@ -276,8 +282,14 @@ pub fn content(fw: f32, fh: f32, listen: &Listen, alpha: f32) -> Vec<Node> {
     // from the moment it lands. The transcript (still listening) shows whole.
     let line = if listen.done {
         let chars: Vec<char> = line.chars().collect();
-        let n = ((listen.hold / TYPE_SECS).clamp(0.0, 1.0) * chars.len() as f32).ceil() as usize;
-        chars[..n].iter().collect::<String>()
+        // With a voice playing, reveal exactly what has been spoken; without
+        // one, keep the old fixed type-in clock.
+        let frac = listen
+            .speech
+            .unwrap_or((listen.hold / TYPE_SECS).clamp(0.0, 1.0))
+            .clamp(0.0, 1.0);
+        let n = (frac * chars.len() as f32).ceil() as usize;
+        chars[..n.min(chars.len())].iter().collect::<String>()
     } else {
         line.clone()
     };
@@ -611,5 +623,37 @@ mod tests {
             (rect.w - (LISTEN_MAX_W - LEAD * 2.0)).abs() < 0.01,
             "{rect:?}"
         );
+    }
+
+    #[test]
+    fn spoken_answer_reveals_chars_by_speech_progress() {
+        let mut l = Listen {
+            lines: vec!["Battery is at 84 percent.".to_string()],
+            done: true,
+            speech: Some(0.5),
+            ..Default::default()
+        };
+        let n = content(400.0, 40.0, &l, 1.0)
+            .into_iter()
+            .find_map(|n| match n {
+                Node::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .expect("text");
+        let total = l.lines[0].chars().count();
+        assert_eq!(n.chars().count(), (total as f32 * 0.5).ceil() as usize);
+        // Before any speech fraction, nothing has been revealed yet.
+        l.speech = Some(0.0);
+        assert!(content(400.0, 40.0, &l, 1.0).is_empty());
+        // Finished speech shows the whole line.
+        l.speech = Some(1.0);
+        let all = content(400.0, 40.0, &l, 1.0)
+            .into_iter()
+            .find_map(|n| match n {
+                Node::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(all, l.lines[0]);
     }
 }

@@ -90,6 +90,7 @@ const ACTIONS: &[&str] = &[
     "lock_pc",
     "sleep_pc",
     "type_text",
+    "answer",
     "none",
 ];
 
@@ -419,7 +420,10 @@ pub fn decide(phrase: &str) -> Option<Decision> {
     let reply = loop {
         match post(&body) {
             Ok(r) => break r,
-            Err(503) if busy < 40 => {
+            // A cold server answers 503 while the weights load, and can drop a
+            // socket mid-load (status 0). Both are "still warming", not a miss:
+            // keep polling for up to 20 s before treating it as a dead server.
+            Err(503) | Err(0) if busy < 40 => {
                 busy += 1;
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
@@ -436,9 +440,9 @@ pub fn decide(phrase: &str) -> Option<Decision> {
         }
     };
     log::info!("vlm: reply {} bytes", reply.len());
-    let decided = parse_decision(&reply).or_else(|| {
+    let decided = parse_reply(&reply).or_else(|| {
         let head: String = reply.chars().take(200).collect();
-        log::warn!("vlm: no JSON in model output: {head}");
+        log::warn!("vlm: no decision in model output: {head}");
         None
     });
     // TEMP: one line per turn so a silent miss is auditable in the stderr log.
@@ -457,7 +461,7 @@ const PORT: u16 = 8765;
 /// off — the reasoning block eats the whole token budget before the JSON.
 fn body_for(phrase: &str, bmp: &[u8]) -> String {
     format!(
-        r#"{{"model":"arc","temperature":0,"max_tokens":80,"chat_template_kwargs":{{"enable_thinking":false}},"messages":[{{"role":"system","content":"Reply with JSON only."}},{{"role":"user","content":[{{"type":"text","text":{}}},{{"type":"image_url","image_url":{{"url":"data:image/bmp;base64,{}"}}}}]}}]}}"#,
+        r#"{{"model":"arc","temperature":0,"max_tokens":200,"chat_template_kwargs":{{"enable_thinking":false}},"messages":[{{"role":"system","content":"Reply with JSON only."}},{{"role":"user","content":[{{"type":"text","text":{}}},{{"type":"image_url","image_url":{{"url":"data:image/bmp;base64,{}"}}}}]}}]}}"#,
         serde_json::to_string(&prompt_for(phrase)).unwrap_or_default(),
         base64(bmp),
     )
@@ -596,21 +600,32 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 /// The zero-shot instruction: one JSON object, no prose, from the vocab.
+/// Commands act; general questions get a short spoken reply in `query`.
 fn prompt_for(phrase: &str) -> String {
     format!(
         "The image is the user's current desktop screen. The user spoke the \
-         phrase: \"{phrase}\". Pick the one command from this list it asks for: \
-         {ACTIONS:?}. Reply with exactly one JSON object and nothing else: \
-         {{\"action\": <label>, \"query\": <string or null>, \"confidence\": \
-         <number 0 to 1>}}. Fill query like this: volume_set takes just the number; search_web and search_images \
-         take the words to look up; play_music takes the song or artist to play on Spotify; open_app takes the name of the program, as \
-         spoken; open_settings takes the page they named; weather takes the day \
-         the phrase names (today, tomorrow, day after tomorrow); every other label \
-         uses null; type_text takes the literal words to type into whatever is \
-         focused. Use open_app for any program by name, even one not listed \
-         here. When the phrase asks for two things in a row (open something, \
-         then type or search), put the second step as an object in a \"then\" \
-         array. When the phrase names an app to work inside (\"in notepad write \n         hello\"), the app comes first: open_app, then the typing or search as the \n         second step. If the phrase is not one of those commands, use action \"none\"."
+         phrase: \"{phrase}\". Decide what to do. If it asks for a computer \
+         action, pick the one command from this list: {ACTIONS:?}. Use open_app \
+         for any program by name, even one not listed here. Use action \"answer\" \
+         for a general knowledge question, definition, explanation, calculation, \
+         advice, greeting, or any question about the screen; put the reply in \
+         query as one short, direct spoken sentence, plain text with no \
+         markdown, at most 70 characters. Use the screen context when the \
+         question is about it. Do not use \"answer\" when the app can perform the request itself. \
+         Use \"none\" only for an empty or unintelligible fragment. Reply with \
+         exactly one JSON object and nothing else: {{\"action\": <label>, \
+         \"query\": <string or null>, \"confidence\": <number 0 to 1>}}. Fill \
+         query like this for commands: volume_set takes just the number; \
+         search_web and search_images take the words to look up; play_music takes \
+         the song or artist; open_app takes the name of the program, as spoken; \
+         open_settings takes the page they named; weather takes the day the \
+         phrase names (today, tomorrow, day after tomorrow); type_text takes the \
+         literal words to type into whatever is focused; every other command \
+         label uses null. When the phrase asks for two things in a row (open \
+         something, then type or search), put the second step as an object in a \
+         \"then\" array. When the phrase names an app to work inside (\"in notepad \
+         write hello\"), the app comes first: open_app, then the typing or search \
+         as the second step."
     )
 }
 
@@ -620,6 +635,37 @@ fn parse_decision(text: &str) -> Option<Decision> {
     let end = text[start..].find('}')? + start;
     let d: Decision = serde_json::from_str(&text[start..=end]).ok()?;
     (ACTIONS.contains(&d.action.as_str())).then_some(d)
+}
+
+/// A model reply -> decision. The schema asks for JSON, but a general question
+/// can still come back as plain prose; accept that as an `answer` rather than
+/// dropping a useful reply. Malformed/foreign JSON is still rejected so a bad
+/// command cannot masquerade as something to say.
+fn parse_reply(text: &str) -> Option<Decision> {
+    if let Some(d) = parse_decision(text) {
+        return Some(d);
+    }
+    let t = text.trim();
+    if t.is_empty() || t.starts_with('{') || t.starts_with('[') || t.contains("\"action\"") {
+        return None;
+    }
+    let mut clean = t.trim_matches(|c| c == '"' || c == ' ' || c == '\n' || c == '\r');
+    for prefix in ["Answer:", "answer:"] {
+        if let Some(rest) = clean.strip_prefix(prefix) {
+            clean = rest.trim();
+        }
+    }
+    if clean.is_empty() || clean.chars().count() > 600 {
+        return None;
+    }
+    Some(Decision {
+        action: "answer".into(),
+        door: None,
+        room: None,
+        query: Some(clean.to_string()),
+        confidence: 0.5,
+        then: None,
+    })
 }
 
 /// `ARC_VLM_DIR` (gguf + mmproj) else beside the exe else the dev copy;
@@ -783,6 +829,26 @@ mod tests {
     fn parse_rejects_foreign_labels() {
         assert!(parse_decision("{\"action\": \"launch_missiles\"}").is_none());
         assert!(parse_decision("no json here").is_none());
+    }
+
+    #[test]
+    fn json_answer_rides_in_query() {
+        let d = parse_reply(
+            "{\"action\": \"answer\", \"query\": \"Paris is the capital of France.\", \"confidence\": 0.98}",
+        )
+        .expect("answer decision");
+        assert_eq!(d.action, "answer");
+        assert_eq!(d.query.as_deref(), Some("Paris is the capital of France."));
+        let _ = d.confidence;
+    }
+
+    #[test]
+    fn plain_prose_answer_is_accepted_but_bad_json_is_not() {
+        let d = parse_reply("Answer: Paris is the capital of France.").expect("prose answer");
+        assert_eq!(d.action, "answer");
+        assert_eq!(d.query.as_deref(), Some("Paris is the capital of France."));
+        assert!(parse_reply("{\"action\": \"launch_missiles\"}").is_none());
+        assert!(parse_reply("[not a decision]").is_none());
     }
 
     #[test]
