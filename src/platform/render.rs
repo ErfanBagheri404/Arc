@@ -810,7 +810,14 @@ impl Renderer {
         }
         let dbg_w0 = std::time::Instant::now();
         if std::env::var("ARC_DBG_EMPTY").is_err() {
-            frame.scene.walk(&mut |node| self.draw_node(&target, node));
+            // Walk only the top-level nodes here: `draw_node` recurses into
+            // Group and Clip children itself (the latter under its clip).
+            // `Scene::walk` also descends, which painted every nested child a
+            // second time unclipped — e.g. a clipped gauge filled the whole
+            // body.
+            for node in &frame.scene.nodes {
+                self.draw_node(&target, node);
+            }
         }
         DBG_WALK_US.store(
             dbg_w0.elapsed().as_micros() as usize,
@@ -862,7 +869,10 @@ impl Renderer {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let class = match node {
-            Node::RoundRect { .. } | Node::Bar { .. } | Node::EdgeGradient { .. } => 1,
+            Node::RoundRect { .. }
+            | Node::RoundRectStroke { .. }
+            | Node::Bar { .. }
+            | Node::EdgeGradient { .. } => 1,
             Node::GradientFill { .. } => 1,
             Node::Text { .. } => 2,
             Node::Image { .. } => 4,
@@ -879,6 +889,12 @@ impl Renderer {
             Node::RoundRect { rect, radii, fill } => {
                 self.fill_squircle(target, *rect, *radii, *fill)
             }
+            Node::RoundRectStroke {
+                rect,
+                radii,
+                color,
+                thickness,
+            } => self.fill_squircle_ring(target, *rect, *radii, *color, *thickness),
             Node::EdgeGradient {
                 rect,
                 radii,
@@ -1165,6 +1181,30 @@ impl Renderer {
             }
             self.cache_geometry(key, &path);
             path
+        };
+        unsafe { target.FillGeometry(&path, &brush, None) };
+    }
+
+    /// Paint a solid rounded outline hugging the silhouette, as a crisp band
+    /// inside the edge. Unlike a centered stroke, the inner contour keeps the
+    /// corner radius, so small arcs do not square off under the line width.
+    fn fill_squircle_ring(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        rect: Rect,
+        radii: CornerRadii,
+        color: Rgba,
+        thickness: f32,
+    ) {
+        if color.a <= 0.0 || thickness <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let width = thickness.min(rect.w * 0.5).min(rect.h * 0.5);
+        let Some(brush) = self.brush(target, color) else {
+            return;
+        };
+        let Some(path) = self.squircle_band_geometry(rect, radii, 0.0, width) else {
+            return;
         };
         unsafe { target.FillGeometry(&path, &brush, None) };
     }

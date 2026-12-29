@@ -105,6 +105,15 @@ pub enum Node {
         radii: CornerRadii,
         fill: Rgba,
     },
+    /// Rounded outline drawn as a band inside `rect`'s edge. Follows the same
+    /// per-corner squircle radii as a filled RoundRect instead of squaring off
+    /// corners with four rectangular bars.
+    RoundRectStroke {
+        rect: Rect,
+        radii: CornerRadii,
+        color: Rgba,
+        thickness: f32,
+    },
     /// Rounded band filled with a hue-cycling linear gradient. Used for the
     /// listening pill's edge aura; `thickness` is the rim width and the
     /// renderer adds a soft inward halo, while `angle` rotates the gradient
@@ -208,6 +217,7 @@ impl Node {
     pub fn rect(&self) -> Rect {
         match self {
             Node::RoundRect { rect, .. }
+            | Node::RoundRectStroke { rect, .. }
             | Node::EdgeGradient { rect, .. }
             | Node::GradientFill { rect, .. }
             | Node::Text { rect, .. }
@@ -244,6 +254,7 @@ impl Node {
     fn translate_self(&mut self, dx: f32, dy: f32) {
         let (x, y) = match self {
             Node::RoundRect { rect, .. }
+            | Node::RoundRectStroke { rect, .. }
             | Node::EdgeGradient { rect, .. }
             | Node::Text { rect, .. }
             | Node::Image { rect, .. }
@@ -259,6 +270,7 @@ impl Node {
         let new = Rect::new(x + dx, y + dy, self.rect().w, self.rect().h);
         match self {
             Node::RoundRect { rect, .. }
+            | Node::RoundRectStroke { rect, .. }
             | Node::EdgeGradient { rect, .. }
             | Node::Text { rect, .. }
             | Node::Image { rect, .. }

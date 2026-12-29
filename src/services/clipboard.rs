@@ -8,10 +8,10 @@
 //! render loop behind another app's large paste. The 400 ms sleep stays as the
 //! fallback cadence; a message just cuts it short.
 //!
-//! Images are listed by label (`Image 1920 × 1080`) with no thumbnail and no
-//! stored pixels: `CF_DIB` would need a DIB→WIC path, and the entry exists so a
-//! copy is not silently missing from the history. Clicking one restores
-//! nothing — the pixels were never kept.
+//! Images are listed by label (`Image 1920 × 1080`). Their `CF_DIB` copy is
+//! decoded into a small JPEG preview beside the history file, so the detail
+//! window can show a local thumbnail without keeping the full bitmap. Restore
+//! is still text-only; the preview is display data, not a re-copyable image.
 //!
 //! CUT: `CF_HDROP` file entries — shell PIDL parsing, and a file copy is not
 //! the text-plus-image surface this tab promises.
@@ -47,6 +47,15 @@ pub const IMAGE_KIND: char = 'I';
 /// Leading-cell kind for an image entry. Persisted, so `is_image` needs no
 /// extra field and old files (kind `e`) still load.
 
+/// Live history handles, published by [`Clipboard::start`] so a tool worker
+/// can record a user-triggered copy without waiting for the sequence poller.
+struct Recorder {
+    entries: Arc<Mutex<Vec<Entry>>>,
+    enabled: Arc<Mutex<bool>>,
+}
+
+static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
+
 /// One captured clipboard entry.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
@@ -56,6 +65,11 @@ pub struct Entry {
     pub at: u64,
     /// Single-character preview for the panel's leading cell.
     pub kind: char,
+    /// Full path of the executable that owned the foreground window when this
+    /// copy arrived. Empty for entries recorded before attribution existed or
+    /// when the foreground process could not be queried.
+    #[serde(default)]
+    pub source: String,
 }
 
 impl Entry {
@@ -70,6 +84,281 @@ impl Entry {
     pub fn preview(&self, max_chars: usize) -> String {
         preview(&self.text, max_chars)
     }
+}
+
+/// Decode the clipboard's `CF_DIB` payload into a screenshot [`Frame`], then
+/// reuse the screenshot pipeline's JPEG preview encoder for the history row.
+/// Returns the row label and an optional small preview; a mystery or
+/// unsupported DIB still produces the label so the copy is never dropped.
+fn image_snapshot() -> Option<(String, Option<Vec<u8>>)> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    fn available(fmt: u32) -> bool {
+        unsafe { IsClipboardFormatAvailable(fmt).is_ok() }
+    }
+    if !available(CF_DIB) && !available(CF_BITMAP) {
+        return None;
+    }
+    if !available(CF_DIB) {
+        return Some(("Image copied".to_string(), None));
+    }
+    // SAFETY: every exit closes the clipboard; the handle stays owned by the
+    // clipboard, so it is locked for reading only and never freed here.
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let out = (|| {
+            let handle = GetClipboardData(CF_DIB).ok()?;
+            let lock = GlobalLock(HGLOBAL(handle.0));
+            if lock.is_null() {
+                return None;
+            }
+            let len = GlobalSize(HGLOBAL(handle.0));
+            let dib = if len >= 40 && len <= 128 * 1024 * 1024 {
+                Some(std::slice::from_raw_parts(lock as *const u8, len).to_vec())
+            } else {
+                None
+            };
+            let p = lock as *const u8;
+            let w = (*(p.add(4) as *const i32)).unsigned_abs();
+            let h = (*(p.add(8) as *const i32)).unsigned_abs();
+            let _ = GlobalUnlock(HGLOBAL(handle.0));
+            let label = image_label_for(w, h);
+            let preview = dib
+                .and_then(|b| dib_to_frame(&b))
+                .and_then(|f| f.encode_jpeg(640, 88));
+            Some((label, preview))
+        })();
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+/// Turn a packed DIB (BITMAPINFOHEADER + optional palette + pixels) into the
+/// same top-down BGRA [`Frame`] the screen-capture path produces. Supports
+/// uncompressed 24/32-bit DIBs and the 32-bit BI_BITFIELDS DIB that GDI+ /
+/// .NET clipboard images use (masks either in a V4/V5 header or directly
+/// after a 40-byte header); other layouts simply return `None` (label only).
+fn dib_to_frame(dib: &[u8]) -> Option<crate::services::tools::capture::Frame> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let u32_at = |o: usize| u32::from_le_bytes([dib[o], dib[o + 1], dib[o + 2], dib[o + 3]]);
+    let i32_at = |o: usize| i32::from_le_bytes([dib[o], dib[o + 1], dib[o + 2], dib[o + 3]]);
+    let header = u32_at(0) as usize;
+    let w = i32_at(4);
+    let h = i32_at(8);
+    let bpp = u16::from_le_bytes([dib[14], dib[15]]);
+    let compression = u32_at(16);
+    if header < 40 || header > dib.len() || w <= 0 || h == 0 {
+        return None;
+    }
+    let rows = h.unsigned_abs() as usize;
+    if (w as usize) > 8192 || rows > 8192 || (w as usize).saturating_mul(rows) > 32_000_000 {
+        return None;
+    }
+    let bitfields = compression == 3 || compression == 6;
+    if !(compression == 0 || bitfields) || (bpp != 24 && bpp != 32) {
+        return None;
+    }
+    let clr_used = u32_at(32) as usize;
+    let palette = if bpp <= 8 {
+        clr_used.max(1usize << bpp)
+    } else {
+        clr_used
+    };
+    // With a 40-byte BITMAPINFOHEADER and BI_BITFIELDS, the channel masks
+    // sit between the header and the pixels (12 bytes for BI_BITFIELDS,
+    // 16 for BI_ALPHABITFIELDS); V4/V5 headers embed them at offset 40.
+    let masks_in_header = header >= 52;
+    let masks_extra = if bitfields && !masks_in_header {
+        if compression == 6 {
+            16
+        } else {
+            12
+        }
+    } else {
+        0
+    };
+    let offset = header
+        .checked_add(masks_extra)?
+        .checked_add(palette.checked_mul(4)?)?;
+    let stride = ((w as usize * bpp as usize + 31) / 32) * 4;
+    let end = offset.checked_add(stride.checked_mul(rows)?)?;
+    if end > dib.len() {
+        return None;
+    }
+    let (rmask, gmask, bmask) = if bitfields {
+        let mbase = if masks_in_header { 40 } else { header };
+        if mbase + 12 > dib.len() {
+            return None;
+        }
+        (u32_at(mbase), u32_at(mbase + 4), u32_at(mbase + 8))
+    } else if bpp == 32 {
+        (0x00ff_0000, 0x0000_ff00, 0x0000_00ff)
+    } else {
+        (0, 0, 0)
+    };
+    if bitfields && (rmask == 0 || gmask == 0 || bmask == 0) {
+        return None;
+    }
+    let channel = |px: u32, mask: u32| -> u8 {
+        let shift = mask.trailing_zeros();
+        let max = (mask >> shift) as u64;
+        if max == 0 {
+            return 0;
+        }
+        let v = ((px & mask) >> shift) as u64;
+        ((v * 255 + max / 2) / max) as u8
+    };
+    let mut bgra = Vec::with_capacity((w as usize) * rows * 4);
+    for y in 0..rows {
+        let src_y = if h > 0 { rows - 1 - y } else { y };
+        let row = &dib[offset + src_y * stride..offset + src_y * stride + stride];
+        if bitfields {
+            if bpp == 32 {
+                for px in row[..w as usize * 4].chunks_exact(4) {
+                    let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    bgra.extend_from_slice(&[
+                        channel(v, bmask),
+                        channel(v, gmask),
+                        channel(v, rmask),
+                        255,
+                    ]);
+                }
+            } else {
+                for px in row[..w as usize * 3].chunks_exact(3) {
+                    let v = px[0] as u32 | (px[1] as u32) << 8 | (px[2] as u32) << 16;
+                    bgra.extend_from_slice(&[
+                        channel(v, bmask),
+                        channel(v, gmask),
+                        channel(v, rmask),
+                        255,
+                    ]);
+                }
+            }
+        } else if bpp == 32 {
+            for px in row[..w as usize * 4].chunks_exact(4) {
+                bgra.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        } else {
+            for px in row[..w as usize * 3].chunks_exact(3) {
+                bgra.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+    }
+    Some(crate::services::tools::capture::Frame {
+        x: 0,
+        y: 0,
+        w: w as usize,
+        h: rows,
+        bgra,
+    })
+}
+
+/// Directory holding clipboard preview thumbnails. Files are named by the
+/// entry timestamp and cleaned up with the history they belong to.
+fn preview_dir() -> std::path::PathBuf {
+    super::settings::app_dir().join("clip_previews")
+}
+
+fn preview_path(at: u64) -> std::path::PathBuf {
+    preview_dir().join(format!("{at}.jpg"))
+}
+
+fn save_preview(at: u64, jpeg: &[u8]) -> bool {
+    let dir = preview_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let ok = std::fs::write(preview_path(at), jpeg).is_ok();
+    if ok {
+        // Drop a cached miss from an earlier lookup so the next paint resolves
+        // the freshly written file.
+        if let Ok(mut cache) = preview_cache().lock() {
+            cache.remove(&at);
+        }
+    }
+    ok
+}
+
+/// Drop a preview when its history entry is removed.
+fn delete_preview(at: u64) {
+    let _ = std::fs::remove_file(preview_path(at));
+    if let Ok(mut cache) = preview_cache().lock() {
+        cache.remove(&at);
+    }
+}
+
+/// Forget every preview (clear history / consent off).
+fn clear_previews() {
+    let _ = std::fs::remove_dir_all(preview_dir());
+    if let Ok(mut cache) = preview_cache().lock() {
+        cache.clear();
+    }
+}
+
+/// Keep only preview files whose entry timestamp is still in the history.
+fn retain_previews(entries: &[Entry]) {
+    let Ok(dir) = std::fs::read_dir(preview_dir()) else {
+        return;
+    };
+    let keep: std::collections::HashSet<String> = entries
+        .iter()
+        .filter(|e| e.is_image())
+        .map(|e| format!("{}.jpg", e.at))
+        .collect();
+    for item in dir.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if !keep.contains(&name) {
+            let _ = std::fs::remove_file(item.path());
+        }
+    }
+    if let Ok(mut cache) = preview_cache().lock() {
+        cache.retain(|at, _| entries.iter().any(|e| e.at == *at && e.is_image()));
+    }
+}
+
+/// Handle for an image entry's saved preview, if one exists. The bytes are
+/// interned once and cached so paint frames do not re-read or re-hash the file;
+/// missing previews are cached as a zero sentinel so old entries without one
+/// do not hit the filesystem every paint.
+pub fn preview_handle(at: u64) -> Option<u64> {
+    if let Ok(cache) = preview_cache().lock() {
+        if let Some(&h) = cache.get(&at) {
+            return if h == 0 { None } else { Some(h) };
+        }
+    }
+    let bytes = match std::fs::read(preview_path(at)) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            if let Ok(mut cache) = preview_cache().lock() {
+                cache.insert(at, 0);
+            }
+            return None;
+        }
+    };
+    let handle = crate::core::imagedb::intern(&bytes);
+    if handle.0 == 0 {
+        if let Ok(mut cache) = preview_cache().lock() {
+            cache.insert(at, 0);
+        }
+        return None;
+    }
+    if let Ok(mut cache) = preview_cache().lock() {
+        cache.insert(at, handle.0);
+    }
+    Some(handle.0)
+}
+
+static PREVIEW_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
+    std::sync::OnceLock::new();
+
+fn preview_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, u64>> {
+    PREVIEW_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// Label for a non-text clipboard: `Image 1920 × 1080`, or `Image copied`
@@ -175,6 +464,11 @@ impl From<toml::Table> for Store {
                             .and_then(|k| k.as_str())
                             .and_then(|k| k.chars().next())
                             .unwrap_or('e'),
+                        source: e
+                            .get("source")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
                     })
                 })
                 .collect(),
@@ -206,16 +500,36 @@ impl Clipboard {
     /// disabling really forgets.
     pub fn start() -> Self {
         let mut store = load();
-        if !store.enabled && !store.entries.is_empty() {
-            store.entries.clear();
-            let _ = save(&store);
+        if !store.enabled {
+            if !store.entries.is_empty() {
+                store.entries.clear();
+                let _ = save(&store);
+            }
+            clear_previews();
         }
         let entries = store.entries;
         let enabled = store.enabled;
+        // Warm the icon cache for persisted sources right away: extraction is
+        // asynchronous, so cards painted before the worker finishes simply
+        // use the generic glyph until the wake redraw picks up the icon.
+        let sources: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            entries
+                .iter()
+                .filter(|e| !e.source.is_empty() && seen.insert(e.source.clone()))
+                .map(|e| e.source.clone())
+                .collect()
+        };
 
         let shared = Arc::new(Mutex::new(entries));
         let flag = Arc::new(Mutex::new(enabled));
         let copies = Arc::new(AtomicU64::new(0));
+        if let Ok(mut slot) = RECORDER.lock() {
+            *slot = Some(Recorder {
+                entries: shared.clone(),
+                enabled: flag.clone(),
+            });
+        }
 
         let worker_entries = shared.clone();
         let worker_flag = flag.clone();
@@ -226,6 +540,9 @@ impl Clipboard {
             .name("arc-clipboard".into())
             .spawn(move || run(worker_entries, worker_flag, worker_copies, worker_wake))
             .ok();
+        for source in sources {
+            let _ = app_icon(&source);
+        }
 
         Self {
             shared,
@@ -272,6 +589,7 @@ impl Clipboard {
         if let Ok(mut e) = self.shared.lock() {
             e.clear();
         }
+        clear_previews();
         let _ = save(&Store {
             enabled: on,
             entries: Vec::new(),
@@ -284,6 +602,7 @@ impl Clipboard {
         if let Ok(mut e) = self.shared.lock() {
             e.clear();
         }
+        clear_previews();
         let _ = save(&Store {
             enabled: self.enabled(),
             entries: Vec::new(),
@@ -292,15 +611,39 @@ impl Clipboard {
 
     /// Drop one entry from the history and persist.
     pub fn remove(&self, index: usize) {
+        let mut removed: Option<u64> = None;
         if let Ok(mut e) = self.shared.lock() {
             if index < e.len() {
-                e.remove(index);
+                removed = Some(e.remove(index).at);
             }
             let _ = save(&Store {
                 enabled: self.enabled(),
                 entries: e.clone(),
             });
         }
+        if let Some(at) = removed {
+            delete_preview(at);
+        }
+    }
+
+    /// Rewrite the text of the entry with timestamp `at` and persist. Used by
+    /// the colour detail window's inline hex editor; the system clipboard is
+    /// left alone. Returns whether an entry was found and updated.
+    pub fn update_text(&self, at: u64, text: &str) -> bool {
+        let mut updated = false;
+        if let Ok(mut e) = self.shared.lock() {
+            if let Some(entry) = e.iter_mut().find(|x| x.at == at && !x.is_image()) {
+                entry.text = text.to_string();
+                updated = true;
+            }
+            if updated {
+                let _ = save(&Store {
+                    enabled: self.enabled(),
+                    entries: e.clone(),
+                });
+            }
+        }
+        updated
     }
 
     /// Put `entry`'s text back on the clipboard.
@@ -367,13 +710,13 @@ fn run(
         // than blocking the worker on a global lock.
         // Text first; anything else that is an image becomes a label entry so
         // a screenshot copy still shows up instead of vanishing.
-        let (text, kind) = match read_text() {
+        let (text, kind, preview) = match read_text() {
             Some(t) => {
                 let kind = kind_of(t.trim());
-                (t, kind)
+                (t, kind, None)
             }
-            None => match image_label() {
-                Some(label) => (label, IMAGE_KIND),
+            None => match image_snapshot() {
+                Some((label, preview)) => (label, IMAGE_KIND, preview),
                 None => continue,
             },
         };
@@ -381,29 +724,63 @@ fn run(
         if text.is_empty() || text.len() > MAX_BYTES {
             continue;
         }
+        // Image entries own a preview file named by `at`; bump the timestamp
+        // on a same-second collision so two screenshots never overwrite each
+        // other's thumbnail.
+        let mut at = unix_now();
+        if kind == IMAGE_KIND && preview.is_some() {
+            while preview_path(at).exists() {
+                at = at.saturating_add(1);
+            }
+        }
         let entry = Entry {
             text: text.to_string(),
-            at: unix_now(),
+            at,
             kind,
+            source: foreground_source(),
         };
+        let source = entry.source.clone();
         let mut store_entries = match entries.lock() {
             Ok(e) => e,
             Err(_) => return,
         };
-        // Copying the same thing twice is not history. An image row is a label
-        // only, so two screenshots of one size collapsing into one row loses
-        // nothing.
-        if store_entries.first().map(|e| e.text.as_str()) == Some(entry.text.as_str()) {
+        // Copying the same text twice is not history. Images compare their
+        // previews, so two screenshots of the same size are not mistaken for
+        // duplicates just because their label matches.
+        let duplicate = store_entries.first().is_some_and(|first| {
+            if first.text != entry.text {
+                return false;
+            }
+            if kind == IMAGE_KIND {
+                match (&preview, preview_path(first.at).exists()) {
+                    (Some(new), true) => std::fs::read(preview_path(first.at))
+                        .map(|old| old == *new)
+                        .unwrap_or(false),
+                    (None, false) => true,
+                    _ => false,
+                }
+            } else {
+                true
+            }
+        });
+        if duplicate {
             continue;
+        }
+        if let Some(bytes) = preview.as_deref() {
+            let _ = save_preview(entry.at, bytes);
         }
         store_entries.insert(0, entry);
         store_entries.truncate(MAX_ENTRIES);
         let snapshot = store_entries.clone();
         drop(store_entries);
+        retain_previews(&snapshot);
         let _ = save(&Store {
             enabled: true,
             entries: snapshot,
         });
+        // Pull the shell icon off the UI thread while the program is still
+        // fresh in the shell's icon cache; the next paint finds it cached.
+        let _ = app_icon(&source);
     }
 }
 
@@ -466,10 +843,71 @@ fn read_text() -> Option<String> {
     }
 }
 
+/// Copy text for a tool action and record it in history right away.
+///
+/// The clipboard poller would normally pick this up, but tool workers run
+/// outside the UI thread; recording here makes the copy show up in the
+/// Clipboard tab without waiting for a tick (and without depending on it).
+/// History consent is still respected: with capture off nothing is stored.
+pub fn copy_text(text: &str) -> bool {
+    let ok = set_text(text);
+    if ok {
+        record_text(text);
+    }
+    ok
+}
+
+/// Record `text` at the top of the live history if capture is enabled.
+///
+/// Does not touch the system clipboard. Returns whether capture is on and the
+/// entry is (or already was) the newest row.
+pub fn record_text(text: &str) -> bool {
+    let (entries, enabled) = match RECORDER.lock() {
+        Ok(slot) => match slot.as_ref() {
+            Some(r) => (r.entries.clone(), r.enabled.clone()),
+            None => return false,
+        },
+        Err(_) => return false,
+    };
+    let on = enabled.lock().map(|b| *b).unwrap_or(false);
+    if !on {
+        return false;
+    }
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_BYTES {
+        return false;
+    }
+    let entry = Entry {
+        text: text.to_string(),
+        at: unix_now(),
+        kind: kind_of(text),
+        source: foreground_source(),
+    };
+    let source = entry.source.clone();
+    let mut store_entries = match entries.lock() {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    // Same dedupe as the poller: copying the newest item again is not a row.
+    if store_entries.first().map(|e| e.text.as_str()) == Some(text) {
+        return true;
+    }
+    store_entries.insert(0, entry);
+    store_entries.truncate(MAX_ENTRIES);
+    let snapshot = store_entries.clone();
+    drop(store_entries);
+    let _ = save(&Store {
+        enabled: true,
+        entries: snapshot,
+    });
+    let _ = app_icon(&source);
+    true
+}
+
 /// Write text to the clipboard as `CF_UNICODETEXT`. The buffer is allocated
 /// moveable and handed to the clipboard, which owns it after a successful
 /// `SetClipboardData`.
-fn set_text(text: &str) -> bool {
+pub fn set_text(text: &str) -> bool {
     use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -518,6 +956,163 @@ fn unix_now() -> u64 {
     ticks / 10_000_000
 }
 
+/// Full path of the executable owning the foreground window, or empty when
+/// Windows will not say (no foreground window, access denied, protected
+/// process). Called off the UI thread on each clipboard change.
+pub fn foreground_source() -> String {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return String::new();
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return String::new();
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(process);
+        if !ok || len == 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+/// Executable paths whose app icon has already been resolved. The value is
+/// the interned image handle (0 = the file had no icon); keeping failures
+/// cached stops every repaint from re-querying a path that will never resolve.
+fn icon_cache() -> &'static Mutex<std::collections::HashMap<String, u64>> {
+    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<String, u64>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Paths with an icon extraction already in flight on a worker thread.
+fn icon_loading() -> &'static Mutex<std::collections::HashSet<String>> {
+    static LOADING: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    LOADING.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Interned handle of the app icon for `source`. The first call starts a
+/// short-lived worker to extract the executable's icon and returns `None`;
+/// once it finishes the handle is cached and the overlay is woken to repaint.
+/// UI paint code must never touch icon extraction or WIC directly.
+pub fn app_icon(source: &str) -> Option<u64> {
+    if source.is_empty() {
+        return None;
+    }
+    if let Ok(cache) = icon_cache().lock() {
+        if let Some(&handle) = cache.get(source) {
+            return (handle != 0).then_some(handle);
+        }
+    }
+    {
+        let Ok(mut loading) = icon_loading().lock() else {
+            return None;
+        };
+        if !loading.insert(source.to_string()) {
+            return None;
+        }
+    }
+    let owned = source.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("arc-app-icon".to_string())
+        .spawn(move || {
+            let handle = crate::platform::appicon::png_bytes(&owned)
+                .map(|png| crate::core::imagedb::intern(&png).0)
+                .unwrap_or(0);
+            if let Ok(mut cache) = icon_cache().lock() {
+                cache.insert(owned.clone(), handle);
+            }
+            if let Ok(mut loading) = icon_loading().lock() {
+                loading.remove(&owned);
+            }
+            crate::platform::window::wake();
+        });
+    if spawned.is_err() {
+        if let Ok(mut loading) = icon_loading().lock() {
+            loading.remove(source);
+        }
+    }
+    None
+}
+
+/// Friendly program name for `source`'s executable, for the preview header.
+/// Known apps get their real marketing name; everything else gets its file
+/// stem with spaces inserted before interior capitals ("Code" stays "Code",
+/// "WindowsTerminal" becomes "Windows Terminal").
+pub fn source_label(source: &str) -> String {
+    if source.is_empty() {
+        return String::new();
+    }
+    let file = source.rsplit(['\\', '/']).next().unwrap_or(source);
+    let stem = if file.len() > 4 && file[file.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &file[..file.len() - 4]
+    } else {
+        file
+    };
+    let known = match stem.to_ascii_lowercase().as_str() {
+        "chrome" => Some("Google Chrome"),
+        "msedge" => Some("Microsoft Edge"),
+        "firefox" => Some("Firefox"),
+        "brave" => Some("Brave"),
+        "opera" => Some("Opera"),
+        "code" => Some("Visual Studio Code"),
+        "cursor" => Some("Cursor"),
+        "explorer" => Some("File Explorer"),
+        "notepad" => Some("Notepad"),
+        "windowsterminal" => Some("Windows Terminal"),
+        "powershell" | "pwsh" => Some("PowerShell"),
+        "cmd" => Some("Command Prompt"),
+        "telegram" => Some("Telegram"),
+        "discord" => Some("Discord"),
+        "whatsapp" => Some("WhatsApp"),
+        "slack" => Some("Slack"),
+        "spotify" => Some("Spotify"),
+        "steam" => Some("Steam"),
+        "obs64" => Some("OBS Studio"),
+        "winword" => Some("Microsoft Word"),
+        "excel" => Some("Microsoft Excel"),
+        "powerpnt" => Some("Microsoft PowerPoint"),
+        "acrobat" | "acrord32" => Some("Adobe Acrobat"),
+        "photoshop" => Some("Adobe Photoshop"),
+        "figma" => Some("Figma"),
+        _ => None,
+    };
+    if let Some(name) = known {
+        return name.to_string();
+    }
+    let mut out = String::new();
+    for (i, c) in stem.chars().enumerate() {
+        if i > 0 && c.is_uppercase() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn load() -> Store {
     super::settings::load().into()
 }
@@ -535,7 +1130,9 @@ fn to_table(store: &Store) -> toml::Table {
             row.insert("text".into(), toml::Value::String(e.text.clone()));
             row.insert("at".into(), toml::Value::Integer(e.at as i64));
             row.insert("kind".into(), toml::Value::String(e.kind.to_string()));
-            row.insert("kind".into(), toml::Value::String(e.kind.to_string()));
+            if !e.source.is_empty() {
+                row.insert("source".into(), toml::Value::String(e.source.clone()));
+            }
             toml::Value::Table(row)
         })
         .collect();
@@ -631,6 +1228,7 @@ mod tests {
             text: text.to_string(),
             at: 0,
             kind: kind_of(text),
+            source: String::new(),
         }
     }
 
@@ -641,6 +1239,15 @@ mod tests {
         let long = entry(&"x".repeat(50)).preview(10);
         assert_eq!(long.chars().count(), 10);
         assert!(!long.contains('…'), "no ellipsis ever");
+    }
+
+    #[test]
+    fn source_label_prefers_real_app_names_and_splits_generic_stems() {
+        assert_eq!(source_label("C:\\Apps\\Telegram.exe"), "Telegram");
+        assert_eq!(source_label("C:\\x\\code.EXE"), "Visual Studio Code");
+        assert_eq!(source_label("C:\\x\\MyCoolTool.exe"), "My Cool Tool");
+        assert_eq!(source_label("C:\\x\\Code.exe"), "Visual Studio Code");
+        assert_eq!(source_label(""), "");
     }
 
     #[test]
@@ -686,6 +1293,18 @@ mod tests {
         assert_eq!(texts, ["newest", "older"]);
         assert_eq!(reloaded.entries[0].at, 7);
         assert_eq!(reloaded.entries[1].at, 3);
+
+        let with_source = Store {
+            enabled: true,
+            entries: vec![Entry {
+                at: 9,
+                source: "C:\\Apps\\Telegram.exe".into(),
+                ..entry("attributed")
+            }],
+        };
+        let back = Store::from(to_table(&with_source));
+        assert_eq!(back.entries[0].source, "C:\\Apps\\Telegram.exe");
+        assert_eq!(back.entries[0].text, "attributed");
 
         let off = Store::from(to_table(&Store {
             enabled: false,
@@ -757,5 +1376,74 @@ mod tests {
         // must never come back empty.
         assert_eq!(image_label_for(640, 360), "Image 640 × 360");
         assert_eq!(image_label_for(0, 0), "Image copied");
+    }
+
+    #[test]
+    fn dib_to_frame_reads_bottom_up_bgra_and_top_down_24bit() {
+        let mut d = vec![0u8; 40 + 16];
+        d[0..4].copy_from_slice(&40u32.to_le_bytes());
+        d[4..8].copy_from_slice(&2i32.to_le_bytes());
+        d[8..12].copy_from_slice(&2i32.to_le_bytes());
+        d[12..14].copy_from_slice(&1u16.to_le_bytes());
+        d[14..16].copy_from_slice(&32u16.to_le_bytes());
+        // bottom-up rows: bottom (red, green), top (blue, white)
+        d[40..48].copy_from_slice(&[0, 0, 255, 0, 0, 255, 0, 0]);
+        d[48..56].copy_from_slice(&[255, 0, 0, 0, 255, 255, 255, 0]);
+        let f = super::dib_to_frame(&d).expect("32-bit DIB decodes");
+        assert_eq!((f.w, f.h), (2, 2));
+        assert_eq!(&f.bgra[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&f.bgra[8..12], &[0, 0, 255, 255]);
+
+        // top-down 24-bit 2x1, stride padded from 6 to 8 bytes
+        let mut d = vec![0u8; 40 + 8];
+        d[0..4].copy_from_slice(&40u32.to_le_bytes());
+        d[4..8].copy_from_slice(&2i32.to_le_bytes());
+        d[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        d[12..14].copy_from_slice(&1u16.to_le_bytes());
+        d[14..16].copy_from_slice(&24u16.to_le_bytes());
+        d[40..46].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        let f = super::dib_to_frame(&d).expect("24-bit DIB decodes");
+        assert_eq!((f.w, f.h), (2, 1));
+        assert_eq!(&f.bgra[0..4], &[1, 2, 3, 255]);
+        assert_eq!(&f.bgra[4..8], &[4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn dib_to_frame_reads_bitfields_masks_after_a_40_byte_header() {
+        // The shape GDI+/.NET places on the clipboard: 32 bpp, BI_BITFIELDS,
+        // RGB masks packed between the 40-byte header and the pixels.
+        let mut d = vec![0u8; 40 + 12 + 8];
+        d[0..4].copy_from_slice(&40u32.to_le_bytes());
+        d[4..8].copy_from_slice(&2i32.to_le_bytes());
+        d[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        d[12..14].copy_from_slice(&1u16.to_le_bytes());
+        d[14..16].copy_from_slice(&32u16.to_le_bytes());
+        d[16..20].copy_from_slice(&3u32.to_le_bytes());
+        d[40..44].copy_from_slice(&0x00ff_0000u32.to_le_bytes());
+        d[44..48].copy_from_slice(&0x0000_ff00u32.to_le_bytes());
+        d[48..52].copy_from_slice(&0x0000_00ffu32.to_le_bytes());
+        d[52..60].copy_from_slice(&[0x50, 0x8c, 0x14, 0xff, 0x00, 0x00, 0xff, 0x00]);
+        let f = super::dib_to_frame(&d).expect("BI_BITFIELDS DIB decodes");
+        assert_eq!((f.w, f.h), (2, 1));
+        assert_eq!(&f.bgra[0..4], &[0x50, 0x8c, 0x14, 255]);
+        assert_eq!(&f.bgra[4..8], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn saved_image_previews_are_interned_and_removed() {
+        let at = 9_876_543_210u64;
+        let frame = crate::services::tools::capture::Frame {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 2,
+            bgra: vec![200; 4 * 2 * 4],
+        };
+        let jpeg = frame.encode_jpeg(640, 88).expect("frame encodes");
+        assert!(super::save_preview(at, &jpeg));
+        let handle = super::preview_handle(at).expect("preview is readable");
+        assert!(crate::core::imagedb::bytes(crate::core::scene::ImageHandle(handle)).is_some());
+        super::delete_preview(at);
+        assert!(super::preview_handle(at).is_none());
     }
 }

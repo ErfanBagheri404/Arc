@@ -7,6 +7,7 @@
 //!
 //! Both are created against the same HWND: window first, then renderer.
 
+pub mod appicon;
 pub mod crash;
 pub mod dpi;
 pub mod drop;
