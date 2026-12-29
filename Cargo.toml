@@ -56,6 +56,9 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell_Common",
     # UI Automation in the media tests: CUIAutomation against the SMTC window.
     "Win32_UI_Accessibility",
     "Win32_System_ProcessStatus",
@@ -91,6 +94,10 @@ windows = { version = "0.62", features = [
     "Storage_Streams",
     "Win32_System_WinRT",
     "Win32_System_Ole",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_System_SystemServices",
     "Win32_System_SystemServices",
 ] }
@@ -98,6 +105,8 @@ windows = { version = "0.62", features = [
 # `windows` crate does not re-export that type, so it must be a direct dep.
 windows-numerics = "0.3"
 log = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+qrcodegen = "1.8"
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

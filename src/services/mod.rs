@@ -28,6 +28,7 @@ pub mod shelf;
 pub mod stt;
 // pub mod speech; // unwired from the notch loop - see module doc
 pub mod status;
+pub mod tools;
 pub mod tts;
 pub mod usage;
 pub mod vlm;
