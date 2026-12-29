@@ -24,17 +24,14 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_D
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
     GetWindowLongPtrW, IsIconic, IsWindowVisible, LoadIconW, PeekMessageW, RegisterClassExW,
     SetForegroundWindow, SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    GWLP_USERDATA, MSG, PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOW,
-    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GWLP_USERDATA, MSG, PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use super::render::Renderer;
@@ -58,10 +55,18 @@ pub const LOGICAL_H: f32 = 600.0;
 /// Events the app hands to `app` after each pump. Coordinates are logical px.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SettingsEvent {
-    Click { x: f32, y: f32 },
-    Hover { x: f32, y: f32 },
+    Click {
+        x: f32,
+        y: f32,
+    },
+    Hover {
+        x: f32,
+        y: f32,
+    },
     Leave,
-    Scroll { delta: i32 },
+    Scroll {
+        delta: i32,
+    },
     Char(char),
     Focus(bool),
     Resized,
