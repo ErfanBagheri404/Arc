@@ -25,6 +25,7 @@ use crate::ui::layout::{island_radius, openness};
 
 pub mod calendar;
 pub mod clipboard;
+pub mod clipboard_preview;
 pub mod control;
 pub mod layout;
 pub mod listen;
@@ -34,6 +35,7 @@ pub mod shelf;
 pub mod stats;
 pub mod text;
 pub mod timer;
+pub mod tools;
 pub mod usage;
 pub mod water;
 
@@ -45,16 +47,20 @@ pub const APP_TITLE: &str = "Arc";
 
 /// Visible tab labels, in layout order.
 ///
-/// Seven: Color (no screen sampling), the Settings tab is gone (Settings live
-/// in their own top-level window, tray → Settings…), Timer + Calendar are
-/// merged into one tab that
-/// splits its body in two, the Terminal tab is gone, and Clipboard is gone —
-/// copied text lands as a tile on the Shelf instead. The strip never
-/// spends width on a tab the user does not browse, and the two time widgets
-/// get side-by-side columns instead of two stops in the dock. `Home` is the
-/// control center — the panel the island opens on — and sits first.
+/// Eight entries, seven visible: the Stats tab is parked in
+/// [`HIDDEN_TABS`]. The strip never spends width on a tab the user does not
+/// browse. The desktop tools are no longer a tab — they live on the Home
+/// circles and the Clipboard toolbar. `Home` is the control center — the
+/// panel the island opens on — and sits first.
 pub const TABS: [&str; 8] = [
-    "Home", "Media", "Stats", "Time", "Usage", "Shelf", "Water", "Clipboard",
+    "Home",
+    "Media",
+    "Clipboard",
+    "Stats",
+    "Time",
+    "Usage",
+    "Shelf",
+    "Water",
 ];
 
 /// Placeholder content rows. Structure only — no data behind them yet.
@@ -109,12 +115,12 @@ pub const TAB_PAD_OPEN: f32 = TAB_PAD + TAB_SLACK * 0.5;
 pub const TAB_GLYPHS: [&str; 8] = [
     "home",      // Home (control center)
     "note",      // Media
+    "clipboard", // Clipboard
     "chart",     // Stats
     "hourglass", // Time (timer + calendar)
     "bolt",      // Usage
     "tray",      // Shelf
     "drop",      // Water
-    "clipboard", // Clipboard
 ];
 /// Height of one content row.
 pub const ROW_H: f32 = 24.0;
@@ -277,6 +283,13 @@ pub struct ViewState {
     /// Whether the media progress bar uses the album-art accent (Spotify skin)
     /// instead of the default monochrome white. Opt-in via settings.
     pub accent_progress: bool,
+    /// Hide the compact pill's audio spectrum. Stored as the opt-out so the
+    /// default view (and tests) keep drawing it.
+    pub viz_off: bool,
+    /// Hide the Media tab's drifting ambient colour fields.
+    pub ambient_off: bool,
+    /// Arc is registered to launch at Windows sign-in (registry Run key).
+    pub autostart: bool,
     /// True while the island is in the hover (peek) state — the minimized
     /// pill grown into a compact media pill. Drives the peek branch in build.
     pub peek: bool,
@@ -299,6 +312,22 @@ pub struct ViewState {
     pub hover_row: Option<usize>,
     /// Media lyric row under the cursor, if any (`media::lyrics`).
     pub hover_lyric: Option<usize>,
+    /// Continuous lyric-list focus, in line units. The app eases this toward
+    /// the active line so the list scrolls instead of jumping; the drawing and
+    /// hit-testing read the same value.
+    pub lyric_focus: f32,
+    /// Whether the lyric focus has been placed at least once. The first frame
+    /// snaps to the current line instead of scrolling in from line zero.
+    pub lyric_init: bool,
+    /// Seconds since the active lyric last changed. Upcoming lines use it to
+    /// stagger their entrance one after another.
+    pub lyric_age: f32,
+    /// The active lyric the app last observed, so a change can reset `lyric_age`.
+    pub lyric_last: Option<usize>,
+    /// The lyric row whose hover pill is on screen (it outlives the pointer for
+    /// the collapse tween) and its eased expansion, 0..1.
+    pub lyric_hover: Option<usize>,
+    pub lyric_hover_t: f32,
     /// Control-tab control under the cursor, if any. Recomputed from the same
     /// rects the tab draws, so a hover can never light a different control.
     pub hover_ctl: Option<ControlHit>,
@@ -324,9 +353,6 @@ pub struct ViewState {
     /// `art_prev` is `None` at rest; the app owns the spring.
     pub art_prev: Option<u64>,
     pub art_t: f32,
-    /// Cover scale, 0..1: the art grows while a track plays and settles back
-    /// when it pauses. The app owns the spring.
-    pub cover_t: f32,
     /// Tab-swap spring for Media's cover wash, 0..1. The app eases this toward
     /// 1 when Media opens and 0 when it closes, so the gradient joins and
     /// leaves with the tab instead of snapping. 0 everywhere else.
@@ -340,7 +366,7 @@ pub struct ViewState {
     pub accent_prev: Option<crate::core::geom::Rgba>,
     /// Settings-sheet toggle knob positions (pet / clip / accent / dock /
     /// voice), 0..1, stepped from the app's springs each frame.
-    pub knob_t: [f32; 5],
+    pub knob_t: [f32; 8],
     /// Speak answers aloud (mirror of `tts_enabled`) and the equipped voice id
     /// (mirror of `tts_voice`, empty = none).
     pub tts_on: bool,
@@ -390,10 +416,51 @@ pub struct ViewState {
     pub clip_focus_t: f32,
     /// Horizontal chip-row scroll offset in logical px.
     pub clip_chip_scroll: f32,
-    /// Vertical history scroll offset.
+    /// Horizontal history filmstrip scroll offset.
     pub clip_hist_scroll: f32,
+    /// Spring-chased scroll targets for the two clipboard strips. Wheel input
+    /// moves the target and the displayed scroll glides after it on the frame
+    /// clock, matching the deceleration of a native horizontal scroll view.
+    pub clip_chip_target: f32,
+    pub clip_hist_target: f32,
+    /// Scroll velocities in logical px/s, carried through drag releases so a
+    /// flick keeps coasting before the spring settles.
+    pub clip_chip_vel: f32,
+    pub clip_hist_vel: f32,
+    /// Rubber-band displacement past either end of a strip. Added to the
+    /// clamped scroll for drawing and hit testing, then sprung back to zero.
+    pub clip_chip_bounce: f32,
+    pub clip_hist_bounce: f32,
+    pub clip_chip_bounce_vel: f32,
+    pub clip_hist_bounce_vel: f32,
     /// Entrance progress 0..1 of the most recently added custom chip.
     pub clip_chip_anim: f32,
+    /// Sliding selected-chip pill: previous chip id and eased progress 0..1.
+    pub clip_chip_from: Option<usize>,
+    pub clip_chip_sel: f32,
+    /// Eased border alpha 0..1 for the selected and hovered cards.
+    pub clip_card_anim: f32,
+    pub clip_hover_anim: f32,
+    /// The card whose hover visuals are fading out after the pointer moved
+    /// off it (or onto a different card), and the remaining 0..1 opacity.
+    /// Keeping it drawn while this decays is what turns hover-off from an
+    /// instant disappearance into a fade.
+    pub clip_hover_out: Option<usize>,
+    pub clip_hover_out_anim: f32,
+    /// Entry index whose full-copy preview overlay is open (Clipboard tab).
+    pub clip_preview: Option<usize>,
+    /// Eased 0..1 fade/slide-in for the preview overlay.
+    pub clip_preview_anim: f32,
+    /// Inline edit buffer for the detached preview window. Colour entries
+    /// edit a hex value, text-like entries edit their body text. `Some` =
+    /// edit mode, `None` = display mode.
+    pub clip_edit: Option<String>,
+    /// Copy split-button dropdown in the detached preview window.
+    pub clip_menu_open: bool,
+    /// Hovered dropdown row index while `clip_menu_open` is true.
+    pub clip_menu_hover: Option<usize>,
+    /// Eased star-only toggle pill 0..1.
+    pub clip_star_t: f32,
     /// Arrow-selected entry index, hovered entry index, starred entries
     /// (keyed by `Entry.at`) and the star-only filter toggle.
     pub clip_sel: Option<usize>,
@@ -453,12 +520,23 @@ pub struct ViewState {
     /// Per-tile entrance delay in seconds, so a batch cascades instead of
     /// arriving as one block. Zero for tiles that were already there.
     pub shelf_pop_delay: Vec<f32>,
+    /// Per-tile hover springs, matched to `shelf` by path like the entrance
+    /// springs. The app retargets the hovered slot to 1 and the rest to 0, so
+    /// the floating ring eases in and out instead of snapping on/off.
+    pub shelf_hover_anim: Vec<crate::core::anim::Spring>,
     /// Which dock page the Shelf tab shows. Clamped against the live tile
     /// count at draw and hit time, so a pin or an unpin never strands it.
     pub shelf_page: usize,
-    /// The clip tile just copied: its index and when, for the tick badge's
-    /// hold-and-fade. `None` when nothing was copied this session.
-    pub clip_copied: Option<(usize, std::time::Instant)>,
+    /// Open context menu for a Shelf tile, if any. Anchored at the click point
+    /// and clamped inside the panel by the shelf builder.
+    pub shelf_menu: Option<crate::ui::shelf::Menu>,
+    /// Pop-in progress for [`Self::shelf_menu`], 0 = seed at the pointer,
+    /// 1 = resting. The app owns the spring; `build` only reads its value.
+    pub shelf_menu_t: crate::core::anim::Spring,
+    /// Delete-dust bursts, one per removed shelf tile. The app freezes the
+    /// tile's last cell and steps each burst on the frame clock; emptied once
+    /// its short dissolve finishes.
+    pub shelf_dust: Vec<crate::ui::shelf::Dust>,
     /// Calendar subscriptions plus upcoming events.
     pub cal: crate::services::calendars::Snapshot,
     /// The local date, mirrored here each frame for the calendar grid.
@@ -625,13 +703,42 @@ impl ViewState {
             self.prev_tab = self.active_tab;
             self.active_tab = tab;
             self.tab_swap.swap_to();
+            // The full-copy reader belongs to the Clipboard tab; leaving the
+            // tab dismisses it rather than letting it linger behind the swap.
+            if self.active_tab != CLIPBOARD_TAB {
+                self.clip_preview = None;
+                self.clip_preview_anim = 0.0;
+                self.clip_edit = None;
+                self.clip_menu_open = false;
+                self.clip_menu_hover = None;
+            }
             // Radio sheets belong to the Control tab; changing tabs drops them.
             self.wifi_open = false;
             self.bt_open = false;
+            // A shelf context menu is anchored to the old tab's tiles.
+            self.close_shelf_menu();
             // A control hover belongs to the tab that drew it; the next
             // `CursorMoved` re-derives it against the new tab's rects.
             self.hover_ctl = None;
         }
+    }
+
+    /// Open the Shelf context menu at the click point and start its iOS-style
+    /// pop-in: snap the spring to the pointer-sized seed, then spring to rest.
+    pub fn open_shelf_menu(&mut self, menu: crate::ui::shelf::Menu) {
+        self.shelf_menu = Some(menu);
+        // A fresh spring on the reference open curve (0.24 s, 0.9 damping):
+        // it starts at the pointer-sized seed with no inherited velocity.
+        self.shelf_menu_t =
+            crate::core::anim::Spring::new(0.0, crate::core::anim::SpringConfig::OPEN);
+        self.shelf_menu_t.set_target(1.0);
+    }
+
+    /// Dismiss the Shelf context menu and park its spring at the seed, ready
+    /// for the next open to start from zero without inheriting old velocity.
+    pub fn close_shelf_menu(&mut self) {
+        self.shelf_menu = None;
+        self.shelf_menu_t.snap(0.0);
     }
 
     /// Which tab contains panel-space `(x, y)`, if any.
@@ -702,6 +809,7 @@ impl ViewState {
             self.island_height,
             top,
             &self.media,
+            self.lyric_focus,
             x,
             y,
         ) {
@@ -718,10 +826,13 @@ impl ViewState {
             let secs = (self.media.duration?.as_secs_f32() * frac) as u64;
             return Some(crate::services::media::Command::Seek(secs));
         }
-        media::transport(self.island_width, self.island_height, top)
-            .into_iter()
-            .find(|(r, _)| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
-            .map(|(_, cmd)| cmd)
+        // The compact layout has no transport row: the cover art is the
+        // play/pause target (hotkeys still drive previous/next).
+        let art = media::art_at(self.island_width, top);
+        if x >= art.x && x <= art.x + art.w && y >= art.y && y <= art.y + art.h {
+            return Some(crate::services::media::Command::PlayPause);
+        }
+        None
     }
 
     /// Whether panel-space `(x, y)` lands on the calendar's month title — the
@@ -786,6 +897,17 @@ impl ViewState {
             .collect();
         self.shelf_pop = springs.iter().map(|(s, _)| s.clone()).collect();
         self.shelf_pop_delay = springs.iter().map(|(_, d)| *d).collect();
+        // Hover springs travel with the same tile their entrance spring does,
+        // so unpinning a hovered tile never shifts its glow onto its neighbour.
+        let hover_anim = items
+            .iter()
+            .map(|item| {
+                let old = self.shelf.iter().position(|i| i.path == item.path);
+                old.and_then(|i| self.shelf_hover_anim.get(i).cloned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        self.shelf_hover_anim = hover_anim;
         self.shelf = items;
     }
 
@@ -804,26 +926,36 @@ impl ViewState {
         busy
     }
 
-    /// Remember which shelf tile was just copied, so its tick badge can hold
-    /// and then fade from now.
-    pub fn note_clip_copied(&mut self, index: usize) {
-        self.clip_copied = Some((index, std::time::Instant::now()));
+    /// Advance the shelf hover springs toward `hover` (`None` clears every
+    /// slot). Returns true while any ring is still fading in or out.
+    pub fn step_shelf_hover(&mut self, hover: Option<usize>, dt: f32) -> bool {
+        if self.shelf_hover_anim.len() != self.shelf.len() {
+            self.shelf_hover_anim
+                .resize_with(self.shelf.len(), crate::core::anim::Spring::default);
+        }
+        let mut busy = false;
+        for (i, spring) in self.shelf_hover_anim.iter_mut().enumerate() {
+            let target = if hover == Some(i) { 1.0 } else { 0.0 };
+            if spring.target() != target {
+                spring.set_target(target);
+                busy = true;
+            }
+            busy |= spring.step(dt);
+        }
+        busy
     }
 
-    /// `(index, alpha)` for the copy tick this frame, if it still has time to
-    /// run: hold, then fade. None when nothing was copied or it already left.
-    pub fn clip_copied_fade(&self) -> Option<(usize, f32)> {
-        const HOLD: f32 = 0.9;
-        const FADE: f32 = 0.35;
-        let (i, at) = self.clip_copied?;
-        let s = at.elapsed().as_secs_f32();
-        if s < HOLD {
-            Some((i, 1.0))
-        } else if s < HOLD + FADE {
-            Some((i, 1.0 - (s - HOLD) / FADE))
-        } else {
-            None
+    /// Advance shelf delete dust on the frame clock, dropping bursts once
+    /// their last mote has faded. Returns true while any burst remains.
+    pub fn step_shelf_dust(&mut self, dt: f32) -> bool {
+        if self.shelf_dust.is_empty() {
+            return false;
         }
+        for burst in &mut self.shelf_dust {
+            burst.age += dt;
+        }
+        self.shelf_dust.retain(|burst| burst.age < shelf::DUST_LIFE);
+        !self.shelf_dust.is_empty()
     }
 
     /// Which shelf tile panel-space `(x, y)` hits, if any.
@@ -841,7 +973,6 @@ impl ViewState {
             self.island_height,
             row_band_top(),
             &self.shelf,
-            self.clip_entries.len(),
             self.shelf_page,
             x,
             y,
@@ -900,6 +1031,11 @@ impl ViewState {
         }
         if let Some(i) = control::circle_at(self.island_width, top, x, y) {
             return Some(ControlHit::Circle(i));
+        }
+        // The speaker icon sits in the middle of the volume track; clicking it
+        // is a mute toggle, while the rest of the bar (and dragging) sets volume.
+        if control::mute_at(self.island_width, top, x, y) {
+            return Some(ControlHit::Mute);
         }
         control::slider_at(self.island_width, top, x, y).map(|(i, f)| ControlHit::Slider(i, f))
     }
@@ -1026,6 +1162,17 @@ pub const MEDIA_GRADIENT: f32 = 0.30;
 /// the art's own corner family — not circles, and stay inside the pill.
 pub const PILL_GLOW_RINGS: usize = 5;
 
+/// How far the outermost shadow ring reaches past the cover edge. Kept to a
+/// tight 3 px halo so it reads as a shadow under the art instead of filling
+/// the whole 32 px pill from edge to edge.
+pub const PILL_GLOW_SPREAD: f32 = 3.0;
+
+/// Where the innermost ring starts past the cover, and the peak alpha of
+/// that ring; each ring steps down from there.
+const PILL_GLOW_INNER_PAD: f32 = 0.5;
+const PILL_GLOW_PEAK: f32 = 0.24;
+const PILL_GLOW_STEP: f32 = 0.035;
+
 /// Luminance floor for the cover-derived shadow and spectrum bars: below this
 /// a colour stops reading as light on the black island. The shadow and the bars
 /// share it, so a dark cover still gets a LIGHT halo of the exact bar colour.
@@ -1081,7 +1228,8 @@ pub const AMBIENT_LOOP: f32 = 512.0;
 /// only on the fully open tab with a cover accent. A resting panel is
 /// otherwise event-driven, so this is the one thing that keeps it painting.
 pub fn media_ambient(state: &ViewState) -> bool {
-    state.active_tab == MEDIA_TAB
+    !state.ambient_off
+        && state.active_tab == MEDIA_TAB
         && state.media_bg_t > 0.99
         && state.media.accent.is_some()
         && layout::openness(state.island_width, state.island_height) > 0.99
@@ -1297,8 +1445,10 @@ pub fn build(state: &ViewState) -> Frame {
             //      of cover colour drift in from the left, the right and the
             //      bottom, each on its own clock, and dissolve. They ride the
             //      same springs as the wash and sit under the content.
-            for field in ambient_fields(accent, frame, body_radii, state.media_t, k) {
-                scene.push(field);
+            if !state.ambient_off {
+                for field in ambient_fields(accent, frame, body_radii, state.media_t, k) {
+                    scene.push(field);
+                }
             }
         }
     }
@@ -1372,8 +1522,8 @@ pub fn build(state: &ViewState) -> Frame {
             if !state.media.playing {
                 if let Some(pet) = state.pet {
                     let (sx, sy, sw, sh) = crate::services::pet::frame_rect(pet.frame);
-                    let h = (crate::ui::layout::PILL_H_REF - PILL_PET_PAD * 2.0)
-                        * state.pet_scale();
+                    let h =
+                        (crate::ui::layout::PILL_H_REF - PILL_PET_PAD * 2.0) * state.pet_scale();
                     let w = h * (sw / sh);
                     scene.push(Node::Sprite {
                         rect: put(fw, fh, Rect::new((fw - w) / 2.0, (fh - h) / 2.0, w, h)),
@@ -1417,37 +1567,36 @@ pub fn build(state: &ViewState) -> Frame {
         // The cover + spectrum pair stands down here for 3a, which owns it
         // for both states; the HUD is drawn once in its own block below.
         if !state.media.playing {
-                // The idle pet wins over the glyph: a live mascot is the
-                // whole point of the notch, and the sprite already IS a
-                // centered mark.
-                if let Some(pet) = state.pet {
-                    let (sx, sy, sw, sh) = crate::services::pet::frame_rect(pet.frame);
-                    // Fit the cell inside the pill's height minus its padding,
-                    // preserving the sprite's aspect. The height is the COLLAPSED
-                    // pill's, not `fh`: `fh` is mid-spring during a hover-expand,
-                    // and sizing from it ballooned the pet across the morph — the
-                    // "flicks frames when the notch expands" report. The user's
-                    // size choice scales that fit, capped so a larger mascot
-                    // still ends inside the pill's rounded ends.
-                    let h =
-                        (crate::ui::layout::PILL_H_REF - PILL_PET_PAD * 2.0) * state.pet_scale();
-                    let w = h * (sw / sh);
-                    scene.push(Node::Sprite {
-                        rect: put(fw, fh, Rect::new((fw - w) / 2.0, (fh - h) / 2.0, w, h)),
-                        handle: pet.handle,
-                        src: Rect::new(sx, sy, sw, sh),
-                        // The pet dissolves on the glyph's curve, so a hover-open
-                        // is a crossfade into the panel instead of a hard cut.
-                        opacity: glyph_opacity,
-                    });
-                } else {
-                    let g = PILL_GLYPH;
-                    scene.push(Node::RoundRect {
-                        rect: put(fw, fh, Rect::new((fw - g) / 2.0, (fh - g) / 2.0, g, g)),
-                        radii: CornerRadii::uniform(PILL_GLYPH_RADIUS),
-                        fill: layout::fade(PILL_GREY, glyph_opacity),
-                    });
-                }
+            // The idle pet wins over the glyph: a live mascot is the
+            // whole point of the notch, and the sprite already IS a
+            // centered mark.
+            if let Some(pet) = state.pet {
+                let (sx, sy, sw, sh) = crate::services::pet::frame_rect(pet.frame);
+                // Fit the cell inside the pill's height minus its padding,
+                // preserving the sprite's aspect. The height is the COLLAPSED
+                // pill's, not `fh`: `fh` is mid-spring during a hover-expand,
+                // and sizing from it ballooned the pet across the morph — the
+                // "flicks frames when the notch expands" report. The user's
+                // size choice scales that fit, capped so a larger mascot
+                // still ends inside the pill's rounded ends.
+                let h = (crate::ui::layout::PILL_H_REF - PILL_PET_PAD * 2.0) * state.pet_scale();
+                let w = h * (sw / sh);
+                scene.push(Node::Sprite {
+                    rect: put(fw, fh, Rect::new((fw - w) / 2.0, (fh - h) / 2.0, w, h)),
+                    handle: pet.handle,
+                    src: Rect::new(sx, sy, sw, sh),
+                    // The pet dissolves on the glyph's curve, so a hover-open
+                    // is a crossfade into the panel instead of a hard cut.
+                    opacity: glyph_opacity,
+                });
+            } else {
+                let g = PILL_GLYPH;
+                scene.push(Node::RoundRect {
+                    rect: put(fw, fh, Rect::new((fw - g) / 2.0, (fh - g) / 2.0, g, g)),
+                    radii: CornerRadii::uniform(PILL_GLYPH_RADIUS),
+                    fill: layout::fade(PILL_GREY, glyph_opacity),
+                });
+            }
         }
     }
     // 3z. HUD layer, drawn ONCE regardless of peek/rest. Splitting it across
@@ -1604,6 +1753,34 @@ pub fn build(state: &ViewState) -> Frame {
             });
         }
         scene.push(group);
+
+        // Detached foreground-colour window: built in body-local coordinates
+        // below the panel and deliberately outside `fit`'s frame clamp, since
+        // the shell grows the frame to include it. Non-colour previews keep
+        // the in-band modal reader.
+        if state.active_tab == CLIPBOARD_TAB {
+            if let Some(pi) = state.clip_preview {
+                if let Some(entry) = state.clip_entries.get(pi) {
+                    let pr = clipboard_preview::window_rect(fw, fh);
+                    for mut n in clipboard_preview::nodes(state, entry, pr, state.clip_preview_anim)
+                    {
+                        fade_node(&mut n, content_opacity);
+                        scene.push(n);
+                    }
+                }
+            }
+        }
+
+        // The shelf's context menu sits above the body and rides the same
+        // open fade, so collapsing the panel takes the menu with it.
+        if state.active_tab == SHELF_TAB {
+            if let Some(menu) = &state.shelf_menu {
+                for mut n in shelf::menu_animated(fw, fh, menu, state.shelf_menu_t.value()) {
+                    fade_node(&mut n, content_opacity);
+                    scene.push(n);
+                }
+            }
+        }
     }
 
     Frame {
@@ -1667,14 +1844,16 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
             state.accent_progress,
             state.art_prev,
             state.art_t,
-            state.cover_t,
         );
         out.extend(media::lyrics(
             fw,
             fh,
             tab_bottom,
             &state.media,
-            state.hover_lyric,
+            state.lyric_hover,
+            state.lyric_hover_t,
+            state.lyric_focus,
+            state.lyric_age,
         ));
         out
     } else if tab == STATS_TAB {
@@ -1697,14 +1876,14 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
         // The entrance springs ride along as plain progress: the shelf
         // builder stays pure and never sees the animation itself.
         let pop: Vec<f32> = state.shelf_pop.iter().map(|s| s.value()).collect();
+        let hover_t: Vec<f32> = state.shelf_hover_anim.iter().map(|s| s.value()).collect();
         let mut nodes = shelf::content(
             fw,
             fh,
             tab_bottom,
             &state.shelf,
-            &state.clip_entries,
             state.shelf_page,
-            state.hover_shelf,
+            &hover_t,
             state.drag_t,
             &pop,
             state.camera,
@@ -1713,34 +1892,9 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
             // grow one without touching every caller.
             None,
         );
-        // A copy lands on its own tile: a white tick over the thumb holds,
-        // then fades, so the click reads as done without opening the shelf.
-        if let Some((index, alpha)) = state.clip_copied_fade() {
-            let aspect = shelf::feed_aspect(state.camera_frame.as_deref().map(|v| &v[..]));
-            let count = state.shelf.len() + state.clip_entries.len();
-            if let Some(r) =
-                shelf::thumb_rects(fw, fh, tab_bottom, count, aspect, state.shelf_page).get(index)
-            {
-                let d = (r.w.min(r.h) * 0.44).max(16.0);
-                let x = r.x + (r.w - d) / 2.0;
-                let y = r.y + (r.h - d) / 2.0;
-                nodes.push(Node::RoundRect {
-                    rect: put(fw, fh, Rect::new(x, y, d, d)),
-                    radii: CornerRadii::uniform(d / 2.0),
-                    fill: Rgba::rgba(1.0, 1.0, 1.0, 0.94 * alpha),
-                });
-                let pad = d * 0.26;
-                nodes.push(Node::Glyph {
-                    rect: put(
-                        fw,
-                        fh,
-                        Rect::new(x + pad, y + pad, d - 2.0 * pad, d - 2.0 * pad),
-                    ),
-                    name: "check",
-                    color: Rgba::rgba(0.06, 0.06, 0.08, alpha),
-                });
-            }
-        }
+        // Delete dust overlays the freshly reflowed dock: the removed tile's
+        // face lets go where it sat while its neighbours settle into place.
+        nodes.extend(shelf::dust(fw, fh, &state.shelf_dust));
         // The shelf's border dashes are hundreds of nodes; left flat, the tab
         // swap's per-node stagger reveals them one ring at a time (top edge
         // first, then the sides and bottom). One group makes the whole shelf
@@ -1772,13 +1926,19 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
     } else if tab == HOME_TAB {
         control::content(fw, fh, tab_bottom, state)
     } else if tab == CLIPBOARD_TAB {
-        clipboard::content(
-            fw,
-            fh,
-            tab_bottom,
-            state,
-            crate::services::usage::now_secs(),
-        )
+        // One group: the swap's per-node stagger would otherwise walk the
+        // toolbar, chips, and every card one after another instead of raising
+        // the body as a single surface like the other tabs.
+        vec![Node::Group {
+            rect: Rect::new(0.0, 0.0, fw, fh),
+            children: clipboard::content(
+                fw,
+                fh,
+                tab_bottom,
+                state,
+                crate::services::usage::now_secs(),
+            ),
+        }]
     } else {
         content_rows(fw, fh, tab_bottom, state)
     }
@@ -1789,18 +1949,18 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
 pub const HOME_TAB: usize = 0;
 /// Index in [`TABS`] of the Media tab — the one with a real content surface.
 pub const MEDIA_TAB: usize = 1;
-pub const STATS_TAB: usize = 2;
+/// The Clipboard tab — searchable copied-item history with filter chips.
+pub const CLIPBOARD_TAB: usize = 2;
+pub const STATS_TAB: usize = 3;
 /// The Time tab — one tab, two columns: timer left, calendar right.
-pub const TIMER_TAB: usize = 3;
+pub const TIMER_TAB: usize = 4;
 /// The Usage tab — quota rings + meters, live sessions.
-pub const USAGE_TAB: usize = 4;
+pub const USAGE_TAB: usize = 5;
 /// The Shelf tab — pinned files dropped on the island plus one tile per
 /// copied clipboard entry (the old Clipboard tab is gone; copy lands here).
-pub const SHELF_TAB: usize = 5;
+pub const SHELF_TAB: usize = 6;
 /// The Water tab — reminder timer, drink button, daily glass count.
-pub const WATER_TAB: usize = 6;
-/// The Clipboard tab — searchable copied-item history with filter chips.
-pub const CLIPBOARD_TAB: usize = 7;
+pub const WATER_TAB: usize = 7;
 
 /// The Time tab's column width: the panel's content width minus one gutter,
 /// split in two.
@@ -2132,8 +2292,22 @@ fn header_block(fw: f32, fh: f32, state: &ViewState) -> Vec<Node> {
     let lh = line_height(&style);
     let y = HEADER_Y + (header_height() - lh) * 0.5;
 
-    // Left: cloud glyph + temperature.
-    if let Some(w) = &state.weather {
+    // Left: on the Media tab the app wordmark takes the corner (the compact
+    // reference layout leaves no room for a weather chip). Other tabs keep
+    // the cloud + temperature.
+    if state.active_tab == MEDIA_TAB {
+        let mut ws = style.clone();
+        ws.size = 14.0;
+        ws.weight = Weight::Bold;
+        ws.align = Align::Start;
+        let wh = line_height(&ws);
+        let wy = HEADER_Y + (header_height() - wh) * 0.5;
+        out.push(Node::Text {
+            rect: put(fw, fh, Rect::new(PANEL_PAD, wy, 120.0, wh)),
+            text: APP_TITLE.to_string(),
+            style: ws,
+        });
+    } else if let Some(w) = &state.weather {
         let icon = 13.0;
         let temp = w.label();
         let tw = measure(&temp, &style) + 4.0;
@@ -2325,6 +2499,8 @@ pub enum ControlHit {
     BtPower,
     /// One of the six circular Home buttons.
     Circle(usize),
+    /// The volume slider's speaker icon: toggles mute when clicked.
+    Mute,
     Slider(usize, f32),
 }
 
@@ -2540,21 +2716,39 @@ fn body_gauge(
     if frac <= 0.0 || opacity <= 0.0 {
         return Vec::new();
     }
-    let w = fw * frac;
+    // The notch silhouette's top ears flare outside the body rect, so the
+    // clipped progress span has to include their depth on both sides. Clipping
+    // only 0..fw left both ears unpainted until frac hit 1.0, where the bare
+    // full fill suddenly popped them in.
+    let frame = Rect::new(0.0, 0.0, fw, fh);
+    let (_, _, _, _, wing_l, wing_r) = crate::core::geom::notch_metrics(&frame, body_radii);
+    let (wing_l, wing_r) = (
+        if body_radii.top_left < 0.0 {
+            wing_l
+        } else {
+            0.0
+        },
+        if body_radii.top_right < 0.0 {
+            wing_r
+        } else {
+            0.0
+        },
+    );
+    let w = (fw + wing_l + wing_r) * frac;
     let fill = Node::RoundRect {
-        rect: Rect::new(0.0, 0.0, fw, fh),
+        rect: frame,
         radii: body_radii,
         fill: layout::fade(col, opacity * 0.92),
     };
     // One full-silhouette fill, sliced by a clip at the percentage. Building a
     // narrower RoundRect with copied corner radii looked like a square at low
     // volumes (clamped radii shrink with width) and mis-shaped near full: the
-    // clip keeps the notch's real left curves — ears included — at any value.
+    // clip keeps the notch's real curves — wings included — at any value.
     if frac >= 0.999 {
         return vec![fill];
     }
     vec![Node::Clip {
-        rect: Rect::new(0.0, 0.0, w, fh),
+        rect: Rect::new(-wing_l, 0.0, w, fh),
         children: vec![fill],
     }]
 }
@@ -2956,12 +3150,12 @@ fn pill_media(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
     for i in 0..PILL_GLOW_RINGS {
         let f = (i + 1) as f32 / PILL_GLOW_RINGS as f32;
         // Pad past the cover edge, so the shadow reads as square as the art.
-        let pad = 1.0 + 5.0 * f;
+        let pad = PILL_GLOW_INNER_PAD + (PILL_GLOW_SPREAD - PILL_GLOW_INNER_PAD) * f;
         let r = art * 0.5 + pad;
         out.push(Node::RoundRect {
             rect: put(fw, fh, Rect::new(cx - r, cy - r, r * 2.0, r * 2.0)),
             radii: CornerRadii::uniform(PILL_ART_RADIUS + pad),
-            fill: layout::fade(halo, alpha * (0.34 - 0.05 * f)),
+            fill: layout::fade(halo, alpha * (PILL_GLOW_PEAK - PILL_GLOW_STEP * f)),
         });
     }
 
@@ -3003,25 +3197,27 @@ fn pill_media(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
     }
 
     // Viz bars at the right edge, coloured by the cover accent.
-    let viz_x0 = fw - PILL_MEDIA_INSET - VIZ_W;
-    let cy = fh / 2.0;
-    let heights = state.viz.heights();
-    for (i, h) in heights.iter().enumerate() {
-        let hh = (14.0 * h).max(3.0);
-        out.push(Node::RoundRect {
-            rect: put(
-                fw,
-                fh,
-                Rect::new(
-                    viz_x0 + i as f32 * (VIZ_BAR_W + VIZ_GAP),
-                    cy - hh / 2.0,
-                    VIZ_BAR_W,
-                    hh,
+    if !state.viz_off {
+        let viz_x0 = fw - PILL_MEDIA_INSET - VIZ_W;
+        let cy = fh / 2.0;
+        let heights = state.viz.heights();
+        for (i, h) in heights.iter().enumerate() {
+            let hh = (14.0 * h).max(3.0);
+            out.push(Node::RoundRect {
+                rect: put(
+                    fw,
+                    fh,
+                    Rect::new(
+                        viz_x0 + i as f32 * (VIZ_BAR_W + VIZ_GAP),
+                        cy - hh / 2.0,
+                        VIZ_BAR_W,
+                        hh,
+                    ),
                 ),
-            ),
-            radii: CornerRadii::uniform(VIZ_BAR_W / 2.0),
-            fill: layout::fade(ensure_light(accent, PILL_LIGHT_MIN), alpha * 0.95),
-        });
+                radii: CornerRadii::uniform(VIZ_BAR_W / 2.0),
+                fill: layout::fade(ensure_light(accent, PILL_LIGHT_MIN), alpha * 0.95),
+            });
+        }
     }
     out
 }
@@ -3067,6 +3263,7 @@ fn scale_about_top(node: &mut Node, factor: f32) {
     node.translate(0.0, dh / 2.0);
     match node {
         Node::RoundRect { rect, .. }
+        | Node::RoundRectStroke { rect, .. }
         | Node::EdgeGradient { rect, .. }
         | Node::GradientFill { rect, .. }
         | Node::Text { rect, .. }
@@ -3090,6 +3287,7 @@ fn scale_about_top(node: &mut Node, factor: f32) {
 pub(crate) fn fade_node(node: &mut Node, opacity: f32) {
     match node {
         Node::RoundRect { fill, .. } => *fill = layout::fade(*fill, opacity),
+        Node::RoundRectStroke { color, .. } => *color = layout::fade(*color, opacity),
         Node::EdgeGradient { colors, .. } | Node::GradientFill { colors, .. } => {
             for c in colors.iter_mut() {
                 *c = layout::fade(*c, opacity);
@@ -3648,12 +3846,22 @@ mod tests {
 
         let quiet = rings(&v);
         assert_eq!(quiet.len(), PILL_GLOW_RINGS, "{quiet:?}");
+        let outer = quiet.iter().map(|(w, _)| *w).fold(0.0f32, f32::max);
+        assert!(
+            outer <= PILL_ART + PILL_GLOW_SPREAD * 2.0 + 1e-4,
+            "the halo must stay a tight halo around the cover, not fill the pill: {outer} px"
+        );
+        assert!(
+            outer < PILL_H_REF - 4.0,
+            "the shadow needs clear air inside the pill: {outer} px in {PILL_H_REF} px"
+        );
         for (w, fill) in &quiet {
             assert!(
                 *w <= PILL_H_REF + 1e-6,
                 "the ring spills out of the pill: {w}"
             );
-            assert!(fill.a > 0.0 && fill.r > accent.r, "{fill:?}");
+            assert!(fill.a > 0.0 && fill.a <= PILL_GLOW_PEAK + 1e-6, "{fill:?}");
+            assert!(fill.r > accent.r, "{fill:?}");
             assert!(
                 fill.luminance() >= 0.7,
                 "the shadow must be LIGHT even for a near-black cover: {fill:?}"
@@ -3770,12 +3978,13 @@ mod tests {
         let mut v = view(0, None);
         let y = dock_center(PANEL_H_REF);
         let boxes = tab_boxes(PANEL_W_REF, 0, 0, 1.0);
-        let (l, w) = boxes[3];
-        assert_eq!(v.click_tab(l + w / 2.0, y), Some(3));
-        assert_eq!(v.active_tab, 3);
+        let target = CLIPBOARD_TAB;
+        let (l, w) = boxes[target];
+        assert_eq!(v.click_tab(l + w / 2.0, y), Some(target));
+        assert_eq!(v.active_tab, target);
         // A click outside every tab must not clear the selection.
         assert_eq!(v.click_tab(1.0, 1.0), None);
-        assert_eq!(v.active_tab, 3);
+        assert_eq!(v.active_tab, target);
     }
 
     #[test]
@@ -4371,8 +4580,14 @@ mod tests {
         let Node::Clip { rect, children } = &half[0] else {
             panic!("partial gauge is a clipped silhouette");
         };
-        assert_eq!(rect.w, 92.5, "half volume clips at half the body");
-        let Node::RoundRect { rect: full_rect, radii: r, .. } = &children[0] else {
+        assert_eq!(rect.x, -8.0, "clip starts at the left wing tip");
+        assert_eq!(rect.w, 100.5, "half volume spans half the full silhouette");
+        let Node::RoundRect {
+            rect: full_rect,
+            radii: r,
+            ..
+        } = &children[0]
+        else {
             panic!("clipped child is the full body silhouette");
         };
         assert_eq!(full_rect.w, 185.0, "fill geometry stays full-width");
@@ -5394,20 +5609,64 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_tick_holds_then_fades_then_leaves() {
-        let mut v = view(0, None);
-        assert!(v.clip_copied_fade().is_none(), "nothing copied yet");
-        v.note_clip_copied(3);
-        assert_eq!(v.clip_copied_fade(), Some((3, 1.0)), "holds at full");
-        // Wind the clock past the hold: the tick is mid-fade.
-        let back = |s: f32| std::time::Instant::now() - std::time::Duration::from_secs_f32(s);
-        v.clip_copied = Some((3, back(1.0)));
-        let (i, a) = v.clip_copied_fade().expect("still fading");
-        assert_eq!(i, 3);
-        assert!(a > 0.0 && a < 1.0, "fades toward zero, got {a}");
-        // Past the fade it is gone, so the frame loop can park.
-        v.clip_copied = Some((3, back(2.0)));
-        assert!(v.clip_copied_fade().is_none());
+    fn shelf_hover_springs_ease_and_stay_with_their_tile() {
+        let item = |path: &str| crate::services::shelf::Item {
+            path: path.into(),
+            thumb: crate::core::scene::ImageHandle::default(),
+        };
+        let a = item("a.png");
+        let b = item("b.png");
+        let mut v = view_sized(PANEL_W_REF, 640.0);
+        v.set_shelf(vec![a.clone(), b.clone()], false);
+        assert_eq!(v.shelf_hover_anim.len(), 2);
+        assert!(v.shelf_hover_anim.iter().all(|s| s.value() == 0.0));
+        // Moving onto tile 1 starts its ring from zero; the spring eases in
+        // instead of snapping to full brightness in one frame.
+        assert!(v.step_shelf_hover(Some(1), 1.0 / 60.0));
+        let lit = v.shelf_hover_anim[1].value();
+        assert!(lit > 0.0 && lit < 1.0, "eases in: {lit}");
+        assert_eq!(v.shelf_hover_anim[0].value(), 0.0);
+        // Leaving retargets to zero and settles all the way back.
+        for _ in 0..120 {
+            v.step_shelf_hover(None, 1.0 / 60.0);
+        }
+        assert!(v.shelf_hover_anim.iter().all(|s| s.value().abs() < 0.01));
+        // Hover state follows its path when an earlier tile is unpinned.
+        v.step_shelf_hover(Some(1), 1.0 / 60.0);
+        let before = v.shelf_hover_anim[1].value();
+        v.set_shelf(vec![b], false);
+        assert_eq!(v.shelf_hover_anim.len(), 1);
+        assert!((v.shelf_hover_anim[0].value() - before).abs() < 0.001);
+    }
+
+    #[test]
+    fn shelf_delete_dust_ages_on_the_frame_clock_and_clears_after_its_life() {
+        let item = crate::services::shelf::Item {
+            path: "C:\\pics\\a.png".into(),
+            thumb: crate::core::scene::ImageHandle::default(),
+        };
+        let mut v = view(SHELF_TAB, None);
+        v.set_shelf(vec![item.clone()], false);
+        assert!(!v.step_shelf_dust(1.0 / 60.0), "nothing to step when empty");
+        let rect = shelf::tile_rect(
+            v.island_width,
+            v.island_height,
+            row_band_top(),
+            1,
+            v.shelf_page,
+            0,
+            shelf::FEED_ASPECT,
+        )
+        .expect("single tile has a cell");
+        v.shelf_dust.push(shelf::Dust::new(rect, item, true));
+        assert!(v.step_shelf_dust(0.25));
+        assert!((v.shelf_dust[0].age - 0.25).abs() < 0.0001);
+        assert!(!v.step_shelf_dust(shelf::DUST_LIFE), "finishes this frame");
+        assert!(
+            v.shelf_dust.is_empty(),
+            "finished burst is dropped from state"
+        );
+        assert!(!v.step_shelf_dust(0.016), "and stops demanding frames");
     }
 
     #[test]
@@ -5421,5 +5680,117 @@ mod tests {
         v.bt_open = true;
         v.select_tab(MEDIA_TAB);
         assert!(v.bt_open, "re-selecting the same tab is not a tab change");
+    }
+
+    #[test]
+    fn changing_tabs_drops_the_shelf_context_menu() {
+        let menu = || shelf::Menu {
+            path: "C:\\pics\\a.png".into(),
+            x: 120.0,
+            y: 80.0,
+            hover: None,
+        };
+        let mut v = view(SHELF_TAB, None);
+        v.shelf_menu = Some(menu());
+        v.select_tab(SHELF_TAB);
+        assert!(
+            v.shelf_menu.is_some(),
+            "re-selecting the same tab keeps the menu"
+        );
+        v.select_tab(HOME_TAB);
+        assert!(
+            v.shelf_menu.is_none(),
+            "leaving the Shelf tab closes the menu"
+        );
+    }
+
+    #[test]
+    fn shelf_context_menu_is_drawn_last_only_on_the_shelf_tab() {
+        let mut v = view(SHELF_TAB, None);
+        v.shelf_menu = Some(shelf::Menu {
+            path: "C:\\pics\\a.png".into(),
+            x: 120.0,
+            y: 80.0,
+            hover: Some(2),
+        });
+        let frame = build(&v);
+        let labels: Vec<&str> = frame
+            .scene
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                Node::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for label in shelf::MENU_LABELS {
+            assert!(labels.contains(&label), "menu label {label:?} is drawn");
+        }
+        let menu_nodes = shelf::menu(
+            v.island_width,
+            v.island_height,
+            v.shelf_menu.as_ref().unwrap(),
+        );
+        let tail = &frame.scene.nodes[frame.scene.nodes.len() - menu_nodes.len()..];
+        let tail_text: Vec<&str> = tail
+            .iter()
+            .filter_map(|n| match n {
+                Node::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tail_text,
+            shelf::MENU_LABELS,
+            "the menu floats above the shelf"
+        );
+        // A menu can only belong to the Shelf tab; even if a stale one lingers,
+        // another tab's build must not draw it.
+        v.active_tab = MEDIA_TAB;
+        let other = build(&v);
+        let other_labels: Vec<&str> = other
+            .scene
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                Node::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!other_labels.contains(&"Show in Explorer"));
+    }
+
+    #[test]
+    fn shelf_context_menu_build_reads_the_pop_spring() {
+        let mut v = view(SHELF_TAB, None);
+        v.open_shelf_menu(shelf::Menu {
+            path: "C:\\pics\\a.png".into(),
+            x: 120.0,
+            y: 80.0,
+            hover: None,
+        });
+        let first_label_alpha = |frame: &Frame| {
+            frame
+                .scene
+                .nodes
+                .iter()
+                .find_map(|n| match n {
+                    Node::Text { text, style, .. } if text == shelf::MENU_LABELS[0] => {
+                        Some(style.color.a)
+                    }
+                    _ => None,
+                })
+                .expect("menu label drawn")
+        };
+        assert_eq!(
+            first_label_alpha(&build(&v)),
+            0.0,
+            "opening snaps the menu to an invisible seed"
+        );
+        v.shelf_menu_t.snap(1.0);
+        assert!(
+            first_label_alpha(&build(&v)) > 0.0,
+            "the build reads the spring's settled value"
+        );
     }
 }

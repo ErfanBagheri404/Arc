@@ -527,7 +527,10 @@ impl IslandState {
     }
 
     pub fn frame_height(&self) -> f32 {
-        PANEL_H.max(PILL_H)
+        // Fixed max frame: the panel plus room for the detached foreground-
+        // colour window below it. Normal frames simply leave that strip empty
+        // and clipped out of the window region.
+        PANEL_H.max(PILL_H) + crate::ui::clipboard_preview::GAP + crate::ui::clipboard_preview::H
     }
 
     /// Logical left inset that centres the current body inside the fixed frame.
@@ -709,7 +712,10 @@ mod tests {
         let mut s = IslandState::collapsed();
         let (fw, fh) = (s.frame_width(), s.frame_height());
         assert_eq!(fw, PANEL_W + 2.0 * crate::ui::layout::EAR_W);
-        assert_eq!(fh, PANEL_H);
+        assert_eq!(
+            fh,
+            PANEL_H + crate::ui::clipboard_preview::GAP + crate::ui::clipboard_preview::H
+        );
         s.toggle();
         for _ in 0..200 {
             s.step_dt(1.0 / 60.0);
