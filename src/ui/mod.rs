@@ -55,12 +55,12 @@ pub const APP_TITLE: &str = "Arc";
 pub const TABS: [&str; 8] = [
     "Home",
     "Media",
+    "Clipboard",
     "Stats",
     "Time",
     "Usage",
     "Shelf",
     "Water",
-    "Clipboard",
 ];
 
 /// Placeholder content rows. Structure only — no data behind them yet.
@@ -1949,18 +1949,18 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
 pub const HOME_TAB: usize = 0;
 /// Index in [`TABS`] of the Media tab — the one with a real content surface.
 pub const MEDIA_TAB: usize = 1;
-pub const STATS_TAB: usize = 2;
+/// The Clipboard tab — searchable copied-item history with filter chips.
+pub const CLIPBOARD_TAB: usize = 2;
+pub const STATS_TAB: usize = 3;
 /// The Time tab — one tab, two columns: timer left, calendar right.
-pub const TIMER_TAB: usize = 3;
+pub const TIMER_TAB: usize = 4;
 /// The Usage tab — quota rings + meters, live sessions.
-pub const USAGE_TAB: usize = 4;
+pub const USAGE_TAB: usize = 5;
 /// The Shelf tab — pinned files dropped on the island plus one tile per
 /// copied clipboard entry (the old Clipboard tab is gone; copy lands here).
-pub const SHELF_TAB: usize = 5;
+pub const SHELF_TAB: usize = 6;
 /// The Water tab — reminder timer, drink button, daily glass count.
-pub const WATER_TAB: usize = 6;
-/// The Clipboard tab — searchable copied-item history with filter chips.
-pub const CLIPBOARD_TAB: usize = 7;
+pub const WATER_TAB: usize = 7;
 
 /// The Time tab's column width: the panel's content width minus one gutter,
 /// split in two.
@@ -4052,6 +4052,32 @@ mod tests {
             let n = texts(&f).into_iter().filter(|(t, _, _)| t == label).count();
             let want = usize::from(i == 0);
             assert_eq!(n, want, "tab {label} drawn {n} times, wanted {want}");
+        }
+    }
+
+    #[test]
+    fn clipboard_tab_sits_after_media_and_glyphs_stay_aligned() {
+        assert_eq!(CLIPBOARD_TAB, MEDIA_TAB + 1);
+        assert_eq!(TABS[CLIPBOARD_TAB], "Clipboard");
+        let visible: Vec<&str> = (0..TABS.len())
+            .filter(|i| !HIDDEN_TABS.contains(i))
+            .map(|i| TABS[i])
+            .collect();
+        assert_eq!(
+            visible,
+            ["Home", "Media", "Clipboard", "Time", "Usage", "Shelf", "Water"]
+        );
+        for (i, want) in [
+            (HOME_TAB, "home"),
+            (MEDIA_TAB, "note"),
+            (CLIPBOARD_TAB, "clipboard"),
+            (STATS_TAB, "chart"),
+            (TIMER_TAB, "hourglass"),
+            (USAGE_TAB, "bolt"),
+            (SHELF_TAB, "tray"),
+            (WATER_TAB, "drop"),
+        ] {
+            assert_eq!(TAB_GLYPHS[i], want, "glyph for tab {i} ({})", TABS[i]);
         }
     }
 
