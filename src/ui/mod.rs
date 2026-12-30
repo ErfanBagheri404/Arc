@@ -572,6 +572,8 @@ pub struct ViewState {
     pub pet_zoom: f32,
     /// Notch body background color, user-customizable from Settings.
     pub notch_bg: Rgba,
+    /// Window surface material, user-customizable from Settings.
+    pub material: crate::core::material::Material,
 }
 
 /// A tab content swap in flight — crossfade, then rise.
@@ -1355,11 +1357,12 @@ pub fn build(state: &ViewState) -> Frame {
     }
     .clamped(fw, fh);
     let body_fill = Rgba {
-        a: state.notch_bg.a * BODY_ALPHA,
+        a: state.notch_bg.a * state.material.body_alpha(),
         ..state.notch_bg
     };
     // The body stays the plain notch surface on every tab. Media's colour is
-    // the gradient below — never a flat tint of the island itself.
+    // the gradient below — never a flat tint of the island itself. Translucent
+    // materials thin the fill so the DWM backdrop tinted underneath shows.
     scene.push(Node::RoundRect {
         rect: frame,
         radii: body_radii,

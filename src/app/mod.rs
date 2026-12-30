@@ -186,6 +186,12 @@ fn notch_bg_from(table: &toml::Table) -> crate::core::geom::Rgba {
         .unwrap_or(crate::core::geom::Rgba::BLACK)
 }
 
+/// The window surface material from settings; unknown or missing keys stay on
+/// the opaque, historical shell.
+fn material_from(table: &toml::Table) -> crate::core::material::Material {
+    crate::core::material::Material::from_key(&settings::get_string(table, "material", ""))
+}
+
 /// Freeze a shelf tile's last on-screen cell as delete dust before the
 /// service drops it. The rect comes from the same layout `ui::build` last
 /// drew, so the dissolve starts exactly where the card sat.
@@ -1185,6 +1191,12 @@ pub fn run() -> std::process::ExitCode {
         ..Default::default()
     };
     let mut last_caret_blink = Instant::now();
+    // Last material/colour pair pushed to DWM; checked once per loop so a
+    // settings click switches the backdrop even when no spring is running.
+    let mut applied_material: Option<(
+        crate::core::material::Material,
+        crate::core::geom::Rgba,
+    )> = None;
     let mut art_fade = Spring::new(1.0, SpringConfig::SWAP);
     // Media's cover wash joins and leaves with the tab instead of snapping.
     // Target is retargeted from `view.active_tab` on every frame.
@@ -1200,6 +1212,7 @@ pub fn run() -> std::process::ExitCode {
     pet.reload(&pet_slug);
     view.pet_on = pet_on;
     view.notch_bg = notch_bg_from(&boot);
+    view.material = material_from(&boot);
     view.pet_zoom =
         (ui::settings::scale_snapped(settings::get_f64(&boot, "pet_scale", 1.0)) - 1.0) as f32;
     view.accent_progress = settings::get_bool(&boot, "accent_progress", false);
@@ -4604,6 +4617,16 @@ pub fn run() -> std::process::ExitCode {
                 let frame = ui::settings::window_frame(fw, fh, &model);
                 win.present(&frame);
             }
+        }
+        // A material or notch-colour change needs both a DWM backdrop update
+        // and one repaint of the overlay: the material can change while the
+        // settings window has focus and the overlay is otherwise idle, and the
+        // translucent body only appears after a fresh Present.
+        let wants_material = (view.material, view.notch_bg);
+        if applied_material != Some(wants_material) {
+            overlay.set_material(view.material, view.notch_bg);
+            applied_material = Some(wants_material);
+            redraw = true;
         }
         STAGE.store(18, std::sync::atomic::Ordering::Relaxed);
         if let Some(f) = dbg_log.as_mut() {

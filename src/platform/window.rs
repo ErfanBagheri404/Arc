@@ -70,16 +70,14 @@ pub static DBG_HITTEST: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 /// TEMP hover-diag: WM_INPUT (raw mouse) hits.
 /// TEMP hover-diag: WM_NCHITTEST hits.
 #[allow(dead_code)]
-/// Acrylic tint behind the shell, ABGR. Light enough to lift the body off a dark
-/// wallpaper without turning it into a grey slab.
-const ACRYLIC_TINT: u32 = 0x8C1E1C1C;
-
-/// Frosted backdrop: DWM's acrylic blur behind the island's client area, tinted
-/// toward the shell colour so a translucent body reads as glass and not as a
-/// wash. `SetWindowCompositionAttribute` is undocumented, so a missing export is
-/// a silent no-op — the island then just stays flat.
-#[allow(dead_code)] // ponytail: not wired; delete if the glass body never ships.
-fn apply_acrylic(hwnd: HWND) {
+/// Backdrop treatment shared by the Acrylic and Liquid Glass materials.
+///
+/// `SetWindowCompositionAttribute` is undocumented, so a missing export is a
+/// silent no-op and the island stays on its painted body alone. Solid asks for
+/// `ACCENT_DISABLED`, which also switches an acrylic accent back off when the
+/// user returns to the opaque material on a running window.
+fn apply_material(hwnd: HWND, material: crate::core::material::Material, color: crate::core::geom::Rgba) {
+    use crate::core::material::Material;
     #[repr(C)]
     struct AccentPolicy {
         state: i32,
@@ -94,8 +92,13 @@ fn apply_acrylic(hwnd: HWND) {
         size: usize,
     }
     const WCA_ACCENT_POLICY: i32 = 19;
+    const ACCENT_DISABLED: i32 = 0;
     const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
     type SetWca = unsafe extern "system" fn(HWND, *mut AttrData) -> i32;
+    let state = match material {
+        Material::Solid => ACCENT_DISABLED,
+        Material::Acrylic | Material::LiquidGlass => ACCENT_ENABLE_ACRYLICBLURBEHIND,
+    };
     // SAFETY: user32 is mapped into every process; the export exists on Win10
     // 1803+, and the policy struct outlives the call.
     unsafe {
@@ -109,9 +112,9 @@ fn apply_acrylic(hwnd: HWND) {
         };
         let set: SetWca = std::mem::transmute(proc);
         let mut policy = AccentPolicy {
-            state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            state,
             flags: 0,
-            gradient_color: ACRYLIC_TINT,
+            gradient_color: material.backdrop_tint(color),
             animation_id: 0,
         };
         let mut data = AttrData {
@@ -1586,6 +1589,18 @@ impl Overlay {
     pub fn hwnd(&self) -> NonNull<std::ffi::c_void> {
         // SAFETY: `create` rejects a null HWND, so this is always non-null.
         unsafe { NonNull::new_unchecked(self.hwnd.0) }
+    }
+
+    /// Switch the backdrop between opaque, frosted and glass. Cheap enough to
+    /// call whenever the material or notch colour changes; the app compares
+    /// against the last applied pair first.
+    pub fn set_material(
+        &self,
+        material: crate::core::material::Material,
+        color: crate::core::geom::Rgba,
+    ) {
+        // SAFETY: our own HWND, alive for as long as `self`.
+        apply_material(self.hwnd, material, color);
     }
 
     pub fn show(&self) {
