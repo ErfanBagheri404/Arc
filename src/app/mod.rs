@@ -2441,14 +2441,28 @@ pub fn run() -> std::process::ExitCode {
                             }
                             ui::ControlHit::Tile(3) => state.set_pinned(!view.pinned),
                             ui::ControlHit::Tile(_) => {}
-                            ui::ControlHit::Circle(i) => {
-                                if let Some(&tool) = ui::tools::HOME_CIRCLES.get(i) {
-                                    log::info!("home tool click {tool:?}");
-                                    if launch_tool(tool) && state.expanded() {
-                                        state.toggle();
-                                    }
-                                }
+                            ui::ControlHit::Circle(0) => {
+                                // Do Not Disturb (focus).
+                                crate::services::shelf::open_uri("ms-settings:quiethours");
                             }
+                            ui::ControlHit::Circle(1) => {
+                                // Screen clip / record — the OS shell's own.
+                                crate::services::shelf::open_uri("ms-screenclip:");
+                            }
+                            ui::ControlHit::Circle(2) => {
+                                crate::services::shelf::open_uri("ms-settings:appsfeatures");
+                            }
+                            ui::ControlHit::Circle(3) => {
+                                crate::services::shelf::open_uri("ms-settings:notifications");
+                            }
+                            ui::ControlHit::Circle(4) => settings_window::request_open(),
+                            ui::ControlHit::Circle(5) => {
+                                // Refresh: rewind the poll clocks so the next
+                                // frame re-reads network + volume + brightness
+                                // instead of waiting out their intervals.
+                                last_net = Instant::now() - NET_POLL;
+                            }
+                            ui::ControlHit::Circle(_) => {}
                             ui::ControlHit::Mute => {
                                 let next = !view.muted;
                                 audio.set_mute(next);

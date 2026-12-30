@@ -49,18 +49,18 @@ pub const APP_TITLE: &str = "Arc";
 ///
 /// Eight entries, seven visible: the Stats tab is parked in
 /// [`HIDDEN_TABS`]. The strip never spends width on a tab the user does not
-/// browse. The desktop tools are no longer a tab — they live on the Home
-/// circles and the Clipboard toolbar. `Home` is the control center — the
-/// panel the island opens on — and sits first.
+/// browse. The desktop tools are no longer a tab — they live on the
+/// Clipboard toolbar. `Home` is the control center — the panel the island
+/// opens on — and sits first.
 pub const TABS: [&str; 8] = [
     "Home",
     "Media",
-    "Clipboard",
     "Stats",
     "Time",
     "Usage",
     "Shelf",
     "Water",
+    "Clipboard",
 ];
 
 /// Placeholder content rows. Structure only — no data behind them yet.
@@ -1949,18 +1949,18 @@ fn panel_body(fw: f32, fh: f32, state: &ViewState, tab: usize) -> Vec<Node> {
 pub const HOME_TAB: usize = 0;
 /// Index in [`TABS`] of the Media tab — the one with a real content surface.
 pub const MEDIA_TAB: usize = 1;
-/// The Clipboard tab — searchable copied-item history with filter chips.
-pub const CLIPBOARD_TAB: usize = 2;
-pub const STATS_TAB: usize = 3;
+pub const STATS_TAB: usize = 2;
 /// The Time tab — one tab, two columns: timer left, calendar right.
-pub const TIMER_TAB: usize = 4;
+pub const TIMER_TAB: usize = 3;
 /// The Usage tab — quota rings + meters, live sessions.
-pub const USAGE_TAB: usize = 5;
+pub const USAGE_TAB: usize = 4;
 /// The Shelf tab — pinned files dropped on the island plus one tile per
 /// copied clipboard entry (the old Clipboard tab is gone; copy lands here).
-pub const SHELF_TAB: usize = 6;
+pub const SHELF_TAB: usize = 5;
 /// The Water tab — reminder timer, drink button, daily glass count.
-pub const WATER_TAB: usize = 7;
+pub const WATER_TAB: usize = 6;
+/// The Clipboard tab — searchable copied-item history with filter chips.
+pub const CLIPBOARD_TAB: usize = 7;
 
 /// The Time tab's column width: the panel's content width minus one gutter,
 /// split in two.

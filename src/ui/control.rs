@@ -5,7 +5,7 @@
 //! the Volume and Brightness sliders. Pure — the app thread applies any change
 //! and mirrors the new state back into `ViewState`.
 
-use super::{fade_node, put, tools, ControlHit, Sheet, ViewState, PANEL_PAD, TAB_RADIUS};
+use super::{fade_node, put, ControlHit, Sheet, ViewState, PANEL_PAD, TAB_RADIUS};
 use crate::core::geom::{CornerRadii, Rect, Rgba};
 use crate::core::scene::{Align, Node, TextStyle, Weight};
 
@@ -648,6 +648,7 @@ fn home_content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
     // Circle button row.
     let circle_top = tiles_bottom(top) + BLOCK_GAP;
     let circle_rects = circles(fw, circle_top);
+    let circle_icons = ["moon", "video", "grid", "bell", "settings", "refresh"];
     for (i, r) in circle_rects.iter().enumerate() {
         let hover = state.hover_ctl == Some(ControlHit::Circle(i));
         out.push(Node::RoundRect {
@@ -661,7 +662,7 @@ fn home_content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
                 fh,
                 Rect::new(r.x + 7.0, r.y + 7.0, CIRCLE_D - 14.0, CIRCLE_D - 14.0),
             ),
-            name: tools::HOME_CIRCLES[i].glyph(),
+            name: circle_icons[i],
             color: bright,
         });
     }
