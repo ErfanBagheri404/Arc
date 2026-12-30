@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
     D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
     D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP,
-    D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_BORDER_MODE_HARD, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1DeviceContext,
@@ -31,9 +31,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DEVICE_CONTEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PROPERTY_TYPE_FLOAT,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::{
@@ -1518,6 +1519,17 @@ impl Renderer {
             self.fill_squircle(target, rect, radii, placeholder);
             return;
         };
+        // Concave top ears flare outside `rect`: the mask layer below is
+        // widened to the ear tips, so the bitmap has to be painted over that
+        // same wider rect or the wings stay unfilled behind a backdrop image.
+        // With no winged corners (`wl`/`wr` are zero) this is just `rect`.
+        let (_, _, _, _, wl, wr) = notch_metrics(&rect, radii);
+        let draw_rect = Rect {
+            x: rect.x - wl,
+            y: rect.y,
+            w: rect.w + wl + wr,
+            h: rect.h,
+        };
         // Cover crops the source to the tile's aspect, so a wide picture fills
         // a square tile without stretching; the layer mask rounds the corners.
         let crop = if cover {
@@ -1526,7 +1538,7 @@ impl Renderer {
             if w <= 0.0 || h <= 0.0 {
                 None
             } else {
-                let dest = rect.w / rect.h;
+                let dest = draw_rect.w / draw_rect.h;
                 let (sw, sh) = if w / h > dest {
                     (h * dest, h)
                 } else {
@@ -1577,7 +1589,7 @@ impl Renderer {
             unsafe {
                 target.DrawBitmap(
                     &bitmap,
-                    Some(&to_rect(rect)),
+                    Some(&to_rect(draw_rect)),
                     opacity.clamp(0.0, 1.0),
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     crop.as_ref().map(|c| c as *const _),
@@ -1606,7 +1618,7 @@ impl Renderer {
         unsafe {
             target.PushLayer(&parameters, &layer);
             if blur > 0.5 {
-                if self.draw_blurred(target, &bitmap, &rect, blur) {
+                if self.draw_blurred(target, &bitmap, &draw_rect, blur, crop.as_ref()) {
                     target.PopLayer();
                     return;
                 }
@@ -1614,7 +1626,7 @@ impl Renderer {
             }
             target.DrawBitmap(
                 &bitmap,
-                Some(&to_rect(rect)),
+                Some(&to_rect(draw_rect)),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 crop.as_ref().map(|c| c as *const _),
@@ -1628,8 +1640,13 @@ impl Renderer {
     /// be built, so the caller falls back to the plain bitmap.
     ///
     /// The effect samples in source pixels while `rect` is in DIPs, so the
-    /// device-context transform carries the stretch, and the sigma is scaled
-    /// back into source pixels to keep the blur the same optical size.
+    /// device-context transform carries the stretch, the source rect honours
+    /// the same cover crop as the unblurred path, and the sigma is scaled back
+    /// into source pixels to keep the blur the same optical size.
+    ///
+    /// `D2D1_BORDER_MODE_HARD` clamps at the bitmap edges. The default soft
+    /// border outputs a smaller image (shrunk by the blur radius on each edge),
+    /// which left the bottom and right edges of the blurred backdrop unfilled.
     ///
     /// # Safety
     /// `target` must be a valid Direct2D render target for this draw.
@@ -1639,6 +1656,7 @@ impl Renderer {
         bitmap: &ID2D1Bitmap,
         rect: &Rect,
         blur: f32,
+        crop: Option<&D2D_RECT_F>,
     ) -> bool {
         unsafe {
             let Ok(dc) = target.cast::<ID2D1DeviceContext>() else {
@@ -1651,8 +1669,29 @@ impl Renderer {
                 return false;
             };
             let px = bitmap.GetPixelSize();
-            let scale = rect.w / px.width.max(1) as f32;
-            let sigma = (blur * scale).max(0.1);
+            let source = crop.copied().unwrap_or(D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: px.width.max(1) as f32,
+                bottom: px.height.max(1) as f32,
+            });
+            let sx = (source.right - source.left).max(1.0);
+            let sy = (source.bottom - source.top).max(1.0);
+            // Logical px (DIPs of the target) per source pixel, and the
+            // optical blur expressed in source pixels: sigma is in the
+            // effect's input pixel space, so it has to shrink as the crop is
+            // stretched across `rect`.
+            let kx = rect.w / sx;
+            let ky = rect.h / sy;
+            let sigma = (blur / kx).max(0.1);
+            // The effect graph rasterises at the target DPI: its output's
+            // natural coordinate space is DIPs (source pixels * 96 / dpi), not
+            // source pixels. Without the dpi/96 factor the backdrop drew at
+            // 1/1.25 size, leaving the right and bottom of the panel dark.
+            let mut dpi_x = 96.0f32;
+            let mut dpi_y = 96.0f32;
+            let _ = target.GetDpi(&mut dpi_x, &mut dpi_y);
+            let dpi = (dpi_x / 96.0).max(0.01);
             effect.SetInput(0, &image, true);
             if effect
                 .SetValue(
@@ -1664,19 +1703,33 @@ impl Renderer {
             {
                 return false;
             }
+            if effect
+                .SetValue(
+                    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                    D2D1_PROPERTY_TYPE_ENUM,
+                    &(D2D1_BORDER_MODE_HARD.0 as u32).to_le_bytes(),
+                )
+                .is_err()
+            {
+                return false;
+            }
             let matrix = Matrix3x2 {
-                M11: scale,
+                M11: kx * dpi,
                 M12: 0.0,
                 M21: 0.0,
-                M22: rect.h / px.height.max(1) as f32,
-                M31: rect.x,
-                M32: rect.y,
+                M22: ky * dpi,
+                M31: rect.x - source.left * kx * dpi,
+                M32: rect.y - source.top * ky * dpi,
             };
             let Ok(output) = effect.cast::<ID2D1Image>() else {
                 return false;
             };
             // The frame may carry an ambient transform (window offset); compose
-            // with it and restore it, never clobber it with identity.
+            // with it and restore it, never clobber it with identity. Draw the
+            // whole effect output: the transform already maps the cover-cropped
+            // source rect exactly onto `rect` (the rest lands outside and the
+            // layer mask clips it). Passing the crop as `imageRectangle` made
+            // Direct2D paint only a thin strip at the top of the panel.
             let mut base = Matrix3x2::identity();
             dc.GetTransform(&mut base);
             let composed = Matrix3x2 {
