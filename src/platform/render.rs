@@ -649,16 +649,21 @@ impl Renderer {
         // bitmaps and geometries are device- or factory-level and survive.
         self.unbind_frame();
         // SAFETY: our own swapchain; no buffer references are outstanding.
+        // ResizeBuffers requires the flags the chain was created with:
+        // dropping FRAME_LATENCY_WAITABLE_OBJECT here fails with
+        // DXGI_ERROR_INVALID_CALL, and the old rebuild path left the window
+        // blank white after maximize/restore.
         let resized = unsafe {
             swapchain.ResizeBuffers(
                 0,
                 width,
                 height,
                 DXGI_FORMAT_UNKNOWN,
-                DXGI_SWAP_CHAIN_FLAG(0),
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
             )
         };
-        if resized.is_err() {
+        if let Err(error) = resized {
+            log::warn!("arc: ResizeBuffers failed ({error}); rebuilding the chain");
             // A failed resize can leave the chain unusable; rebuild once.
             self.rebuild(width, height);
         }
