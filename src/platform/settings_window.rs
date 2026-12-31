@@ -1,13 +1,10 @@
-//! The standalone Settings window — a frameless, macOS-style app window.
+//! The standalone Settings window — a standard Windows app window.
 //!
-//! No native caption: `WS_POPUP` + `WS_THICKFRAME` (keeps Aero Snap, resizing
-//! and the taskbar button via `WS_EX_APPWINDOW`), with `WM_NCCALCSIZE`
-//! answering 0 so the DirectComposition visual covers the whole window.
-//! `WM_NCHITTEST` hands the window back its chrome: resize borders on the
-//! edges, drag-to-move on the traffic-light strip and the pane header, and a
-//! plain client elsewhere — so the traffic lights, search field and rows stay
-//! clickable. Maximized, the default frame handling runs so the client fills
-//! the work area exactly (no white/black overscan on fullscreen).
+//! Uses the regular native caption bar (`WS_OVERLAPPEDWINDOW`): Windows draws
+//! the app icon, title and the minimise / maximise / close buttons, handles
+//! title-bar dragging, Aero Snap, edge resizing and rounded corners, and the
+//! DirectComposition visual covers only the client area (the macOS-style
+//! sidebar and settings content live there).
 //!
 //! The window owns its own [`Renderer`]. DirectComposition hangs the visual off
 //! this window's own target, so composing it never disturbs the island and
@@ -24,26 +21,26 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows::Win32::Graphics::Gdi::{ScreenToClient, HBRUSH};
+use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetWindowLongPtrW, IsIconic,
-    IsWindowVisible, IsZoomed, LoadIconW, PeekMessageW, RegisterClassExW, SetForegroundWindow,
+    IsWindowVisible, LoadIconW, PeekMessageW, RegisterClassExW, SetForegroundWindow,
     SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA,
-    MINMAXINFO, MSG, PM_REMOVE, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CHAR,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_SETFOCUS, WM_SIZE,
-    WNDCLASSEXW, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME, WS_VISIBLE,
+    MINMAXINFO, MSG, PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WS_VISIBLE,
 };
 
 use super::render::Renderer;
 use crate::core::scene::Frame;
-use crate::ui::settings::NcZone;
 
 /// Window class name, registered once per process.
 const CLASS_NAME: &str = "ArcSettingsWindow";
@@ -53,25 +50,9 @@ const WINDOW_TITLE: &str = "Arc Settings";
 /// inlining the value avoids pulling that whole feature for one constant.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-// Hit-test codes returned from `WM_NCHITTEST` (winuser.h), as plain isize so
-// they don't depend on how the bindings wrap the HT enum.
-const HTCLIENT: isize = 1;
-const HTCAPTION: isize = 2;
-const HTLEFT: isize = 10;
-const HTRIGHT: isize = 11;
-const HTTOP: isize = 12;
-const HTTOPLEFT: isize = 13;
-const HTTOPRIGHT: isize = 14;
-const HTBOTTOM: isize = 15;
-const HTBOTTOMLEFT: isize = 16;
-const HTBOTTOMRIGHT: isize = 17;
-
-/// `DWMWA_WINDOW_CORNER_PREFERENCE` = 33, `DWMWA_BORDER_COLOR` = 34.
+/// `DWMWA_WINDOW_CORNER_PREFERENCE` = 33.
 const DWMWA_WINDOW_CORNER_PREFERENCE: i32 = 33;
-const DWMWA_BORDER_COLOR: i32 = 34;
 const DWMWCP_ROUND: i32 = 2;
-/// `DWMWA_COLOR_NONE`: suppress the default 1px DWM border.
-const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
 /// Wheel notches per scroll step — the unit `WM_MOUSEWHEEL` reports in.
 pub const WHEEL_DELTA: i32 = 120;
@@ -162,8 +143,7 @@ pub fn system_theme_light() -> bool {
         .unwrap_or(false)
 }
 
-/// Tell DWM how to treat the frameless window: rounded corners on Win11,
-/// no default border, dark-mode frame hints for the shadow.
+/// Tell DWM to use the dark/light native frame and rounded Win11 corners.
 fn apply_theme_attrs(hwnd: HWND, light: bool) {
     unsafe {
         let dark: i32 = i32::from(!light);
@@ -179,13 +159,6 @@ fn apply_theme_attrs(hwnd: HWND, light: bool) {
             windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(DWMWA_WINDOW_CORNER_PREFERENCE),
             &pref as *const i32 as *const _,
             std::mem::size_of::<i32>() as u32,
-        );
-        let border: u32 = DWMWA_COLOR_NONE;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(DWMWA_BORDER_COLOR),
-            &border as *const u32 as *const _,
-            std::mem::size_of::<u32>() as u32,
         );
     }
 }
@@ -268,51 +241,14 @@ fn hide(hwnd: HWND) {
 extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
-        // Frameless client: restored, the whole window rect is client area.
-        // Maximized, leave the default handling alone so the client fills the
-        // monitor/work area exactly and DWM owns the (offscreen) frame.
-        WM_NCCALCSIZE => {
-            if wparam.0 != 0 && !unsafe { IsZoomed(hwnd).as_bool() } {
-                LRESULT(0)
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
-        }
-        // Custom chrome hit-testing: resize edges, drag strips, live client.
-        WM_NCHITTEST => {
-            let (sx, sy) = point_xy(lparam);
-            let mut pt = POINT { x: sx, y: sy };
-            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
-            let Some(state) = userdata(hwnd) else {
-                return LRESULT(HTCLIENT);
-            };
-            let scale = state.scale.max(0.01);
-            let fw = state.physical.0 as f32 / scale;
-            let fh = state.physical.1 as f32 / scale;
-            let lx = pt.x as f32 / scale;
-            let ly = pt.y as f32 / scale;
-            let maximized = unsafe { IsZoomed(hwnd).as_bool() };
-            let code = match crate::ui::settings::nc_hit(fw, fh, lx, ly, maximized) {
-                NcZone::Client => HTCLIENT,
-                NcZone::Caption => HTCAPTION,
-                NcZone::Left => HTLEFT,
-                NcZone::Right => HTRIGHT,
-                NcZone::Top => HTTOP,
-                NcZone::Bottom => HTBOTTOM,
-                NcZone::TopLeft => HTTOPLEFT,
-                NcZone::TopRight => HTTOPRIGHT,
-                NcZone::BottomLeft => HTBOTTOMLEFT,
-                NcZone::BottomRight => HTBOTTOMRIGHT,
-            };
-            LRESULT(code)
-        }
         WM_GETMINMAXINFO => {
             if lparam.0 != 0 {
                 let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
                 if let Some(state) = userdata(hwnd) {
                     let s = state.scale.max(0.5);
-                    mmi.ptMinTrackSize.x = (MIN_LOGICAL_W * s).round() as i32;
-                    mmi.ptMinTrackSize.y = (MIN_LOGICAL_H * s).round() as i32;
+                    let (mw, mh) = outer_px(MIN_LOGICAL_W * s, MIN_LOGICAL_H * s, s);
+                    mmi.ptMinTrackSize.x = mw;
+                    mmi.ptMinTrackSize.y = mh;
                 }
             }
             LRESULT(0)
@@ -416,6 +352,28 @@ fn client_px(scale: f32) -> (i32, i32) {
     )
 }
 
+/// Outer window size that gives a `cw` x `ch` physical client area once the
+/// native Windows caption bar and resize borders are added.
+fn outer_px(cw: f32, ch: f32, scale: f32) -> (i32, i32) {
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: cw.round().max(1.0) as i32,
+        bottom: ch.round().max(1.0) as i32,
+    };
+    let dpi = (scale * 96.0).round().max(96.0) as u32;
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(
+            &mut r,
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            false,
+            WS_EX_APPWINDOW,
+            dpi,
+        );
+    }
+    ((r.right - r.left).max(1), (r.bottom - r.top).max(1))
+}
+
 impl SettingsWindow {
     pub fn open() -> Option<Self> {
         if !register_class() {
@@ -427,13 +385,12 @@ impl SettingsWindow {
         let title = wide(WINDOW_TITLE);
         let dpi = unsafe { GetDpiForSystem() };
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-        // Frameless, resizable, snappable: no caption (drawn by us), thick
-        // frame kept for resize/snap behaviour, app window so it gets a
-        // taskbar button and Alt-Tab entry.
-        let style =
-            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_VISIBLE;
+        // Regular Windows app window: native caption bar with minimise /
+        // maximise / close, resize borders, Aero Snap and the taskbar button.
+        let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
         let exstyle = WS_EX_APPWINDOW;
-        let (w, h) = client_px(scale);
+        let (cw, ch) = client_px(scale);
+        let (w, h) = outer_px(cw as f32, ch as f32, scale);
 
         let created = unsafe {
             CreateWindowExW(
@@ -468,7 +425,7 @@ impl SettingsWindow {
 
         let mut state = Box::new(WinState {
             events: Vec::new(),
-            physical: (w.max(1) as u32, h.max(1) as u32),
+            physical: (cw.max(1) as u32, ch.max(1) as u32),
             scale,
             tracking: false,
             light,
@@ -541,29 +498,10 @@ impl SettingsWindow {
         }
     }
 
-    /// Hide the window (red traffic light / close). The window object and its
+    /// Hide the window (close button / WM_CLOSE). The window object and its
     /// renderer stay alive, so reopening is instant.
     pub fn hide(&mut self) {
         hide(self.hwnd);
-    }
-
-    /// Minimize to the taskbar (yellow traffic light).
-    pub fn minimize(&mut self) {
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-        }
-    }
-
-    /// Maximize or restore (green traffic light / double-click on the chrome).
-    pub fn toggle_maximize(&mut self) {
-        unsafe {
-            let cmd = if IsZoomed(self.hwnd).as_bool() {
-                SW_RESTORE
-            } else {
-                SW_MAXIMIZE
-            };
-            let _ = ShowWindow(self.hwnd, cmd);
-        }
     }
 
     pub fn visible(&self) -> bool {
@@ -620,6 +558,14 @@ mod tests {
     fn client_px_scales_with_dpi() {
         assert_eq!(client_px(1.0), (1000, 700));
         assert_eq!(client_px(1.25), (1250, 875));
+    }
+
+    #[test]
+    fn native_caption_adds_to_the_outer_window_size() {
+        let (cw, ch) = client_px(1.0);
+        let (ow, oh) = outer_px(cw as f32, ch as f32, 1.0);
+        assert!(ow > cw, "outer width includes the native frame");
+        assert!(oh > ch, "outer height includes the native caption");
     }
 
     #[test]

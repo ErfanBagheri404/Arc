@@ -87,10 +87,7 @@ fn apply_settings_action(
         ui::settings::Action::Section(_)
         | ui::settings::Action::SearchFocus
         | ui::settings::Action::ClearSearch
-        | ui::settings::Action::SearchHit(_)
-        | ui::settings::Action::WinClose
-        | ui::settings::Action::WinMinimize
-        | ui::settings::Action::WinMaximize => None,
+        | ui::settings::Action::SearchHit(_) => None,
         ui::settings::Action::ClipToggle => {
             let next = !clip.enabled();
             clip.set_enabled(next);
@@ -262,8 +259,6 @@ struct SettingsUi {
     tab_t: f32,
     /// Windows app theme: true = light palette.
     light: bool,
-    /// Window activation, so traffic lights grey out when inactive.
-    focused: bool,
 }
 
 /// Build the Settings sheet's state for one paint: the knobs' current values
@@ -311,7 +306,6 @@ fn settings_model(
         hover_t: sui.hover_t,
         tab_t: sui.tab_t,
         light: sui.light,
-        focused: sui.focused,
     }
 }
 
@@ -1192,7 +1186,6 @@ pub fn run() -> std::process::ExitCode {
     let mut settings_ui = SettingsUi {
         tab_t: 1.0,
         light: settings_window::system_theme_light(),
-        focused: false,
         ..Default::default()
     };
     let mut last_caret_blink = Instant::now();
@@ -4399,7 +4392,6 @@ pub fn run() -> std::process::ExitCode {
             };
             if settings_win.is_some() {
                 settings_ui.light = settings_window::system_theme_light();
-                settings_ui.focused = true;
             }
             settings_dirty = true;
         }
@@ -4462,19 +4454,6 @@ pub fn run() -> std::process::ExitCode {
                             &settings_ui,
                         );
                         match ui::settings::window_hit(fw, fh, &model, x, y) {
-                            Some(ui::settings::Action::WinClose) => {
-                                settings_ui.focus = false;
-                                settings_ui.hover = None;
-                                win.hide();
-                            }
-                            Some(ui::settings::Action::WinMinimize) => {
-                                settings_ui.focus = false;
-                                win.minimize();
-                            }
-                            Some(ui::settings::Action::WinMaximize) => {
-                                settings_ui.focus = false;
-                                win.toggle_maximize();
-                            }
                             Some(ui::settings::Action::SearchFocus) => {
                                 settings_ui.focus = true;
                                 last_caret_blink = Instant::now();
@@ -4599,7 +4578,6 @@ pub fn run() -> std::process::ExitCode {
                     }
                     SettingsEvent::Char(_) => {}
                     SettingsEvent::Focus(on) => {
-                        settings_ui.focused = on;
                         if !on {
                             settings_ui.focus = false;
                         }

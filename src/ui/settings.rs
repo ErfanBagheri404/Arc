@@ -1,10 +1,10 @@
 //! Settings: the tray's "Settings…" window, macOS System Settings style.
 //!
-//! A real top-level window (the platform side owns the frameless chrome,
-//! traffic-light hit testing and resizing). Left: a translucent sidebar with
-//! the traffic lights, Arc's icon lockup, a working search field and the
-//! section list, each row wearing a colourful rounded-square tile with a
-//! white glyph. Right: the selected section, laid out as grouped cards —
+//! A real top-level window with the regular Windows caption bar (minimise,
+//! maximise, close). Left: a translucent sidebar with Arc's icon lockup, a
+//! working search field and the section list, each row wearing a colourful
+//! rounded-square tile with a white glyph. Right: the selected section, laid
+//! out as grouped cards —
 //! hairline-divided rows, macOS switches, steppers and push buttons.
 //!
 //! Two palettes (light / dark) follow the Windows app theme; the app passes
@@ -48,17 +48,13 @@ const CARD_GAP: f32 = 20.0;
 const CAP_GAP: f32 = 12.0;
 
 // ---- sidebar geometry ----
-const LIGHTS_Y: f32 = 27.0;
-const LIGHTS_D: f32 = 14.0;
-const LIGHT_XS: [f32; 3] = [27.0, 51.0, 75.0];
-const LIGHT_HIT: f32 = 26.0;
 const BRAND_X: f32 = 20.0;
-const BRAND_Y: f32 = 58.0;
+const BRAND_Y: f32 = 20.0;
 const APPICON: f32 = 42.0;
 const SEARCH_X: f32 = 14.0;
-const SEARCH_Y: f32 = 114.0;
+const SEARCH_Y: f32 = 76.0;
 const SEARCH_H: f32 = 36.0;
-const NAV_TOP: f32 = 164.0;
+const NAV_TOP: f32 = 126.0;
 const ITEM_H: f32 = 46.0;
 const ITEM_GAP: f32 = 4.0;
 const ITEM_X: f32 = 12.0;
@@ -179,75 +175,6 @@ pub fn tts_speed_snapped(raw: f64) -> f64 {
     (TTS_SPEED_MIN + steps * TTS_SPEED_STEP).clamp(TTS_SPEED_MIN, TTS_SPEED_MAX)
 }
 
-/// Which non-client zone a point is in, used by the window procedure for
-/// hit-testing, dragging and edge resizing. Coordinates are logical px in
-/// window space.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NcZone {
-    Client,
-    Caption,
-    Left,
-    Right,
-    Top,
-    Bottom,
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
-}
-
-const RESIZE_B: f32 = 6.0;
-const RESIZE_C: f32 = 12.0;
-
-/// Classify a logical-space point against the frameless window's chrome:
-/// a thin resize border on the edges/corners (when not maximized), and two
-/// caption strips — the sidebar top (traffic lights excluded, they stay
-/// clickable) and the right pane's header.
-pub fn nc_hit(fw: f32, fh: f32, x: f32, y: f32, maximized: bool) -> NcZone {
-    if !maximized {
-        let l = x < RESIZE_B;
-        let r = x >= fw - RESIZE_B;
-        let t = y < RESIZE_B;
-        let b = y >= fh - RESIZE_B;
-        let ct = y < RESIZE_C;
-        let cb = y >= fh - RESIZE_C;
-        if l && ct {
-            return NcZone::TopLeft;
-        }
-        if r && ct {
-            return NcZone::TopRight;
-        }
-        if l && cb {
-            return NcZone::BottomLeft;
-        }
-        if r && cb {
-            return NcZone::BottomRight;
-        }
-        if l {
-            return NcZone::Left;
-        }
-        if r {
-            return NcZone::Right;
-        }
-        if t {
-            return NcZone::Top;
-        }
-        if b {
-            return NcZone::Bottom;
-        }
-    }
-    if x < SIDEBAR_W && y < SEARCH_Y + 4.0 {
-        let on_light = (0..3).any(|i| light_hit(i).contains(x, y));
-        if !on_light && !search_rect().contains(x, y) {
-            return NcZone::Caption;
-        }
-    }
-    if x >= SIDEBAR_W && x <= fw + 1.0 && y < HDR_BOTTOM - 4.0 {
-        return NcZone::Caption;
-    }
-    NcZone::Client
-}
-
 /// Map the persisted `settings_pane` name (or the legacy numeric
 /// `settings_section` index from the five-tab layout) onto the new tabs.
 pub fn section_from_saved(pane: &str, legacy_index: f64) -> usize {
@@ -303,12 +230,6 @@ pub enum Action {
     ClearSearch,
     /// A search result clicked: jump straight to this section.
     SearchHit(usize),
-    /// Close the window (red traffic light).
-    WinClose,
-    /// Minimize the window (yellow traffic light).
-    WinMinimize,
-    /// Maximize / restore the window (green traffic light).
-    WinMaximize,
 }
 
 /// One row of the Voice section: a mesm-tts speaker and its state.
@@ -356,8 +277,6 @@ pub struct Model {
     pub tab_t: f32,
     /// Follow the Windows app theme: `true` = light palette, `false` = dark.
     pub light: bool,
-    /// Window has keyboard focus; inactive windows grey out the traffic lights.
-    pub focused: bool,
 }
 
 /// One paint of the sheet: draw list, hit list, and the total content height
@@ -392,7 +311,6 @@ struct Palette {
     val: Rgba,
     hover: Rgba,
     swatch_ring: Rgba,
-    win_off: Rgba,
     scroll: Rgba,
     knob_shadow: Rgba,
     wall_a: Rgba,
@@ -442,7 +360,6 @@ impl Palette {
                 val: rgb(85.0, 85.0, 92.0),
                 hover: Rgba::rgba(0.0, 0.0, 0.0, 0.055),
                 swatch_ring: Rgba::rgba(0.0, 0.0, 0.0, 0.14),
-                win_off: rgb(209.0, 209.0, 214.0),
                 scroll: Rgba::rgba(0.0, 0.0, 0.0, 0.22),
                 knob_shadow: Rgba::rgba(0.0, 0.0, 0.0, 0.18),
                 wall_a: rgb(232.0, 238.0, 252.0),
@@ -471,7 +388,6 @@ impl Palette {
                 val: rgb(184.0, 184.0, 192.0),
                 hover: Rgba::rgba(1.0, 1.0, 1.0, 0.06),
                 swatch_ring: Rgba::rgba(1.0, 1.0, 1.0, 0.16),
-                win_off: rgb(84.0, 85.0, 92.0),
                 scroll: Rgba::rgba(1.0, 1.0, 1.0, 0.26),
                 knob_shadow: Rgba::rgba(0.0, 0.0, 0.0, 0.35),
                 wall_a: rgb(28.0, 36.0, 72.0),
@@ -502,16 +418,6 @@ fn st(size: f32, weight: Weight, color: Rgba) -> TextStyle {
 fn center(mut s: TextStyle) -> TextStyle {
     s.align = Align::Center;
     s
-}
-
-/// Hit rect of the i-th traffic light (0 close, 1 minimize, 2 zoom).
-fn light_hit(i: usize) -> Rect {
-    Rect::new(
-        LIGHT_XS[i] - LIGHT_HIT * 0.5,
-        LIGHTS_Y - LIGHT_HIT * 0.5,
-        LIGHT_HIT,
-        LIGHT_HIT,
-    )
 }
 
 fn search_rect() -> Rect {
@@ -1508,64 +1414,6 @@ fn tile_nodes(ctx: &Ctx, out: &mut Vec<Node>, r: Rect, i: usize, glyph: &'static
 fn sidebar_nodes(p: &Palette, chrome: &Ctx, _fw: f32, fh: f32, model: &Model) -> Block {
     let mut blk = Block::new();
     let mut out = Vec::new();
-
-    // Traffic lights.
-    let active = model.focused;
-    let hot = matches!(
-        model.hover,
-        Some(Action::WinClose) | Some(Action::WinMinimize) | Some(Action::WinMaximize)
-    );
-    let colors = [
-        rgb(255.0, 95.0, 87.0),
-        rgb(254.0, 188.0, 46.0),
-        rgb(40.0, 200.0, 64.0),
-    ];
-    let ink = Rgba::rgba(0.0, 0.0, 0.0, 0.56);
-    for i in 0..3 {
-        let cx = LIGHT_XS[i];
-        let circle = Rect::new(
-            cx - LIGHTS_D * 0.5,
-            LIGHTS_Y - LIGHTS_D * 0.5,
-            LIGHTS_D,
-            LIGHTS_D,
-        );
-        push_rr(
-            chrome,
-            &mut out,
-            circle,
-            LIGHTS_D * 0.5,
-            if active { colors[i] } else { p.win_off },
-        );
-        if active && hot {
-            match i {
-                0 => push_glyph(
-                    chrome,
-                    &mut out,
-                    Rect::new(cx - 4.5, LIGHTS_Y - 4.5, 9.0, 9.0),
-                    "x",
-                    ink,
-                ),
-                1 => push_rr(
-                    chrome,
-                    &mut out,
-                    Rect::new(cx - 4.0, LIGHTS_Y - 0.8, 8.0, 1.6),
-                    0.8,
-                    ink,
-                ),
-                _ => push_stroke(
-                    chrome,
-                    &mut out,
-                    Rect::new(cx - 4.0, LIGHTS_Y - 4.0, 8.0, 8.0),
-                    2.0,
-                    ink,
-                    1.5,
-                ),
-            }
-        }
-    }
-    push_hit(chrome, &mut blk.hits, light_hit(0), Action::WinClose);
-    push_hit(chrome, &mut blk.hits, light_hit(1), Action::WinMinimize);
-    push_hit(chrome, &mut blk.hits, light_hit(2), Action::WinMaximize);
 
     // Brand lockup: Arc's own icon on a dark tile, wordmark, "Settings".
     let tile = Rect::new(BRAND_X, BRAND_Y, APPICON, APPICON);
@@ -3023,7 +2871,6 @@ mod tests {
             hover_t: 0.0,
             tab_t: 1.0,
             light: false,
-            focused: true,
         }
     }
 
@@ -3113,7 +2960,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_has_brand_search_and_traffic_lights() {
+    fn sidebar_has_brand_and_search_with_native_window_buttons() {
         let m = model();
         let sh = sheet(1000.0, 700.0, &m);
         let t = sheet_texts(&sh);
@@ -3126,18 +2973,8 @@ mod tests {
             window_hit(1000.0, 700.0, &m, sr.x + sr.w * 0.5, sr.y + sr.h * 0.5),
             Some(Action::SearchFocus)
         );
-        assert_eq!(
-            window_hit(1000.0, 700.0, &m, LIGHT_XS[0], LIGHTS_Y),
-            Some(Action::WinClose)
-        );
-        assert_eq!(
-            window_hit(1000.0, 700.0, &m, LIGHT_XS[1], LIGHTS_Y),
-            Some(Action::WinMinimize)
-        );
-        assert_eq!(
-            window_hit(1000.0, 700.0, &m, LIGHT_XS[2], LIGHTS_Y),
-            Some(Action::WinMaximize)
-        );
+        // Window buttons are the native Windows caption buttons, not drawn
+        // in the client; the sidebar's first hit target is the search field.
         // The app icon PNG is interned and drawn on its dark tile.
         assert!(sh.nodes.iter().any(|n| matches!(n, Node::Image { .. })));
     }
@@ -3612,45 +3449,6 @@ mod tests {
             .iter()
             .any(|x| x.starts_with("A dynamic-island-style overlay")));
         assert!(sh.nodes.iter().any(|n| matches!(n, Node::Image { .. })));
-    }
-
-    #[test]
-    fn window_chrome_zones_hit_test_correctly() {
-        let (fw, fh) = (1000.0, 700.0);
-        // Resize borders and corners when not maximized.
-        assert_eq!(nc_hit(fw, fh, 2.0, 300.0, false), NcZone::Left);
-        assert_eq!(nc_hit(fw, fh, 998.0, 300.0, false), NcZone::Right);
-        assert_eq!(nc_hit(fw, fh, 500.0, 2.0, false), NcZone::Top);
-        assert_eq!(nc_hit(fw, fh, 500.0, 698.0, false), NcZone::Bottom);
-        assert_eq!(nc_hit(fw, fh, 2.0, 2.0, false), NcZone::TopLeft);
-        assert_eq!(nc_hit(fw, fh, 998.0, 2.0, false), NcZone::TopRight);
-        assert_eq!(nc_hit(fw, fh, 2.0, 698.0, false), NcZone::BottomLeft);
-        assert_eq!(nc_hit(fw, fh, 998.0, 698.0, false), NcZone::BottomRight);
-        // Caption strips: sidebar top (lights excluded) and the pane header.
-        assert_eq!(nc_hit(fw, fh, 130.0, 30.0, false), NcZone::Caption);
-        assert_eq!(
-            nc_hit(fw, fh, 130.0, 130.0, false),
-            NcZone::Client,
-            "search field is clickable"
-        );
-        assert_eq!(nc_hit(fw, fh, LIGHT_XS[0], LIGHTS_Y, false), NcZone::Client);
-        assert_eq!(nc_hit(fw, fh, 500.0, 40.0, false), NcZone::Caption);
-        assert_eq!(nc_hit(fw, fh, 500.0, 300.0, false), NcZone::Client);
-        assert_eq!(
-            nc_hit(fw, fh, 120.0, 250.0, false),
-            NcZone::Client,
-            "rail rows are clickable"
-        );
-        assert_eq!(
-            nc_hit(fw, fh, 100.0, 680.0, false),
-            NcZone::Client,
-            "footer not a border"
-        );
-        // Maximized: no resize borders, caption strips still drag.
-        assert_eq!(nc_hit(fw, fh, 2.0, 300.0, true), NcZone::Client);
-        assert_eq!(nc_hit(fw, fh, 500.0, 2.0, true), NcZone::Caption);
-        assert_eq!(nc_hit(fw, fh, 998.0, 300.0, true), NcZone::Client);
-        assert_eq!(nc_hit(fw, fh, 500.0, 300.0, true), NcZone::Client);
     }
 
     #[test]
