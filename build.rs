@@ -37,6 +37,7 @@ fn find_rc() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=assets/arc-icon.ico");
+    println!("cargo:rerun-if-changed=assets/arc-icon-dark.ico");
     if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() != Some("windows") {
         return;
     }

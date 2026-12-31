@@ -22,21 +22,22 @@ use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+    DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow,
-};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetWindowLongPtrW, IsIconic,
-    IsWindowVisible, LoadIconW, PeekMessageW, RegisterClassExW, SetForegroundWindow,
+    IsWindowVisible, LoadIconW, PeekMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA,
-    MINMAXINFO, MSG, PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE,
+    ICON_SMALL, MINMAXINFO, MSG, PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_EX_APPWINDOW,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use super::render::Renderer;
@@ -143,8 +144,68 @@ pub fn system_theme_light() -> bool {
         .unwrap_or(false)
 }
 
-/// Tell DWM to use the dark/light native frame and rounded Win11 corners.
+/// A Win32 `COLORREF` (`0x00BBGGRR`) from sRGB components.
+const fn colorref(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+
+/// Native caption (background, title text) and frame colours matched to the
+/// Settings sheet palette — the caption merges with the sidebar.
+fn caption_colors(light: bool) -> (u32, u32, u32) {
+    if light {
+        // sidebar rgb(231,231,238) · ink rgb(29,29,31) · outer rgb(207,208,216)
+        (
+            colorref(231, 231, 238),
+            colorref(29, 29, 31),
+            colorref(207, 208, 216),
+        )
+    } else {
+        // sidebar rgb(42,43,48) · ink rgb(245,245,247) · outer rgb(12,12,16)
+        (
+            colorref(42, 43, 48),
+            colorref(245, 245, 247),
+            colorref(12, 12, 16),
+        )
+    }
+}
+
+/// Icon resource drawn in the native caption: Arc's white glyph in dark mode
+/// and the ink glyph (ID 2) in light mode so it stays visible on the light
+/// caption.
+fn caption_icon_id(light: bool) -> usize {
+    if light {
+        2
+    } else {
+        1
+    }
+}
+
+/// Swap the native caption's small icon to the glyph that contrasts with the
+/// current caption colour.
+fn set_caption_icon(hwnd: HWND, light: bool) {
+    let Ok(module) = (unsafe { GetModuleHandleW(PCWSTR::null()) }) else {
+        return;
+    };
+    let id = caption_icon_id(light);
+    // LoadIconW hands back a shared icon sized from the system small-icon
+    // metric — no DestroyIcon needed, same loader as the class icons.
+    if let Ok(icon) = unsafe { LoadIconW(Some(HINSTANCE::from(module)), PCWSTR(id as *const u16)) }
+    {
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
+    }
+}
+
+/// Tell DWM to use the dark/light native frame, palette-matched caption/frame
+/// colours and rounded Win11 corners.
 fn apply_theme_attrs(hwnd: HWND, light: bool) {
+    let (caption, text, border) = caption_colors(light);
     unsafe {
         let dark: i32 = i32::from(!light);
         let _ = DwmSetWindowAttribute(
@@ -153,6 +214,20 @@ fn apply_theme_attrs(hwnd: HWND, light: bool) {
             &dark as *const i32 as *const _,
             std::mem::size_of::<i32>() as u32,
         );
+        // Windows 11 22000+ honours custom caption, title-text and border
+        // colours; older builds reject these and keep the immersive frame.
+        for (attr, value) in [
+            (DWMWA_CAPTION_COLOR, caption),
+            (DWMWA_TEXT_COLOR, text),
+            (DWMWA_BORDER_COLOR, border),
+        ] {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                &value as *const u32 as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
         let pref: i32 = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -160,6 +235,7 @@ fn apply_theme_attrs(hwnd: HWND, light: bool) {
             &pref as *const i32 as *const _,
             std::mem::size_of::<i32>() as u32,
         );
+        set_caption_icon(hwnd, light);
     }
 }
 
@@ -566,6 +642,35 @@ mod tests {
         let (ow, oh) = outer_px(cw as f32, ch as f32, 1.0);
         assert!(ow > cw, "outer width includes the native frame");
         assert!(oh > ch, "outer height includes the native caption");
+    }
+
+    #[test]
+    fn native_caption_colours_match_the_settings_palette() {
+        let rgb = |c: u32| {
+            (
+                (c & 0xff) as u8,
+                ((c >> 8) & 0xff) as u8,
+                ((c >> 16) & 0xff) as u8,
+            )
+        };
+        let (cap, text, border) = caption_colors(true);
+        assert_eq!(rgb(cap), (231, 231, 238), "light caption = sidebar");
+        assert_eq!(rgb(text), (29, 29, 31), "light title text = ink");
+        assert_eq!(rgb(border), (207, 208, 216), "light border = outer");
+        let (cap, text, border) = caption_colors(false);
+        assert_eq!(rgb(cap), (42, 43, 48), "dark caption = sidebar");
+        assert_eq!(rgb(text), (245, 245, 247), "dark title text = ink");
+        assert_eq!(rgb(border), (12, 12, 16), "dark border = outer");
+    }
+
+    #[test]
+    fn light_mode_caption_uses_the_ink_glyph_icon() {
+        assert_eq!(
+            caption_icon_id(false),
+            1,
+            "dark caption keeps the white glyph"
+        );
+        assert_eq!(caption_icon_id(true), 2, "light caption uses the ink glyph");
     }
 
     #[test]
