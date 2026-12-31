@@ -1266,6 +1266,7 @@ pub fn nodes(state: &ViewState, entry: &Entry, pr: Rect, anim: f32) -> Vec<Node>
                     opacity: alpha,
                     blur: 0.0,
                     cover: true,
+                    src: None,
                 });
                 out.push(stroke(
                     card,

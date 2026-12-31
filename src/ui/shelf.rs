@@ -580,6 +580,7 @@ fn card_face(fw: f32, fh: f32, r: Rect, item: &Item, with_label: bool, th: f32) 
             opacity: 1.0,
             blur: 0.0,
             cover: true,
+            src: None,
             rect: put(fw, fh, inner),
             handle: item.thumb,
             radii: CornerRadii::uniform(INNER_RADIUS),

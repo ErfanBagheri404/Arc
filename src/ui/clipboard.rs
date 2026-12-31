@@ -1188,6 +1188,7 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState, now: u64) -> Vec<N
                     opacity: 1.0,
                     blur: 0.0,
                     cover: true,
+                    src: None,
                 });
             } else if entry.is_image() {
                 hist_nodes.push(Node::GradientFill {
@@ -1317,6 +1318,7 @@ pub fn content(fw: f32, fh: f32, top: f32, state: &ViewState, now: u64) -> Vec<N
                     opacity: 1.0,
                     blur: 0.0,
                     cover: true,
+                    src: None,
                 });
             } else {
                 let ig = 11.0;

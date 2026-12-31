@@ -156,6 +156,10 @@ pub enum Node {
         /// Crop the source to `rect`'s aspect instead of stretching it, so a
         /// wide picture fills a square tile without distorting.
         cover: bool,
+        /// Optional source rectangle in bitmap pixels (like `Sprite::src`).
+        /// The bitmap is sampled from this window and stretched onto `rect`;
+        /// the mesh background uses it to drift over one cached texture.
+        src: Option<Rect>,
     },
     /// Sprite: a frame of an image (a spritesheet cell), cropped to `src`.
     Sprite {

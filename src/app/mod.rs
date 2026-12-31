@@ -632,6 +632,9 @@ const POWER_POLL: Duration = Duration::from_millis(500);
 const NET_POLL: Duration = Duration::from_secs(2);
 /// One display refresh at 60 Hz. Morph frames are paced to this.
 const FRAME_PERIOD: Duration = Duration::from_micros(16_667);
+/// Frame cadence for the unsettlingly slow Media mesh drift: 20 fps is plenty
+/// for 20–40 s loops and lets the UI thread spend most of each period parked.
+const AMBIENT_FRAME_PERIOD: Duration = Duration::from_millis(50);
 
 /// Arm a volume HUD when the master volume or mute state *changes*. Same rule as
 /// the battery: the transition is the event, holding the key just extends it.
@@ -2953,6 +2956,15 @@ pub fn run() -> std::process::ExitCode {
         // track is playing (placeholder art + fake title), so the pill row and
         // the auto-expand can be verified without a live media session.
         let snapshot = if std::env::var("ARC_DEMO_MEDIA").ok().as_deref() == Some("1") {
+            // Visual probe: point the demo at a real cover file so the
+            // art-dependent paths (mesh background, crossfade) can be verified
+            // without a live playback session. The mesh comes from the same
+            // palette extractor + 96px texture the worker uses.
+            let (demo_art, demo_mesh) = std::env::var("ARC_ART_DEMO")
+                .ok()
+                .and_then(|p| std::fs::read(p).ok())
+                .map(|bytes| crate::services::media::demo_art_handles(&bytes))
+                .map_or((None, None), |(art, mesh)| (Some(art), mesh));
             // Synced lyrics + accent, so the media tab's lyric column can be
             // verified without a live player that happens to have LRCLIB hits.
             crate::services::media::MediaState {
@@ -2979,13 +2991,8 @@ pub fn run() -> std::process::ExitCode {
                      [01:20.00] Counting exits as they go",
                 ),
                 accent: Some(crate::core::geom::Rgba::rgb(0.36, 0.55, 0.92)),
-                // Visual probe: point the demo at a real cover file so the
-                // art-dependent paths (media backdrop, blur) can be verified
-                // without a live playback session.
-                art: std::env::var("ARC_ART_DEMO")
-                    .ok()
-                    .and_then(|p| std::fs::read(p).ok())
-                    .map(|bytes| crate::core::imagedb::intern(&bytes).0),
+                art: demo_art,
+                mesh: demo_mesh,
                 ..Default::default()
             }
         } else {
@@ -3021,6 +3028,14 @@ pub fn run() -> std::process::ExitCode {
                 art_fade.set_target(1.0);
             }
             view.media = snapshot;
+            // A new track brings a new palette mesh: keep the outgoing texture
+            // and dissolve to the new one on the mesh clock.
+            let new_mesh = view.media.mesh;
+            if new_mesh != view.mesh_cur {
+                view.mesh_prev = if new_mesh.is_some() { view.mesh_cur } else { None };
+                view.mesh_cur = new_mesh;
+                view.mesh_t = if view.mesh_prev.is_some() { 0.0 } else { 1.0 };
+            }
             // A different lyric sheet is a hard cut: place the focus on the
             // new current line so the list does not roll in from the old
             // track's verse. Ordinary line changes ease below.
@@ -4023,8 +4038,19 @@ pub fn run() -> std::process::ExitCode {
         let media_bg_busy = media_bg_s.step(dt.as_secs_f32());
         view.media_bg_t = media_bg_s.value().clamp(0.0, 1.0);
         // The ambient light's own clock; wrapping on its loop keeps the sines
-        // precise and the seam invisible.
-        view.media_t = (view.media_t + dt.as_secs_f32()) % ui::AMBIENT_LOOP;
+        // precise and the seam invisible. It only ticks while the Media tab is
+        // open and music is actually playing, so pause/collapse freeze the
+        // mesh and ambient fields where they stand.
+        if view.media.playing && !view.ambient_off && view.active_tab == ui::MEDIA_TAB {
+            view.media_t = (view.media_t + dt.as_secs_f32()) % ui::AMBIENT_LOOP;
+        }
+        let mesh_busy = view.mesh_t < 1.0;
+        if mesh_busy {
+            view.mesh_t = (view.mesh_t + dt.as_secs_f32() / ui::MESH_FADE_SECS).min(1.0);
+            if view.mesh_t >= 1.0 {
+                view.mesh_prev = None;
+            }
+        }
         if view.art_prev.is_some() && !art_busy {
             view.art_prev = None;
             view.accent_prev = None;
@@ -4333,7 +4359,7 @@ pub fn run() -> std::process::ExitCode {
         let clip_scroll_busy =
             ui::clipboard::step_scroll(&mut view, dtf, chip_max, hist_max, clip_drag.is_some());
         let morph_dt = if hover_changed { 0.0 } else { dt.as_secs_f32() };
-        let animating = state.step_dt(morph_dt)
+        let active = state.step_dt(morph_dt)
             || swap_busy
             || viz_busy
             || pop_busy
@@ -4343,7 +4369,6 @@ pub fn run() -> std::process::ExitCode {
             || hud.in_flight()
             || art_busy
             || media_bg_busy
-            || ui::media_ambient(&view)
             || scroll_busy
             || ring_busy
             || battery_busy
@@ -4359,6 +4384,11 @@ pub fn run() -> std::process::ExitCode {
             || water_motion_busy
             || ctl_busy
             || (knob_busy && settings_win.as_ref().is_some_and(|w| w.visible()));
+        // Ambient mesh drift is the only thing still moving: run it on the slow
+        // 20 fps cadence. Any spring, hover morph or lyric tick above keeps the
+        // full 60 Hz loop.
+        let ambient_busy = mesh_busy || ui::media_ambient(&view);
+        let animating = active || ambient_busy;
 
         if std::env::var("ARC_DBG_SKIP")
             .ok()
@@ -4712,7 +4742,12 @@ pub fn run() -> std::process::ExitCode {
             // says 5 ms a frame. `timeBeginPeriod(1)` in `run` makes this
             // sleep land within a millisecond instead of rounding up to the
             // 15.6 ms system tick.
-            let deadline = frame_clock + FRAME_PERIOD;
+            let deadline = frame_clock
+                + if ambient_busy && !active {
+                    AMBIENT_FRAME_PERIOD
+                } else {
+                    FRAME_PERIOD
+                };
             frame_clock = if deadline.elapsed().as_millis() > 4 {
                 Instant::now()
             } else {

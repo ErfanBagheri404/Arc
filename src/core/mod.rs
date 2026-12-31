@@ -14,6 +14,8 @@ pub mod color;
 #[allow(dead_code)]
 pub mod geom;
 pub mod imagedb;
+pub mod mesh;
+pub mod palette;
 #[allow(dead_code)]
 pub mod scene;
 #[allow(dead_code)]

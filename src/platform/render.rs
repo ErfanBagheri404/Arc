@@ -917,7 +917,8 @@ impl Renderer {
                 opacity,
                 blur,
                 cover,
-            } => self.draw_image(target, *rect, *handle, *radii, *opacity, *blur, *cover),
+                src,
+            } => self.draw_image(target, *rect, *handle, *radii, *opacity, *blur, *cover, *src),
             Node::Frame {
                 rect,
                 radii,
@@ -1499,6 +1500,7 @@ impl Renderer {
         opacity: f32,
         blur: f32,
         cover: bool,
+        src: Option<Rect>,
     ) {
         if rect.w <= 0.0 || rect.h <= 0.0 {
             return;
@@ -1532,7 +1534,16 @@ impl Renderer {
         };
         // Cover crops the source to the tile's aspect, so a wide picture fills
         // a square tile without stretching; the layer mask rounds the corners.
-        let crop = if cover {
+        // An explicit source rect (mesh drift) samples a window of the cached
+        // bitmap instead.
+        let crop = if let Some(s) = src {
+            Some(D2D_RECT_F {
+                left: s.x,
+                top: s.y,
+                right: s.x + s.w,
+                bottom: s.y + s.h,
+            })
+        } else if cover {
             let size = unsafe { bitmap.GetSize() };
             let (w, h) = (size.width, size.height);
             if w <= 0.0 || h <= 0.0 {

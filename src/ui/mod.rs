@@ -361,6 +361,12 @@ pub struct ViewState {
     /// and wraps on [`AMBIENT_LOOP`], so the field clocks never lose float
     /// precision and the loop point is seamless.
     pub media_t: f32,
+    /// Handle of the mesh texture the Media background currently shows.
+    pub mesh_cur: Option<u64>,
+    /// Outgoing mesh while a track-change crossfade runs; `None` at rest.
+    pub mesh_prev: Option<u64>,
+    /// 0..1 crossfade progress between `mesh_prev` and `media.mesh`.
+    pub mesh_t: f32,
     /// The outgoing cover accent while the colour morphs with the art. The
     /// app holds this; `build` only sees `media.accent` already blended.
     pub accent_prev: Option<crate::core::geom::Rgba>,
@@ -1224,15 +1230,51 @@ const AMBIENT_PEAK: f32 = 0.09;
 /// visible jump.
 pub const AMBIENT_LOOP: f32 = 512.0;
 
-/// Whether the Media tab's ambient light should keep the frame loop awake:
-/// only on the fully open tab with a cover accent. A resting panel is
-/// otherwise event-driven, so this is the one thing that keeps it painting.
+/// Whether the Media tab's ambient motion should keep the frame loop awake:
+/// only on the fully open tab with a cover accent while music is playing —
+/// paused, collapsed, fullscreen-hidden or on another tab it freezes. A
+/// resting panel is otherwise event-driven, so this is the one thing that
+/// keeps it painting.
 pub fn media_ambient(state: &ViewState) -> bool {
     !state.ambient_off
+        && state.media.playing
         && state.active_tab == MEDIA_TAB
         && state.media_bg_t > 0.99
         && state.media.accent.is_some()
         && layout::openness(state.island_width, state.island_height) > 0.99
+}
+
+/// Wall-clock seconds of the mesh crossfade on a track change.
+pub const MESH_FADE_SECS: f32 = 0.8;
+
+/// One cached 96px mesh bitmap stretched over the Media body. The entire
+/// animation is a source window (`src`, in texture pixels) drifting and
+/// breathing inside the texture on loops that close on [`AMBIENT_LOOP`]:
+/// 24.4 s horizontal, 39.4 s vertical, 32 s zoom. `blur` stays 0 — the orbs
+/// are already soft in the bitmap — and the renderer only scales one texture.
+fn mesh_node(
+    handle: u64,
+    frame: Rect,
+    radii: CornerRadii,
+    t: f32,
+    phase: f32,
+    opacity: f32,
+) -> Node {
+    let s = crate::core::mesh::SIZE as f32;
+    let clock = |n: f32, off: f32| (t * std::f32::consts::TAU * n / AMBIENT_LOOP + off + phase).sin();
+    let win = 62.0 + 6.0 * clock(16.0, 0.7);
+    let span = (s - win) * 0.5 * 0.92;
+    let cx = s * 0.5 + span * clock(21.0, 0.0);
+    let cy = s * 0.5 + span * clock(13.0, 1.9);
+    Node::Image {
+        rect: frame,
+        handle: crate::core::scene::ImageHandle(handle),
+        radii,
+        opacity,
+        blur: 0.0,
+        cover: false,
+        src: Some(Rect::new(cx - win * 0.5, cy - win * 0.5, win, win)),
+    }
 }
 
 /// Ambient cover light for the resting Media tab: three wide fields that drift
@@ -1394,25 +1436,27 @@ pub fn build(state: &ViewState) -> Frame {
         }
     }
 
-    // 1a0b. Media backdrop: the cover itself as a blurred, breathing layer
-    //       under the whole expanded Media tab. Blur and opacity drift slowly
-    //       on `media_t`, so the backdrop moves without re-layout, and the
-    //       ambient fields above add the same cover accent drifting on top.
+    // 1a0b. Media backdrop: palette mesh orbs. The orbs (plus dark scrim,
+    //       vignette and faint grain) are baked once per track into a 96px
+    //       texture by `services::media`; per frame we only draw that bitmap
+    //       through a slowly drifting source window — no per-frame blur, no
+    //       gradient mesh, no shader. On a track change the outgoing mesh
+    //       dissolves into the new one on `mesh_t`.
     if state.active_tab == MEDIA_TAB {
-        if let Some(handle) = state.media.art {
-            let k = open * state.media_bg_t;
-            if k > 0.001 {
-                let t = state.media_t;
-                let blur = 30.0 + 8.0 * (t * 0.33).sin();
-                let opacity = (0.50 + 0.08 * (t * 0.21 + 1.3).sin()) * k;
-                scene.push(Node::Image {
-                    opacity,
-                    blur,
-                    cover: true,
-                    rect: frame,
-                    handle: crate::core::scene::ImageHandle(handle),
-                    radii: body_radii,
-                });
+        let k = open * state.media_bg_t;
+        if k > 0.001 {
+            let fade = state.mesh_t.clamp(0.0, 1.0);
+            if let Some(prev) = state.mesh_prev {
+                let o = k * (1.0 - fade);
+                if o > 0.001 {
+                    scene.push(mesh_node(prev, frame, body_radii, state.media_t, 2.4, o));
+                }
+            }
+            if let Some(handle) = state.media.mesh {
+                let o = k * if state.mesh_prev.is_some() { fade } else { 1.0 };
+                if o > 0.001 {
+                    scene.push(mesh_node(handle, frame, body_radii, state.media_t, 0.0, o));
+                }
             }
         }
     }
@@ -3168,6 +3212,7 @@ fn pill_media(fw: f32, fh: f32, state: &ViewState, alpha: f32) -> Vec<Node> {
             opacity: 1.0,
             blur: 0.0,
             cover: false,
+            src: None,
             rect: art_rect,
             handle: crate::core::scene::ImageHandle(handle),
             radii: CornerRadii::uniform(PILL_ART_RADIUS),
@@ -3748,6 +3793,7 @@ mod tests {
         let accent = Rgba::rgb(0.2, 0.6, 0.9);
         let mut v = view(MEDIA_TAB, None);
         v.media.accent = Some(accent);
+        v.media.playing = true;
         let fields = |v: &ViewState| {
             build(v)
                 .scene
@@ -3786,6 +3832,10 @@ mod tests {
                 "ambient light must stay under the text: {f:?}"
             );
         }
+        // Pause freezes the ambient clock too, not just collapse/tab-away.
+        v.media.playing = false;
+        assert!(!media_ambient(&v), "paused media freezes the ambient clock");
+        v.media.playing = true;
         // Closed tab, missing accent, collapsed pill: no light, no wake.
         v.media_bg_t = 0.0;
         assert!(fields(&v).is_empty());
@@ -3799,6 +3849,63 @@ mod tests {
         pill.media.accent = Some(accent);
         assert!(fields(&pill).is_empty(), "collapsed pill stays plain");
         assert!(!media_ambient(&pill));
+    }
+
+    #[test]
+    fn media_mesh_draws_one_cached_bitmap_with_drift_and_crossfade() {
+        let mesh_images = |v: &ViewState| {
+            build(v)
+                .scene
+                .nodes
+                .iter()
+                .filter_map(|n| match n {
+                    Node::Image {
+                        handle,
+                        opacity,
+                        blur,
+                        src: Some(src),
+                        ..
+                    } => Some((handle.0, *opacity, *blur, *src)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut v = view(MEDIA_TAB, None);
+        v.media_bg_t = 1.0;
+        v.media.accent = Some(Rgba::rgb(0.2, 0.6, 0.9));
+        v.media.playing = true;
+        v.media.mesh = Some(77);
+        v.mesh_cur = Some(77);
+        v.mesh_t = 1.0;
+        let one = mesh_images(&v);
+        assert_eq!(one.len(), 1, "one cached texture, not per-frame gradients");
+        assert_eq!(one[0].0, 77);
+        assert!((one[0].1 - 1.0).abs() < 1e-6);
+        assert_eq!(one[0].2, 0.0, "mesh is pre-blurred: zero per-frame blur");
+        let a = one[0].3;
+        assert!(a.x >= 0.0 && a.y >= 0.0 && a.x + a.w <= 96.0 && a.y + a.h <= 96.0);
+        assert!(a.w >= 54.0 && a.w <= 70.0, "zoom window: {a:?}");
+        v.media_t = 70.0;
+        let b = mesh_images(&v)[0].3;
+        assert!(
+            (a.x - b.x).abs() + (a.y - b.y).abs() > 0.5,
+            "drift must move the source window: {a:?} vs {b:?}"
+        );
+        // Track swap: outgoing mesh under, incoming over, complementary alpha.
+        v.mesh_prev = Some(55);
+        v.mesh_t = 0.25;
+        let two = mesh_images(&v);
+        assert_eq!(two.len(), 2);
+        let prev = two.iter().find(|m| m.0 == 55).expect("outgoing mesh");
+        let cur = two.iter().find(|m| m.0 == 77).expect("incoming mesh");
+        assert!((prev.1 - 0.75).abs() < 1e-4, "{prev:?}");
+        assert!((cur.1 - 0.25).abs() < 1e-4, "{cur:?}");
+        // Other tab or collapsed pill: never drawn.
+        v.active_tab = HOME_TAB;
+        assert!(mesh_images(&v).is_empty());
+        v.active_tab = MEDIA_TAB;
+        v.media_bg_t = 0.0;
+        assert!(mesh_images(&v).is_empty());
     }
 
     #[test]

@@ -38,6 +38,9 @@ pub struct MediaState {
     pub art: Option<u64>,
     /// Accent extracted from the art, when art exists.
     pub accent: Option<crate::core::geom::Rgba>,
+    /// Handle into `core::imagedb` for the 96px palette-mesh PNG, built once
+    /// per track alongside the accent.
+    pub mesh: Option<u64>,
     /// Time-synced lyrics for the current track (empty when none/unknown).
     pub lyrics: Vec<LyricLine>,
 }
@@ -153,7 +156,7 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
     // cover fetched for this track from the previous track's cover, which we
     // keep on screen during the first fetch instead of flashing a placeholder.
     let mut track_key: Option<String> = None;
-    let mut art: Option<(crate::core::scene::ImageHandle, crate::core::geom::Rgba)> = None;
+    let mut art: Option<FetchedArt> = None;
     let mut art_ready = false;
     let mut art_attempts: u32 = 0;
     let mut lyrics: Vec<LyricLine> = Vec::new();
@@ -245,9 +248,10 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                 // Carry the cover onto the snapshot (`read()` never produces
                 // artwork itself). On a fresh track this is still the previous
                 // cover until `fetch_art` returns below.
-                if let Some((handle, accent)) = art {
-                    snapshot.art = Some(handle.0);
-                    snapshot.accent = Some(accent);
+                if let Some(fetched) = art {
+                    snapshot.art = Some(fetched.art.0);
+                    snapshot.accent = Some(fetched.accent);
+                    snapshot.mesh = Some(fetched.mesh.0);
                 }
                 snapshot.lyrics = lyrics.clone();
                 // Publish the read before artwork: the cover fetch can do a
@@ -264,8 +268,8 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                     const ART_ATTEMPTS: u32 = 120;
                     if art_attempts < ART_ATTEMPTS {
                         art_attempts += 1;
-                        if let Some((handle, accent)) = fetch_art(&session) {
-                            art = Some((handle, accent));
+                        if let Some(fetched) = fetch_art(&session) {
+                            art = Some(fetched);
                             art_ready = true;
                         } else if art_attempts == 1 {
                             // First miss on a new track: drop the previous cover
@@ -276,8 +280,9 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                             log::warn!("media: no decodable artwork for {key:?}");
                         }
                     }
-                    snapshot.art = art.map(|(handle, _)| handle.0);
-                    snapshot.accent = art.map(|(_, accent)| accent);
+                    snapshot.art = art.as_ref().map(|a| a.art.0);
+                    snapshot.accent = art.as_ref().map(|a| a.accent);
+                    snapshot.mesh = art.as_ref().map(|a| a.mesh.0);
                     // Publish the fetched cover immediately -- do not wait for
                     // lyrics (now fetched off this thread) before the UI sees it.
                     if let Ok(mut guard) = state.lock() {
@@ -401,14 +406,22 @@ fn apply(
     }
 }
 
+/// Decoded cover handed to the worker's per-track cache.
+#[derive(Clone, Copy)]
+struct FetchedArt {
+    art: crate::core::scene::ImageHandle,
+    accent: crate::core::geom::Rgba,
+    mesh: crate::core::scene::ImageHandle,
+}
+
 /// Decode the cover into `core::imagedb` and extract its accent. Returns the
-/// handle plus accent, or `None` when the session has no thumbnail or it does
+/// handles plus accent, or `None` when the session has no thumbnail or it does
 /// not decode. A handle we cannot decode must never be published: the renderer
 /// caches a failed decode for the handle's lifetime, so it would paint the gray
 /// box until the track changed, with no second look.
 fn fetch_art(
     session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
-) -> Option<(crate::core::scene::ImageHandle, crate::core::geom::Rgba)> {
+) -> Option<FetchedArt> {
     let reference = session
         .TryGetMediaPropertiesAsync()
         .and_then(|op| op.join())
@@ -424,7 +437,14 @@ fn fetch_art(
     // display: WIC here and in the renderer agree on what they can read.
     let (pixels, w, h) = decode_rgba(&bytes)?;
     let accent = crate::core::color::extract_accent(&pixels, w, h);
-    Some((crate::core::imagedb::intern(&bytes), accent))
+    // Palette + 96px mesh are built once per track, off the UI thread.
+    let palette = crate::core::palette::extract(&pixels, w, h);
+    let mesh = crate::core::mesh::intern(&palette);
+    Some(FetchedArt {
+        art: crate::core::imagedb::intern(&bytes),
+        accent,
+        mesh,
+    })
 }
 
 fn read_stream(
@@ -481,6 +501,18 @@ where
     } else {
         Some(bytes)
     }
+}
+
+/// Intern cover art plus its palette mesh from raw encoded image bytes.
+/// Used by the `ARC_ART_DEMO` visual probe so the mesh background can be
+/// verified without a live media session.
+pub(crate) fn demo_art_handles(bytes: &[u8]) -> (u64, Option<u64>) {
+    let art = crate::core::imagedb::intern(bytes);
+    let mesh = decode_rgba(bytes).map(|(pixels, w, h)| {
+        let palette = crate::core::palette::extract(&pixels, w, h);
+        crate::core::mesh::intern(&palette).0
+    });
+    (art.0, mesh)
 }
 
 /// Minimal RGBA decode for accent extraction, via WIC. Mirrors the renderer's
@@ -801,10 +833,10 @@ mod tests {
                 );
                 let _ = std::fs::write("thumbnail-probe.bin", b);
             }
-            let art = fetch_art(&session).map(|(h, a)| (h.0, a.a));
+            let art = fetch_art(&session).map(|f| (f.art.0, f.accent.a, f.mesh.0));
             eprintln!("  fetch_art: {art:?}");
             for i in 0..3 {
-                let again = fetch_art(&session).map(|(h, a)| (h.0, a.a));
+                let again = fetch_art(&session).map(|f| (f.art.0, f.accent.a, f.mesh.0));
                 eprintln!("  fetch_art again[{i}]: {again:?}");
             }
         }
