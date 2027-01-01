@@ -18,10 +18,11 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows::core::GUID;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
     AUDCLNT_SHAREMODE_SHARED, WAVEFORMATEX,
@@ -29,9 +30,8 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
-use windows::core::GUID;
 
-use misaki_rs::{G2P, Language};
+use misaki_rs::{Language, G2P};
 use ort::session::Session;
 use ort::value::Tensor;
 
@@ -158,10 +158,60 @@ pub struct VoiceRow {
     pub busy: bool,
 }
 
+/// One in-flight spoken line: per-sentence (char_count, audio_seconds)
+/// segments plus the moment playback started. The app polls `progress()` to
+/// reveal the pill's text in step with what is being said.
+struct Speech {
+    started: Option<Instant>,
+    segments: Vec<(usize, f32)>,
+    total_chars: usize,
+}
+
 #[derive(Default)]
 struct State {
     busy: Option<&'static str>,
     version: u64,
+    speech: Option<Speech>,
+}
+
+/// Character fraction spoken after `elapsed` seconds of playback: each
+/// sentence owns its share of the audio and its share of the characters, so a
+/// long pause in one sentence never lets the text run ahead of the voice.
+pub fn char_frac_at(segments: &[(usize, f32)], elapsed: f32) -> f32 {
+    let total_chars: usize = segments.iter().map(|(c, _)| *c).sum();
+    if total_chars == 0 || elapsed <= 0.0 {
+        return 0.0;
+    }
+    let mut done_chars = 0.0f32;
+    let mut t = elapsed;
+    for (chars, dur) in segments {
+        let dur = dur.max(1e-4);
+        if t >= dur {
+            done_chars += *chars as f32;
+            t -= dur;
+        } else {
+            done_chars += *chars as f32 * (t / dur).clamp(0.0, 1.0);
+            break;
+        }
+    }
+    (done_chars / total_chars as f32).clamp(0.0, 1.0)
+}
+
+/// Progress of the line the worker is speaking, as a 0..1 character fraction,
+/// or `None` when nothing is being spoken. `0.0` while synthesis is still
+/// running (playback has not started yet), so the pill waits for the voice.
+pub fn progress() -> Option<f32> {
+    let st = state().lock().ok()?;
+    let sp = st.speech.as_ref()?;
+    let Some(started) = sp.started else {
+        return Some(0.0);
+    };
+    Some(char_frac_at(&sp.segments, started.elapsed().as_secs_f32()))
+}
+
+/// True while a spoken line is queued, synthesising or playing.
+pub fn speaking() -> bool {
+    state().lock().ok().is_some_and(|s| s.speech.is_some())
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -207,6 +257,20 @@ static TX: OnceLock<mpsc::Sender<Cmd>> = OnceLock::new();
 /// Set by `stop()`; the playback loop checks it every few ms.
 static STOP: AtomicBool = AtomicBool::new(false);
 
+/// Model speaking rate, as f32 bits. 1.0 is the voice's natural pace; the
+/// Settings sheet steps it and the synth tensor reads it per request.
+static SPEED: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+/// Set the speaking rate (0.6–1.6). Kept outside the worker so a change
+/// applies to the next line without rebuilding the ONNX session.
+pub fn set_speed(speed: f32) {
+    SPEED.store(speed.clamp(0.6, 1.6).to_bits(), Ordering::Relaxed);
+}
+
+pub fn speed() -> f32 {
+    f32::from_bits(SPEED.load(Ordering::Relaxed))
+}
+
 fn tx() -> &'static mpsc::Sender<Cmd> {
     TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Cmd>();
@@ -244,6 +308,9 @@ pub fn speak(text: &str, voice: &str) {
         return;
     }
     STOP.store(true, Ordering::SeqCst);
+    if let Ok(mut s) = state().lock() {
+        s.speech = None;
+    }
     let _ = tx().send(Cmd::Speak {
         text: text.to_string(),
         voice: v.id,
@@ -253,6 +320,9 @@ pub fn speak(text: &str, voice: &str) {
 /// Barge-in: cut whatever is playing. Takes effect within a few ms.
 pub fn stop() {
     STOP.store(true, Ordering::SeqCst);
+    if let Ok(mut s) = state().lock() {
+        s.speech = None;
+    }
 }
 
 fn worker(rx: mpsc::Receiver<Cmd>) {
@@ -305,14 +375,39 @@ fn worker(rx: mpsc::Receiver<Cmd>) {
                 }
                 let Some(e) = engine.as_mut() else { continue };
                 let t0 = Instant::now();
-                let synth = e.synth(&text, voice, &STOP);
+                let synth = e.synth_segments(&text, voice, &STOP);
                 match synth {
-                    Ok(samples) if !samples.is_empty() => {
+                    Ok(segs) if !segs.is_empty() => {
+                        let samples: Vec<f32> =
+                            segs.iter().flat_map(|(_, s)| s.iter().copied()).collect();
+                        let segments: Vec<(usize, f32)> = segs
+                            .iter()
+                            .map(|(chars, s)| (*chars, s.len() as f32 / SAMPLE_RATE as f32))
+                            .collect();
+                        let total_chars: usize =
+                            segments.iter().map(|(c, _)| *c).sum::<usize>().max(1);
+                        if let Ok(mut st) = state().lock() {
+                            st.speech = Some(Speech {
+                                started: None,
+                                segments,
+                                total_chars,
+                            });
+                        }
+                        bump();
                         let synth_done = Instant::now();
+                        if let Ok(mut st) = state().lock() {
+                            if let Some(sp) = st.speech.as_mut() {
+                                sp.started = Some(Instant::now());
+                            }
+                        }
                         let played = play(&samples, &STOP);
                         if let Err(e) = played {
                             log::warn!("tts: play: {e}");
                         }
+                        if let Ok(mut st) = state().lock() {
+                            st.speech = None;
+                        }
+                        bump();
                         if std::env::var("ARC_TTS_DEBUG").is_ok() {
                             let dur = samples.len() as f32 / SAMPLE_RATE as f32;
                             let ms = synth_done.duration_since(t0).as_millis();
@@ -371,9 +466,7 @@ impl Engine {
             let path = voice_path(voice);
             let mut builder = Session::builder(&self._env)
                 .map_err(|e| format!("session builder: {e}"))?
-                .with_optimization_level(
-                    ort::session::builder::GraphOptimizationLevel::Level3,
-                )
+                .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
                 .map_err(|e| format!("opt level: {e}"))?;
             let session = builder
                 .commit_from_file(&path)
@@ -383,20 +476,25 @@ impl Engine {
         Ok(&mut self.session.as_mut().expect("session loaded").1)
     }
 
-    /// text -> 24 kHz mono float32, levelled per the voice's gain_db.
-    fn synth(&mut self, text: &str, voice_id: &str, stop: &AtomicBool) -> Result<Vec<f32>, String> {
+    /// text -> per-sentence (char_count, 24 kHz mono float32) segments, each
+    /// levelled with the voice's gain_db. Sentence segmentation is what lets
+    /// the UI reveal characters in step with the audio clock.
+    fn synth_segments(
+        &mut self,
+        text: &str,
+        voice_id: &str,
+        stop: &AtomicBool,
+    ) -> Result<Vec<(usize, Vec<f32>)>, String> {
         let gain_db = voice_def(voice_id).map_or(0.0, |v| v.gain_db);
-        // Split first so a stopped line does no work for the rest.
         let sentences = split_sentences(&normalize(text));
-        let mut out: Vec<f32> = Vec::new();
+        let mut segs: Vec<(usize, Vec<f32>)> = Vec::new();
         for sentence in sentences {
             if stop.load(Ordering::Relaxed) {
                 return Ok(Vec::new());
             }
-            let (phonemes, _) = self
-                .g2p
-                .g2p(&sentence)
-                .map_err(|e| format!("g2p: {e}"))?;
+            let chars = sentence.chars().count().max(1);
+            let (phonemes, _) = self.g2p.g2p(&sentence).map_err(|e| format!("g2p: {e}"))?;
+            let mut piece: Vec<f32> = Vec::new();
             for chunk in split_phonemes(&phonemes, MAX_IDS - 12) {
                 let mut ids: Vec<i64> = Vec::with_capacity(chunk.len() + 2);
                 ids.push(0);
@@ -413,7 +511,7 @@ impl Engine {
                 let n = ids.len() as i64;
                 let input = Tensor::from_array((vec![1i64, n], ids))
                     .map_err(|e| format!("input tensor: {e}"))?;
-                let speed = Tensor::from_array((vec![1i64], vec![1.0f32]))
+                let speed = Tensor::from_array((vec![1i64], vec![speed()]))
                     .map_err(|e| format!("speed tensor: {e}"))?;
                 let outputs = session
                     .run(ort::inputs!["input_ids" => input, "speed" => speed])
@@ -421,13 +519,25 @@ impl Engine {
                 let (_, wav) = outputs[0]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| format!("waveform: {e}"))?;
-                out.extend_from_slice(wav);
-                // A short breath between chunks, so split sentences do not run
-                // together into one word.
-                out.extend(std::iter::repeat_n(0.0f32, SAMPLE_RATE as usize / 8));
+                piece.extend_from_slice(wav);
+                piece.extend(std::iter::repeat_n(0.0f32, SAMPLE_RATE as usize / 8));
+            }
+            if !piece.is_empty() {
+                apply_gain(&mut piece, gain_db);
+                segs.push((chars, piece));
             }
         }
-        apply_gain(&mut out, gain_db);
+        Ok(segs)
+    }
+
+    /// Flat synthesis used by probes/tests and callers that don't need
+    /// sentence timing.
+    fn synth(&mut self, text: &str, voice_id: &str, stop: &AtomicBool) -> Result<Vec<f32>, String> {
+        let segs = self.synth_segments(text, voice_id, stop)?;
+        let mut out = Vec::new();
+        for (_, s) in segs {
+            out.extend_from_slice(&s);
+        }
         Ok(out)
     }
 }
@@ -470,9 +580,12 @@ fn ort_dll() -> Option<PathBuf> {
     // one level up (build.rs copies the DLL to both the profile dir).
     let beside = std::env::current_exe().ok().and_then(|exe| {
         let dir = exe.parent()?.to_path_buf();
-        [dir.join("onnxruntime.dll"), dir.parent()?.join("onnxruntime.dll")]
-            .into_iter()
-            .find(|p| p.is_file())
+        [
+            dir.join("onnxruntime.dll"),
+            dir.parent()?.join("onnxruntime.dll"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
     });
     beside
 }
@@ -713,12 +826,10 @@ fn play(samples: &[f32], stop: &AtomicBool) -> Result<(), String> {
                 continue;
             }
             let n = avail.min(samples.len() - pos).min(buffer_frames);
-            let ptr = render.GetBuffer(n as u32).map_err(|e| format!("get buffer: {e}"))?;
-            std::ptr::copy_nonoverlapping(
-                samples[pos..].as_ptr(),
-                ptr as *mut f32,
-                n,
-            );
+            let ptr = render
+                .GetBuffer(n as u32)
+                .map_err(|e| format!("get buffer: {e}"))?;
+            std::ptr::copy_nonoverlapping(samples[pos..].as_ptr(), ptr as *mut f32, n);
             render
                 .ReleaseBuffer(n as u32, 0)
                 .map_err(|e| format!("release: {e}"))?;
@@ -789,7 +900,9 @@ mod tests {
     #[test]
     fn every_voice_url_is_under_the_repo_and_gain_is_sane() {
         for v in VOICES {
-            assert!(v.url.starts_with("https://huggingface.co/mesmertech/mesm-tts/resolve/main/"));
+            assert!(v
+                .url
+                .starts_with("https://huggingface.co/mesmertech/mesm-tts/resolve/main/"));
             assert!(v.gain_db.abs() < 6.0);
             assert!(v.detail.contains("MB"));
         }
@@ -810,10 +923,71 @@ mod tests {
     #[ignore = "needs a downloaded voice in %APPDATA%\\Arc\\voices"]
     fn probe_synthesizes_real_speech() {
         let voice = std::env::var("ARC_TTS_VOICE").unwrap_or_else(|_| "heart".to_string());
+        let text = std::env::var("ARC_TTS_TEXT")
+            .unwrap_or_else(|_| "Battery is at 84 percent.".to_string());
         let out = std::env::temp_dir().join("arc-tts-probe.wav");
-        let n = synth_to_wav("Battery is at 84 percent.", &voice, &out).expect("synth");
+        let n = synth_to_wav(&text, &voice, &out).expect("synth");
+        let dur = n as f32 / SAMPLE_RATE as f32;
+        eprintln!("probe: {n} samples = {dur:.2}s of audio for {text:?}");
         assert!(n > 24_000, "expected > 1 s of audio, got {n} samples");
+        assert!(dur > 1.0, "audio too short: {dur}s");
         let len = out.metadata().unwrap().len();
         assert!(len > 44 + 48_000, "wav too small: {len} bytes");
+    }
+
+    #[test]
+    fn char_fraction_tracks_sentence_timings() {
+        // Two sentences: 10 chars over 1 s, 30 chars over 3 s.
+        let segs = [(10usize, 1.0f32), (30, 3.0)];
+        assert_eq!(char_frac_at(&segs, 0.0), 0.0);
+        assert!((char_frac_at(&segs, 0.5) - 0.125).abs() < 1e-3);
+        assert!((char_frac_at(&segs, 1.0) - 0.25).abs() < 1e-3);
+        assert!((char_frac_at(&segs, 2.5) - 0.625).abs() < 1e-3);
+        assert_eq!(char_frac_at(&segs, 10.0), 1.0);
+        assert_eq!(char_frac_at(&[], 1.0), 0.0);
+    }
+
+    /// End-to-end: queue a real spoken line through the worker, poll
+    /// `progress()` while it plays, and prove it is monotonic 0..1 and then
+    /// clears when playback finishes. Run:
+    /// `cargo test probe_speech_progress -- --ignored --nocapture`
+    #[test]
+    #[ignore = "plays audio; needs a downloaded voice"]
+    fn probe_speech_progress_tracks_playback() {
+        let text = "The build has finished with all four hundred seventy tests passing.";
+        speak(text, "heart");
+        let mut saw_speaking = false;
+        let mut last = -1.0f32;
+        let mut monotonic = true;
+        let t0 = Instant::now();
+        loop {
+            match progress() {
+                Some(f) => {
+                    saw_speaking = true;
+                    if f + 1e-4 < last {
+                        monotonic = false;
+                    }
+                    last = f;
+                    if t0.elapsed().as_secs() > 12 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                None => {
+                    if saw_speaking {
+                        break;
+                    }
+                    if t0.elapsed().as_secs() > 12 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+        }
+        eprintln!("speech progress: speaking={saw_speaking} last={last:.3} mono={monotonic}");
+        assert!(saw_speaking, "worker never reported progress");
+        assert!(monotonic, "progress went backwards");
+        assert!(last > 0.90, "playback ended early at {last}");
+        assert!(progress().is_none(), "progress must clear after playback");
     }
 }

@@ -34,6 +34,10 @@ MAP = {
     "settings": "settings",
     "pin": "pin",
     "trash": "trash",
+    "star": "star",
+    "eye": "eye",
+    "image": "image",
+    "dropper": "pipette",
     "cloud": "cloud",
     "battery": "battery",
     "wifi": "wifi",
@@ -68,6 +72,17 @@ MAP = {
     "timer": "timer",
     "monitor": "monitor",
     "chevron-down": "chevron-down",
+    "pencil": "pencil",
+    "scan-text": "scan-text",
+    "scan-search": "scan-search",
+    "qr-code": "qr-code",
+    "type": "type",
+    "folder": "folder",
+    "copy": "copy",
+    "arrow-up-right": "arrow-up-right",
+    "align-left": "align-left",
+    "paragraph": "paragraph",
+    "list-box": "list-box",
 }
 
 # Solid silhouettes: transport marks read better filled than as 1 px strokes.

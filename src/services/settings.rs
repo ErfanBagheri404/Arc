@@ -27,12 +27,17 @@ fn roaming_appdata() -> Option<PathBuf> {
     Some(PathBuf::from(s))
 }
 
+/// Parse a settings file's text; broken input means default, never a panic.
+fn parse_settings(raw: &str) -> toml::Table {
+    raw.parse().unwrap_or_default()
+}
+
 /// The whole settings file, or an empty table when it is missing or broken.
 pub fn load() -> toml::Table {
     let Ok(raw) = std::fs::read_to_string(app_dir().join("settings.toml")) else {
         return toml::Table::new();
     };
-    raw.parse().unwrap_or_default()
+    parse_settings(&raw)
 }
 
 /// Overwrite the settings file, creating the directory if needed.
@@ -103,10 +108,10 @@ mod tests {
 
     #[test]
     fn a_broken_file_loads_as_empty() {
-        let path = app_dir().join("settings.toml");
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
-        std::fs::write(&path, "not = = toml").ok();
-        assert!(load().is_empty());
-        std::fs::remove_file(&path).ok();
+        // Parse in memory: the old test wrote and then deleted the real
+        // `%APPDATA%/Arc/settings.toml`, wiping the user's saved state on
+        // every `cargo test`.
+        assert!(parse_settings("not = = toml").is_empty());
+        assert!(!parse_settings("on = true").is_empty());
     }
 }

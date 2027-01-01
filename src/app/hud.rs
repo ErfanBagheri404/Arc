@@ -64,10 +64,6 @@ const HUD_COPIED_DURATION: Duration = Duration::from_millis(1_200);
 /// because the swap should read as a dissolve, not a bounce.
 pub const HUD_FADE_SECS: f32 = 0.18;
 
-/// Time constant of the gauge readout easing toward its value: short enough
-/// that a tap reads as immediate, long enough that a held key sweeps.
-const GAUGE_EASE_SECS: f32 = 0.09;
-
 /// The 0..=100 readout a HUD carries, if it has one.
 fn gauge_target(hud: &Hud) -> Option<f32> {
     match hud {
@@ -92,7 +88,7 @@ pub struct Power {
 }
 
 /// The HUD layer: at most one HUD at a time, with an expiry.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HudLayer {
     active: Option<(Hud, Instant)>,
     /// Copy of the last HUD, kept on screen while it dissolves out after
@@ -101,9 +97,21 @@ pub struct HudLayer {
     fading: Option<Hud>,
     /// Crossfade opacity for the surface, driven by [`Self::advance`].
     pub fade: f32,
-    /// Eased 0..=100 readout for the gauge HUDs (volume, brightness). The bar
-    /// and the digits trail the new value instead of snapping per key tick.
+    /// 0..=100 readout for the gauge HUDs (volume, brightness). It tracks the
+    /// OS value exactly: a key press must change the number and fill on the
+    /// frame it lands, not ease in behind it.
     gauge: f32,
+}
+
+impl Default for HudLayer {
+    fn default() -> Self {
+        Self {
+            active: None,
+            fading: None,
+            fade: 0.0,
+            gauge: 0.0,
+        }
+    }
 }
 
 impl HudLayer {
@@ -113,18 +121,18 @@ impl HudLayer {
     /// A timer HUD is pinned: it survives [`Self::step`] for as long as it runs.
     pub fn arm(&mut self, hud: Hud, now: Instant) {
         // A gauge's new number is a value update, not fresh content: the pill
-        // stays up and the readout eases to it, instead of restarting the
+        // stays up and the readout jumps to it, instead of restarting the
         // dissolve on every tick of a held volume key.
         let same_gauge = gauge_target(&hud).is_some()
             && self
                 .last_shown()
                 .is_some_and(|cur| std::mem::discriminant(&cur) == std::mem::discriminant(&hud));
-        // Nothing of this kind was up: seed the readout so the first frame
-        // shows the real value instead of sweeping in from the last one.
-        if !same_gauge {
-            if let Some(t) = gauge_target(&hud) {
-                self.gauge = t;
-            }
+        // Every gauge update shows the real value on its first frame. The
+        // readout used to trail live volume steps on a spring, which left the
+        // number and fill a beat behind the key press; the OS already gives us
+        // discrete 2 % steps, so easing them only added latency.
+        if let Some(t) = gauge_target(&hud) {
+            self.gauge = t;
         }
         match &hud {
             Hud::Timer { .. } => {
@@ -191,9 +199,9 @@ impl HudLayer {
         self.current().or_else(|| self.fading.clone())
     }
 
-    /// The eased gauge readout (0..=100) for the HUD on screen, or `None` when
-    /// that HUD carries no magnitude. The renderer draws both the fill and the
-    /// number from this, so they move together.
+    /// The gauge readout (0..=100) for the HUD on screen, or `None` when that
+    /// HUD carries no magnitude. The renderer draws both the fill and the
+    /// number from this, so they always agree.
     pub fn display_pct(&self) -> Option<f32> {
         self.last_shown()
             .as_ref()
@@ -201,17 +209,10 @@ impl HudLayer {
             .map(|_| self.gauge)
     }
 
-    /// Is the crossfade, or the gauge readout, still in flight (needs repaints)?
+    /// Is the crossfade still in flight (needs repaints)?
     pub fn in_flight(&self) -> bool {
         let target = if self.active.is_some() { 1.0 } else { 0.0 };
-        self.fade != target || self.gauge_moving()
-    }
-
-    fn gauge_moving(&self) -> bool {
-        self.last_shown()
-            .as_ref()
-            .and_then(gauge_target)
-            .is_some_and(|t| (t - self.gauge).abs() > 0.01)
+        self.fade != target
     }
 
     /// Advance the crossfade by `dt` seconds. Returns `true` when it moved,
@@ -227,19 +228,7 @@ impl HudLayer {
                 self.fading = None;
             }
         }
-        // Ease the gauge readout on the same clock: the fill and the digits
-        // trail a held key instead of stepping with it.
-        let mut moved = self.fade != before;
-        if let Some(t) = self.last_shown().as_ref().and_then(gauge_target) {
-            let d = (dt / GAUGE_EASE_SECS).clamp(0.0, 1.0);
-            let next = self.gauge + (t - self.gauge) * d;
-            let next = if (t - next).abs() < 0.25 { t } else { next };
-            if next != self.gauge {
-                self.gauge = next;
-                moved = true;
-            }
-        }
-        moved
+        self.fade != before
     }
 }
 
@@ -279,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gauge_readout_eases_to_its_target() {
+    fn the_gauge_readout_tracks_every_step_immediately() {
         let mut l = HudLayer::default();
         let t0 = Instant::now();
         l.arm(
@@ -289,7 +278,6 @@ mod tests {
             },
             t0,
         );
-        // First appearance has nothing to ease from: it shows the real value.
         assert_eq!(l.display_pct(), Some(40.0));
         l.arm(
             Hud::Volume {
@@ -300,16 +288,11 @@ mod tests {
         );
         assert_eq!(
             l.display_pct(),
-            Some(40.0),
-            "a live value update must not snap the readout"
+            Some(80.0),
+            "a live value update must show the new step at once"
         );
-        assert!(l.advance(0.016), "a moving readout needs repaints");
-        let eased = l.display_pct().unwrap();
-        assert!(eased > 40.0 && eased < 80.0, "the readout must trail");
-        for _ in 0..120 {
-            l.advance(0.016);
-        }
-        assert_eq!(l.display_pct(), Some(80.0));
+        l.advance(0.016);
+        assert_eq!(l.display_pct(), Some(80.0), "the step must not ease later");
     }
 
     #[test]

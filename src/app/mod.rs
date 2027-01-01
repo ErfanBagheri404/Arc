@@ -107,6 +107,23 @@ fn apply_settings_action(
             view.dock_fixed = next;
             None
         }
+        ui::settings::Action::VizToggle => {
+            view.viz_off = !view.viz_off;
+            settings::set_bool(&mut t, "viz_enabled", !view.viz_off);
+            None
+        }
+        ui::settings::Action::AmbientToggle => {
+            view.ambient_off = !view.ambient_off;
+            settings::set_bool(&mut t, "ambient_enabled", !view.ambient_off);
+            None
+        }
+        ui::settings::Action::AutostartToggle => {
+            let next = !view.autostart;
+            crate::platform::registry::set_autostart(next);
+            // Reflect what the registry actually holds, not what was asked for.
+            view.autostart = crate::platform::registry::autostart_enabled();
+            None
+        }
         ui::settings::Action::PetScaleDown | ui::settings::Action::PetScaleUp => {
             let up = matches!(action, ui::settings::Action::PetScaleUp);
             let step = ui::settings::SCALE_STEP * if up { 1.0 } else { -1.0 };
@@ -124,6 +141,15 @@ fn apply_settings_action(
             if !next {
                 crate::services::tts::stop();
             }
+            None
+        }
+        ui::settings::Action::TtsSpeedDown | ui::settings::Action::TtsSpeedUp => {
+            let up = matches!(action, ui::settings::Action::TtsSpeedUp);
+            let step = ui::settings::TTS_SPEED_STEP * if up { 1.0 } else { -1.0 };
+            let next =
+                ui::settings::tts_speed_snapped(settings::get_f64(&t, "tts_speed", 1.0) + step);
+            settings::set_f64(&mut t, "tts_speed", next);
+            crate::services::tts::set_speed(next as f32);
             None
         }
         ui::settings::Action::VoiceInstall(id) => {
@@ -160,10 +186,60 @@ fn notch_bg_from(table: &toml::Table) -> crate::core::geom::Rgba {
         .unwrap_or(crate::core::geom::Rgba::BLACK)
 }
 
+/// Freeze a shelf tile's last on-screen cell as delete dust before the
+/// service drops it. The rect comes from the same layout `ui::build` last
+/// drew, so the dissolve starts exactly where the card sat.
+fn spawn_shelf_dust(view: &mut ui::ViewState, path: &str) {
+    let count = view.shelf.len();
+    let Some(index) = view.shelf.iter().position(|item| item.path == path) else {
+        return;
+    };
+    let top = ui::row_band_top();
+    let aspect = ui::shelf::feed_aspect(view.camera_frame.as_ref().map(|v| &v[..]));
+    let Some(rect) = ui::shelf::tile_rect(
+        view.island_width,
+        view.island_height,
+        top,
+        count,
+        view.shelf_page,
+        index,
+        aspect,
+    ) else {
+        return;
+    };
+    let with_label = ui::shelf::labels_shown(
+        view.island_width,
+        view.island_height,
+        top,
+        count,
+        view.shelf_page,
+        aspect,
+    );
+    let item = view.shelf[index].clone();
+    view.shelf_dust
+        .push(ui::shelf::Dust::new(rect, item, with_label));
+}
+
 /// End a listening run without cutting its words and ring off mid-paint. The
 /// pill's collapse spring needs ~220 ms to settle; keeping the slot alive for
 /// that long lets the words fade on the same curve instead of flashing the
 /// glyph back over a still-wide pill.
+/// Launch one desktop utility, wherever its icon lives (Home circles or the
+/// Clipboard toolbar). Returns whether a tool started, so the caller can fold
+/// the panel out of the way.
+fn launch_tool(tool: ui::tools::Hit) -> bool {
+    use crate::services::tools;
+    use ui::tools::Hit;
+    match tool {
+        Hit::QuickLaunch => tools::quick_launch(),
+        Hit::Draw => tools::draw(),
+        Hit::TextExtractor => tools::text_extractor(),
+        Hit::Qr => tools::qr_code(),
+        Hit::Lens => tools::lens(),
+        Hit::FontDetector => tools::font_detector(),
+    }
+}
+
 fn mark_listen_out(view: &mut ui::ViewState) {
     if let Some(l) = view.listen.as_mut() {
         l.out = true;
@@ -181,6 +257,8 @@ struct SettingsUi {
     hover: Option<ui::settings::Action>,
     hover_t: f32,
     tab_t: f32,
+    /// Windows app theme: true = light palette.
+    light: bool,
 }
 
 /// Build the Settings sheet's state for one paint: the knobs' current values
@@ -202,6 +280,7 @@ fn settings_model(
         notch_bg: view.notch_bg,
         knob_t: view.knob_t,
         pet_scale: settings::get_f64(&settings::load(), "pet_scale", 1.0),
+        tts_speed: crate::services::tts::speed(),
         tts_equipped: if view.tts_voice.is_empty() {
             None
         } else {
@@ -226,6 +305,7 @@ fn settings_model(
         hover: sui.hover.clone(),
         hover_t: sui.hover_t,
         tab_t: sui.tab_t,
+        light: sui.light,
     }
 }
 
@@ -455,7 +535,7 @@ const IDLE_POLL: Duration = Duration::from_millis(200);
 
 /// TEMP DEBUG: which site set redraw this iteration.
 static DBG_REASON: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const DBG_REASONS: [&str; 35] = [
+const DBG_REASONS: [&str; 37] = [
     "none",
     "vis_toggle",
     "filedrop",
@@ -491,6 +571,8 @@ const DBG_REASONS: [&str; 35] = [
     "hud_fade",
     "camera_state",
     "camera_frame",
+    "shelf_menu",
+    "shelf_menu_close",
 ];
 /// TEMP DEBUG: microseconds spent in the draw block of the last painted frame.
 static DBG_DRAW_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -604,17 +686,83 @@ fn vk_char(vk: u32, shift: bool) -> Option<char> {
                 c.to_ascii_lowercase()
             }
         }
-        0xBA => if shift { ':' } else { ';' },
-        0xBB => if shift { '+' } else { '=' },
-        0xBC => if shift { '<' } else { ',' },
-        0xBD => if shift { '_' } else { '-' },
-        0xBE => if shift { '>' } else { '.' },
-        0xBF => if shift { '?' } else { '/' },
-        0xC0 => if shift { '~' } else { '`' },
-        0xDB => if shift { '{' } else { '[' },
-        0xDC => if shift { '|' } else { '\\' },
-        0xDD => if shift { '}' } else { ']' },
-        0xDE => if shift { '"' } else { '\'' },
+        0xBA => {
+            if shift {
+                ':'
+            } else {
+                ';'
+            }
+        }
+        0xBB => {
+            if shift {
+                '+'
+            } else {
+                '='
+            }
+        }
+        0xBC => {
+            if shift {
+                '<'
+            } else {
+                ','
+            }
+        }
+        0xBD => {
+            if shift {
+                '_'
+            } else {
+                '-'
+            }
+        }
+        0xBE => {
+            if shift {
+                '>'
+            } else {
+                '.'
+            }
+        }
+        0xBF => {
+            if shift {
+                '?'
+            } else {
+                '/'
+            }
+        }
+        0xC0 => {
+            if shift {
+                '~'
+            } else {
+                '`'
+            }
+        }
+        0xDB => {
+            if shift {
+                '{'
+            } else {
+                '['
+            }
+        }
+        0xDC => {
+            if shift {
+                '|'
+            } else {
+                '\\'
+            }
+        }
+        0xDD => {
+            if shift {
+                '}'
+            } else {
+                ']'
+            }
+        }
+        0xDE => {
+            if shift {
+                '"'
+            } else {
+                '\''
+            }
+        }
         _ => return None,
     };
     Some(c)
@@ -640,6 +788,10 @@ fn volume_hud(
     let (Some(percent), Some(muted)) = (a.volume, a.muted) else {
         return false;
     };
+    // Zero is already silent. Windows can flip the endpoint mute bit while the
+    // volume sits at 0, and treating that as a state change made the HUD
+    // re-arm and flash amber on every poll; normalise zero to unmuted.
+    let muted = muted && percent > 0;
     // First reading only announces a muted endpoint; a routine 30 % at startup
     // is not news.
     let show = match last.replace((percent, muted)) {
@@ -907,6 +1059,23 @@ pub fn run() -> std::process::ExitCode {
     // on release. While set, cursor moves write the value straight from the
     // track's x (the 4 px band is too easy to leave mid-gesture).
     let mut sliding: Option<usize> = None;
+    // Latched horizontal drag of the clipboard filmstrip: press anchors the
+    // scroll offset, movement past a small threshold scrolls 1:1 with a
+    // rolling pointer velocity, and the release is swallowed so a drag never
+    // counts as a card copy. The release velocity feeds the filmstrip's
+    // inertial glide so a flick keeps coasting like a native scroll view.
+    #[derive(Clone, Copy)]
+    struct ClipDrag {
+        start_x: f32,
+        start_scroll: f32,
+        moved: bool,
+        /// Last pointer sample and its instant, plus the low-passed scroll
+        /// velocity in logical px/s (positive means content moves left).
+        last_x: f32,
+        last_time: Instant,
+        velocity: f32,
+    }
+    let mut clip_drag: Option<ClipDrag> = None;
     // Audio (volume / mic) runs on its own worker thread — the COM pointer and
     // 250 ms cadence live there, the app only reads the snapshot.
     let audio = Audio::start();
@@ -967,6 +1136,12 @@ pub fn run() -> std::process::ExitCode {
     // persisted shelf must be seeded here or a pin made in the last session
     // draws nothing on the next launch.
     view.set_shelf(shelf.items().to_vec(), false);
+    // Interactive controls use the native iOS-style spring (snappy with a
+    // light bounce) rather than the softer generic transition.
+    view.ctl_hover.set_config(SpringConfig::IOS);
+    for spring in &mut view.ctl_fill {
+        spring.set_config(SpringConfig::IOS);
+    }
     view.water = water.state();
     // Seed the Water tab's motion to the loaded day: a restart with drinks
     // already logged must start split, not animate the pills apart, and the
@@ -1003,20 +1178,18 @@ pub fn run() -> std::process::ExitCode {
     // Settings-sheet knob springs (pet / clip / accent / dock) and the media
     // cover's crossfade spring — stepped with the frame, retargeted from live
     // state.
-    let mut knob_springs: [Spring; 5] =
+    let mut knob_springs: [Spring; 8] =
         std::array::from_fn(|_| Spring::new(0.0, SpringConfig::GENERIC));
     // Settings window animation clocks: hover fade and the tab-switch reveal.
     let mut hover_s = Spring::new(0.0, SpringConfig::GENERIC);
     let mut tab_s = Spring::new(1.0, SpringConfig::GENERIC);
     let mut settings_ui = SettingsUi {
         tab_t: 1.0,
+        light: settings_window::system_theme_light(),
         ..Default::default()
     };
     let mut last_caret_blink = Instant::now();
     let mut art_fade = Spring::new(1.0, SpringConfig::SWAP);
-    // Cover scale: the album art grows while a track plays and settles back
-    // when it pauses, so the idle tab reads calmer without a layout jump.
-    let mut cover_s = Spring::new(0.0, SpringConfig::SWAP);
     // Media's cover wash joins and leaves with the tab instead of snapping.
     // Target is retargeted from `view.active_tab` on every frame.
     let mut media_bg_s = Spring::new(0.0, SpringConfig::SWAP);
@@ -1036,10 +1209,20 @@ pub fn run() -> std::process::ExitCode {
     view.accent_progress = settings::get_bool(&boot, "accent_progress", false);
     // Dock Mode survives restarts; the tile's "Peek"/"Fixed" reads it.
     view.dock_fixed = settings::get_bool(&boot, "dock_fixed", false);
+    // Media ambience opts out per surface; both are on unless the user turned
+    // them off. Startup lives in the registry, not the settings file.
+    view.viz_off = !settings::get_bool(&boot, "viz_enabled", true);
+    view.ambient_off = !settings::get_bool(&boot, "ambient_enabled", true);
+    view.autostart = crate::platform::registry::autostart_enabled();
     // Spoken answers: master switch + which downloaded voice is equipped
     // ("" = none, so the pill stays text-only).
     view.tts_on = settings::get_bool(&boot, "tts_enabled", false);
     view.tts_voice = settings::get_string(&boot, "tts_voice", "");
+    crate::services::tts::set_speed(ui::settings::tts_speed_snapped(settings::get_f64(
+        &boot,
+        "tts_speed",
+        1.0,
+    )) as f32);
     let mut tts_v = crate::services::tts::version();
     // The gallery lives in the pet service's worker; asking for a snapshot at
     // boot starts the manifest fetch, so the sheet has tiles to show the first
@@ -1061,13 +1244,8 @@ pub fn run() -> std::process::ExitCode {
     let mut settings_section = {
         let boot_t = settings::load();
         let named = settings::get_string(&boot_t, "settings_pane", "");
-        ui::settings::SECTIONS
-            .iter()
-            .position(|n| *n == named)
-            .unwrap_or_else(|| {
-                (settings::get_f64(&boot_t, "settings_section", 0.0) as usize)
-                    .min(ui::settings::SECTIONS.len() - 1)
-            })
+        let legacy = settings::get_f64(&boot_t, "settings_section", 0.0);
+        ui::settings::section_from_saved(&named, legacy)
     };
     overlay.show();
 
@@ -1214,6 +1392,19 @@ pub fn run() -> std::process::ExitCode {
             });
         }
     };
+    if let Ok(phrase) = std::env::var("ARC_ASK") {
+        // Debug/verification: feed one phrase through the same ask path on
+        // launch, so a live mic run is not needed to exercise the VLM pill.
+        let ask_dbg = ask.clone();
+        let delay = std::env::var("ARC_ASK_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1200);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(delay));
+            ask_dbg(phrase);
+        });
+    }
     // Wake word: "hey arc" instead of the hotkey. The listener blocks on the
     // mic for the life of the process, so it is spawned once; the hotkey stays
     // as the manual fallback. Commands rejoin the same channel the hotkey path
@@ -1360,9 +1551,38 @@ pub fn run() -> std::process::ExitCode {
             crate::platform::window::set_typing(false);
             redraw = true;
         }
-        crate::platform::window::set_nav(
-            view.active_tab == ui::CLIPBOARD_TAB && state.expanded(),
-        );
+        // The detached preview window (and its inline editor / copy menu) only
+        // lives while an expanded Clipboard tab has a previewed entry; any
+        // other state releases them and hands the keyboard relay back to the
+        // search box if that is focused.
+        let popout_open = state.expanded()
+            && view.active_tab == ui::CLIPBOARD_TAB
+            && view
+                .clip_preview
+                .and_then(|pi| view.clip_entries.get(pi))
+                .is_some();
+        if !popout_open
+            && (view.clip_edit.is_some() || view.clip_menu_open || view.clip_menu_hover.is_some())
+        {
+            let was_editing = view.clip_edit.is_some();
+            view.clip_edit = None;
+            view.clip_menu_open = false;
+            view.clip_menu_hover = None;
+            if was_editing {
+                crate::platform::window::set_typing(view.clip_focus);
+            }
+            redraw = true;
+        }
+        crate::platform::window::set_nav(view.active_tab == ui::CLIPBOARD_TAB && state.expanded());
+        // Publish the detached preview window's rect every frame so the
+        // shell's click-through, hover bridge and window region follow it.
+        overlay.set_preview(if popout_open {
+            let pr =
+                ui::clipboard_preview::window_rect(state.logical_width(), state.logical_height());
+            Some((pr.x, pr.y, pr.w, pr.h))
+        } else {
+            None
+        });
         overlay.set_body(
             state.logical_width(),
             state.logical_height(),
@@ -1500,12 +1720,37 @@ pub fn run() -> std::process::ExitCode {
                     }
                     let lx = x / scale - state.body_offset_x();
                     let ly = y / scale - state.body_offset_y();
+                    clip_drag = None;
                     if let Some(ui::ControlHit::Slider(i, _)) = view.control_hit(lx, ly) {
                         sliding = Some(i);
                         let frac = view.slider_frac(i, lx).unwrap_or(0.0);
                         apply_slider(&mut view, &audio, i, frac);
                         redraw = true;
                     } else {
+                        // Pressing the clipboard filmstrip arms a horizontal drag.
+                        if view.active_tab == ui::CLIPBOARD_TAB && view.content_visible() {
+                            let band = ui::clipboard::history_band(
+                                view.island_width,
+                                view.island_height,
+                                ui::row_band_top(),
+                            );
+                            if band.contains(lx, ly) {
+                                clip_drag = Some(ClipDrag {
+                                    start_x: lx,
+                                    start_scroll: view.clip_hist_scroll,
+                                    moved: false,
+                                    last_x: lx,
+                                    last_time: Instant::now(),
+                                    velocity: 0.0,
+                                });
+                                // Pressing a settling strip stops its main scroll
+                                // dead, the way touching a native scroll view
+                                // does; any rubber-band already showing stays
+                                // visible until the pointer moves again.
+                                view.clip_hist_target = view.clip_hist_scroll;
+                                view.clip_hist_vel = 0.0;
+                            }
+                        }
                         // Water controls sink while held: latch what the pointer
                         // went down on so draw can press it before release.
                         view.water_motion.pressed = view.water_hit(lx, ly);
@@ -1513,10 +1758,39 @@ pub fn run() -> std::process::ExitCode {
                     }
                 }
                 Event::LeftClick { x, y } => {
-                    // A release that ends a slider drag is not a click: it must
-                    // not fall through and hit whatever control is under the
-                    // pointer now.
-                    if sliding.take().is_some() {
+                    // A release that ends a slider drag or a card drag is not a
+                    // click: it must not fall through and hit whatever control is
+                    // under the pointer now.
+                    let drag = clip_drag.take();
+                    let dragged = drag.map(|d| d.moved).unwrap_or(false);
+                    if let Some(d) = drag {
+                        if d.moved {
+                            // A flick carries into an inertial glide: project a
+                            // short coast target from the release velocity and
+                            // hand the velocity to the spring so the strip
+                            // keeps moving after the finger lifts. Releases
+                            // after a pause drop the stale velocity.
+                            let fresh = Instant::now().duration_since(d.last_time)
+                                < std::time::Duration::from_millis(100);
+                            let v = if fresh {
+                                d.velocity.clamp(-4500.0, 4500.0)
+                            } else {
+                                0.0
+                            };
+                            let max_s = ui::clipboard::hist_scroll_max(
+                                view.island_width,
+                                view.island_height,
+                                ui::row_band_top(),
+                                &view.clip_entries,
+                                &view,
+                            );
+                            view.clip_hist_target =
+                                (view.clip_hist_scroll + v * 0.22).clamp(0.0, max_s);
+                            view.clip_hist_vel = v;
+                            view.clip_hist_bounce_vel = 0.0;
+                        }
+                    }
+                    if sliding.take().is_some() || dragged {
                         view.water_motion.pressed = None;
                         redraw = true;
                         continue;
@@ -1560,6 +1834,201 @@ pub fn run() -> std::process::ExitCode {
                     );
                     if lx < 0.0 || lx > state.logical_width() {
                         log::info!("guard drop lx={lx} ly={ly} lw={}", state.logical_width());
+                        continue;
+                    }
+                    // An open shelf context menu owns the click: a row runs its
+                    // action, plate padding is swallowed, and anywhere outside
+                    // dismisses the menu without falling through to the tiles
+                    // underneath.
+                    if let Some(menu) = view.shelf_menu.clone() {
+                        if state.expanded() {
+                            if ui::shelf::menu_contains(
+                                view.island_width,
+                                view.island_height,
+                                &menu,
+                                lx,
+                                ly,
+                            ) {
+                                if let Some(action) = ui::shelf::menu_hit(
+                                    view.island_width,
+                                    view.island_height,
+                                    &menu,
+                                    lx,
+                                    ly,
+                                )
+                                .and_then(ui::shelf::MenuAction::from_index)
+                                {
+                                    use ui::shelf::MenuAction;
+                                    let path = std::path::Path::new(&menu.path);
+                                    log::info!("shelf menu action {action:?} path {}", menu.path);
+                                    match action {
+                                        MenuAction::Open => {
+                                            if !crate::services::shelf::open(path) {
+                                                spawn_shelf_dust(&mut view, &menu.path);
+                                                shelf.unpin(&menu.path);
+                                                view.set_shelf(shelf.items().to_vec(), false);
+                                                view.hover_shelf = None;
+                                            }
+                                        }
+                                        MenuAction::ShowInExplorer => {
+                                            crate::services::shelf::reveal(path);
+                                        }
+                                        MenuAction::CopyPath => {
+                                            crate::services::clipboard::copy_text(&menu.path);
+                                        }
+                                        MenuAction::Remove => {
+                                            spawn_shelf_dust(&mut view, &menu.path);
+                                            shelf.unpin(&menu.path);
+                                            view.set_shelf(shelf.items().to_vec(), false);
+                                            view.hover_shelf = None;
+                                        }
+                                    }
+                                    view.close_shelf_menu();
+                                    dbg_reason(35);
+                                    redraw = true;
+                                    continue;
+                                }
+                                // Padding or separator: consume, keep the menu up.
+                                continue;
+                            }
+                            view.close_shelf_menu();
+                            dbg_reason(36);
+                            redraw = true;
+                            continue;
+                        }
+                        view.close_shelf_menu();
+                    }
+                    // Detached clipboard detail window: modal over the
+                    // Clipboard tab, with its controls below the panel
+                    // (outside the ordinary clipboard hit-test bands). Clicks
+                    // anywhere else — the panel behind, the seam gap — close
+                    // it without reaching the controls underneath.
+                    if popout_open {
+                        let pr = ui::clipboard_preview::window_rect(
+                            view.island_width,
+                            view.island_height,
+                        );
+                        let entry = view
+                            .clip_preview
+                            .and_then(|pi| view.clip_entries.get(pi))
+                            .cloned();
+                        if let Some(entry) = entry {
+                            let edit_owned = view.clip_edit.clone();
+                            let edit = edit_owned.as_deref();
+                            // An open copy-transformations dropdown owns the
+                            // click; selecting a row copies its text and
+                            // dismisses the menu without closing the window.
+                            if view.clip_menu_open {
+                                if let Some(row) =
+                                    ui::clipboard_preview::menu_hit(pr, &entry, lx, ly)
+                                {
+                                    if let Some(value) =
+                                        ui::clipboard_preview::menu_value(&entry, edit, row)
+                                    {
+                                        crate::services::clipboard::copy_text(&value);
+                                    }
+                                }
+                                view.clip_menu_open = false;
+                                view.clip_menu_hover = None;
+                                dbg_reason(37);
+                                redraw = true;
+                                continue;
+                            }
+                            if let Some(ph) = ui::clipboard_preview::hit(pr, &entry, edit, lx, ly) {
+                                match ph {
+                                    ui::clipboard_preview::Hit::Folder => {
+                                        // Reveal the settings directory that
+                                        // holds clipboard history and state.
+                                        let dir = crate::services::settings::app_dir();
+                                        let file = dir.join("settings.toml");
+                                        if !crate::services::shelf::reveal(&file) {
+                                            let _ = std::fs::create_dir_all(&dir);
+                                            crate::services::shelf::open(&dir);
+                                        }
+                                    }
+                                    ui::clipboard_preview::Hit::Settings => {
+                                        crate::platform::settings_window::request_open();
+                                    }
+                                    ui::clipboard_preview::Hit::Open => {
+                                        if ui::clipboard_preview::kind_of(&entry)
+                                            == ui::clipboard_preview::Kind::Link
+                                        {
+                                            let value =
+                                                ui::clipboard_preview::copy_value(&entry, edit);
+                                            crate::services::shelf::open_uri(value.trim());
+                                        } else if !entry.source.is_empty() {
+                                            crate::services::shelf::open(std::path::Path::new(
+                                                &entry.source,
+                                            ));
+                                        }
+                                    }
+                                    ui::clipboard_preview::Hit::Copy => {
+                                        let value = ui::clipboard_preview::copy_value(&entry, edit);
+                                        crate::services::clipboard::copy_text(&value);
+                                    }
+                                    ui::clipboard_preview::Hit::CopyMenu => {
+                                        view.clip_menu_open = !view.clip_menu_open;
+                                        view.clip_menu_hover = None;
+                                    }
+                                    ui::clipboard_preview::Hit::Edit => {
+                                        if let Some(buf) = view.clip_edit.clone() {
+                                            if let Some(value) =
+                                                ui::clipboard_preview::commit_value(&entry, &buf)
+                                            {
+                                                clip.update_text(entry.at, &value);
+                                                view.clip_entries = clip.snapshot();
+                                                view.clip_edit = None;
+                                                crate::platform::window::set_typing(
+                                                    view.clip_focus,
+                                                );
+                                            }
+                                        } else {
+                                            let initial = if ui::clipboard_preview::kind_of(&entry)
+                                                == ui::clipboard_preview::Kind::Color
+                                            {
+                                                "#".to_string()
+                                            } else {
+                                                entry.text.clone()
+                                            };
+                                            view.clip_edit = Some(initial);
+                                            crate::platform::window::set_typing(true);
+                                        }
+                                    }
+                                    ui::clipboard_preview::Hit::Close => {
+                                        view.clip_preview = None;
+                                        view.clip_preview_anim = 0.0;
+                                        view.clip_edit = None;
+                                        view.clip_menu_open = false;
+                                        view.clip_menu_hover = None;
+                                        crate::platform::window::set_typing(view.clip_focus);
+                                    }
+                                    ui::clipboard_preview::Hit::HexRow => {
+                                        if view.clip_edit.is_none() {
+                                            view.clip_edit = Some("#".to_string());
+                                            crate::platform::window::set_typing(true);
+                                        }
+                                    }
+                                    ui::clipboard_preview::Hit::Format(i) => {
+                                        let vals =
+                                            ui::clipboard_preview::format_values(&entry, edit);
+                                        if let Some(v) = vals.get(i) {
+                                            crate::services::clipboard::copy_text(v);
+                                        }
+                                    }
+                                }
+                                dbg_reason(37);
+                                redraw = true;
+                                continue;
+                            }
+                        }
+                        view.clip_preview = None;
+                        view.clip_preview_anim = 0.0;
+                        view.clip_edit = None;
+                        view.clip_menu_open = false;
+                        view.clip_menu_hover = None;
+                        crate::platform::window::set_typing(view.clip_focus);
+                        dbg_reason(38);
+                        redraw = true;
                         continue;
                     }
                     // A collapsed pill is pressable: any click inside it
@@ -1680,13 +2149,14 @@ pub fn run() -> std::process::ExitCode {
                                 view.clip_caret = 0.0;
                                 crate::platform::window::set_typing(true);
                             }
-                            Hit::Tool(0) => {
-                                // Compose button: jump into the search field.
-                                view.clip_focus = true;
-                                view.clip_caret = 0.0;
-                                crate::platform::window::set_typing(true);
+                            Hit::Tool(i) => {
+                                if let Some(&tool) = ui::tools::CLIPBOARD_TOOLS.get(i) {
+                                    log::info!("clipboard tool click {tool:?}");
+                                    if launch_tool(tool) && state.expanded() {
+                                        state.toggle();
+                                    }
+                                }
                             }
-                            Hit::Tool(_) => {}
                             Hit::Circle(0) => {
                                 view.clip_star_only = !view.clip_star_only;
                             }
@@ -1703,11 +2173,27 @@ pub fn run() -> std::process::ExitCode {
                                 view.clip_custom.push(label);
                                 view.clip_filter = 6 + view.clip_custom.len() - 1;
                                 view.clip_chip_anim = 0.0;
-                                // reveal the freshly added chip at the row end
-                                view.clip_chip_scroll = f32::MAX.min(1e6);
+                                view.clip_chip_from = None;
+                                view.clip_chip_sel = 1.0;
+                                // Reveal the freshly added chip at the row end.
+                                let top = ui::row_band_top();
+                                let max_s = ui::clipboard::chip_scroll_max(
+                                    &view.clip_entries,
+                                    &view.clip_custom,
+                                    ui::clipboard::chips_band(view.island_width, top).w,
+                                );
+                                view.clip_chip_scroll = max_s;
+                                view.clip_chip_target = max_s;
+                                view.clip_chip_vel = 0.0;
+                                view.clip_chip_bounce = 0.0;
+                                view.clip_chip_bounce_vel = 0.0;
                             }
                             Hit::Chip(id) => {
-                                view.clip_filter = id;
+                                if id != view.clip_filter {
+                                    view.clip_chip_from = Some(view.clip_filter);
+                                    view.clip_filter = id;
+                                    view.clip_chip_sel = 0.0;
+                                }
                             }
                             Hit::Card(index) => {
                                 if let Some(entry) = view.clip_entries.get(index) {
@@ -1717,11 +2203,13 @@ pub fn run() -> std::process::ExitCode {
                                     }
                                 }
                                 view.clip_sel = Some(index);
+                                view.clip_card_anim = 0.0;
                             }
                             Hit::Star(index) => {
                                 if let Some(entry) = view.clip_entries.get(index) {
                                     let key = entry.at;
-                                    if let Some(pos) = view.clip_fav.iter().position(|&k| k == key) {
+                                    if let Some(pos) = view.clip_fav.iter().position(|&k| k == key)
+                                    {
                                         view.clip_fav.remove(pos);
                                     } else {
                                         view.clip_fav.push(key);
@@ -1733,6 +2221,35 @@ pub fn run() -> std::process::ExitCode {
                                 view.clip_entries = clip.snapshot();
                                 view.clip_sel = None;
                                 view.clip_hover = None;
+                                view.clip_hover_out = None;
+                                view.clip_hover_out_anim = 0.0;
+                                view.clip_card_anim = 0.0;
+                                view.clip_hover_anim = 0.0;
+                                view.clip_preview = None;
+                                view.clip_preview_anim = 0.0;
+                                view.clip_edit = None;
+                                view.clip_menu_open = false;
+                                view.clip_menu_hover = None;
+                            }
+                            Hit::Eye(index) => {
+                                if index < view.clip_entries.len() {
+                                    view.clip_preview = Some(index);
+                                    view.clip_preview_anim = 0.0;
+                                    view.clip_sel = Some(index);
+                                    view.clip_card_anim = 0.0;
+                                    view.clip_edit = None;
+                                    view.clip_menu_open = false;
+                                    view.clip_menu_hover = None;
+                                    crate::platform::window::set_typing(view.clip_focus);
+                                }
+                            }
+                            Hit::DismissPreview => {
+                                view.clip_preview = None;
+                                view.clip_preview_anim = 0.0;
+                                view.clip_edit = None;
+                                view.clip_menu_open = false;
+                                view.clip_menu_hover = None;
+                                crate::platform::window::set_typing(view.clip_focus);
                             }
                         }
                         dbg_reason(5);
@@ -1831,33 +2348,18 @@ pub fn run() -> std::process::ExitCode {
                                 view.shelf_page = i;
                                 view.hover_shelf = None;
                             }
-                            ui::shelf::Hit::Tile(i) if i < view.shelf.len() => {
-                                let item = &view.shelf[i];
-                                if shift_held() {
-                                    crate::services::localsend::handoff(&[PathBuf::from(
-                                        &item.path,
-                                    )]);
-                                } else if !crate::services::shelf::open(std::path::Path::new(
-                                    &item.path,
-                                )) {
-                                    shelf.unpin(&item.path.clone());
-                                    view.set_shelf(shelf.items().to_vec(), false);
-                                }
-                            }
                             ui::shelf::Hit::Tile(i) => {
-                                // Clipboard tiles sit past the pinned files.
-                                // An image entry is a label only — the pixels
-                                // were never stored, so there is nothing to
-                                // put back.
-                                let entry = &view.clip_entries[i - view.shelf.len()];
-                                if !entry.is_image() {
-                                    let text = entry.text.clone();
-                                    let _ = Clipboard::restore(&text);
-                                    view.note_clip_copied(i);
-                                    hud.arm(hud::Hud::Copied(text), std::time::Instant::now());
-                                    view.hud = hud.current();
-                                    view.hud_alpha = hud.fade;
-                                    view.hud_pct = hud.display_pct();
+                                if let Some(item) = view.shelf.get(i) {
+                                    if shift_held() {
+                                        crate::services::localsend::handoff(&[PathBuf::from(
+                                            &item.path,
+                                        )]);
+                                    } else if !crate::services::shelf::open(std::path::Path::new(
+                                        &item.path,
+                                    )) {
+                                        shelf.unpin(&item.path.clone());
+                                        view.set_shelf(shelf.items().to_vec(), false);
+                                    }
                                 }
                             }
                         }
@@ -1960,6 +2462,11 @@ pub fn run() -> std::process::ExitCode {
                                 last_net = Instant::now() - NET_POLL;
                             }
                             ui::ControlHit::Circle(_) => {}
+                            ui::ControlHit::Mute => {
+                                let next = !view.muted;
+                                audio.set_mute(next);
+                                view.muted = next;
+                            }
                             ui::ControlHit::Slider(0, frac) => {
                                 let v = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
                                 audio.set_volume(v);
@@ -1979,11 +2486,30 @@ pub fn run() -> std::process::ExitCode {
                 Event::RightClick { x, y } => {
                     let lx = x / scale - state.body_offset_x();
                     let ly = y / scale - state.body_offset_y();
+                    // A right-click inside the open menu leaves it alone; a
+                    // right-click on another tile moves the menu there, and a
+                    // right-click anywhere else dismisses it.
+                    if view.shelf_menu.as_ref().is_some_and(|m| {
+                        ui::shelf::menu_contains(view.island_width, view.island_height, m, lx, ly)
+                    }) {
+                        continue;
+                    }
                     if let Some(ui::shelf::Hit::Tile(i)) = view.shelf_hit(lx, ly) {
                         if let Some(item) = view.shelf.get(i) {
-                            crate::services::shelf::reveal(std::path::Path::new(&item.path));
+                            view.open_shelf_menu(ui::shelf::Menu {
+                                path: item.path.clone(),
+                                x: lx,
+                                y: ly,
+                                hover: None,
+                            });
+                            view.hover_shelf = None;
+                            dbg_reason(35);
                             redraw = true;
                         }
+                    } else if view.shelf_menu.is_some() {
+                        view.close_shelf_menu();
+                        dbg_reason(36);
+                        redraw = true;
                     }
                 }
                 Event::CursorMoved { x, y } => {
@@ -1995,7 +2521,38 @@ pub fn run() -> std::process::ExitCode {
                     let tab = view.tab_at(lx, ly);
                     let row = view.row_at(lx, ly);
                     let ctl = view.control_hit(lx, ly);
-                    let shelf = view.shelf_hit(lx, ly).map(ui::shelf::Hit::index);
+                    // The context menu floats above the tiles: hovering its rows
+                    // highlights them and never lights the tile underneath.
+                    let menu_hover = view.shelf_menu.as_ref().and_then(|m| {
+                        ui::shelf::menu_hit(view.island_width, view.island_height, m, lx, ly)
+                    });
+                    if let Some(m) = view.shelf_menu.as_mut() {
+                        m.hover = menu_hover;
+                    }
+                    // Copy-dropdown highlight while the detached preview's
+                    // transformations menu is open.
+                    let clip_menu_hover =
+                        if view.clip_menu_open && view.active_tab == ui::CLIPBOARD_TAB {
+                            view.clip_preview
+                                .and_then(|pi| view.clip_entries.get(pi))
+                                .and_then(|e| {
+                                    let pr = ui::clipboard_preview::window_rect(
+                                        view.island_width,
+                                        view.island_height,
+                                    );
+                                    ui::clipboard_preview::menu_hit(pr, e, lx, ly)
+                                })
+                        } else {
+                            None
+                        };
+                    if clip_menu_hover != view.clip_menu_hover {
+                        view.clip_menu_hover = clip_menu_hover;
+                    }
+                    let shelf = if view.shelf_menu.is_some() {
+                        None
+                    } else {
+                        view.shelf_hit(lx, ly).map(ui::shelf::Hit::index)
+                    };
                     let clip = if view.active_tab == ui::CLIPBOARD_TAB && view.content_visible() {
                         ui::clipboard::card_at(
                             view.island_width,
@@ -2015,6 +2572,7 @@ pub fn run() -> std::process::ExitCode {
                         view.island_height,
                         ui::row_band_top(),
                         &view.media,
+                        view.lyric_focus,
                         lx,
                         ly,
                     );
@@ -2025,6 +2583,18 @@ pub fn run() -> std::process::ExitCode {
                         || lyric != view.hover_lyric
                         || clip != view.clip_hover
                     {
+                        if clip != view.clip_hover {
+                            // Hand the card we are leaving to the fade-out
+                            // track before starting the new card's reveal.
+                            // A selected card keeps its actions at rest, so it
+                            // is never handed to the hover-out fade.
+                            if let Some(old) = view.clip_hover {
+                                retire_clip_hover(&mut view, old);
+                            }
+                            // Only a different card restarts the reveal; moving
+                            // across other hit zones must not replay it.
+                            view.clip_hover_anim = 0.0;
+                        }
                         view.hover_tab = tab;
                         view.hover_row = row;
                         view.hover_ctl = ctl;
@@ -2038,17 +2608,66 @@ pub fn run() -> std::process::ExitCode {
                         let frac = view.slider_frac(i, lx).unwrap_or(0.0);
                         apply_slider(&mut view, &audio, i, frac);
                     }
+                    // Latched filmstrip drag: pointer delta scrolls horizontally
+                    // 1:1, rubber-bands past either end, and tracks a rolling
+                    // velocity for the inertial release.
+                    if let Some(d) = clip_drag.as_mut() {
+                        let dx = lx - d.start_x;
+                        if dx.abs() >= 4.0 {
+                            d.moved = true;
+                        }
+                        let now = Instant::now();
+                        let elapsed = now.duration_since(d.last_time).as_secs_f32();
+                        if elapsed > 0.001 && (lx - d.last_x).abs() > 0.01 {
+                            let inst_v = (-(lx - d.last_x) / elapsed).clamp(-5000.0, 5000.0);
+                            let alpha = (elapsed * 20.0).clamp(0.15, 1.0);
+                            d.velocity += (inst_v - d.velocity) * alpha;
+                            d.last_x = lx;
+                            d.last_time = now;
+                        }
+                        let max_s = ui::clipboard::hist_scroll_max(
+                            view.island_width,
+                            view.island_height,
+                            ui::row_band_top(),
+                            &view.clip_entries,
+                            &view,
+                        );
+                        let raw = d.start_scroll - dx;
+                        if raw < 0.0 {
+                            view.clip_hist_scroll = 0.0;
+                            view.clip_hist_bounce =
+                                (raw * 0.30).max(-ui::clipboard::MAX_OVERSCROLL);
+                        } else if raw > max_s {
+                            view.clip_hist_scroll = max_s;
+                            view.clip_hist_bounce =
+                                ((raw - max_s) * 0.30).min(ui::clipboard::MAX_OVERSCROLL);
+                        } else {
+                            view.clip_hist_scroll = raw;
+                            view.clip_hist_bounce = 0.0;
+                        }
+                        view.clip_hist_bounce_vel = 0.0;
+                        view.clip_hist_target = view.clip_hist_scroll;
+                        view.clip_hist_vel = 0.0;
+                    }
                     // The pointer moving is itself the reason to re-evaluate the
                     // peek/busy state on this frame.
                     redraw = true;
                 }
                 Event::CursorLeft => {
+                    // The menu stays up until a click dismisses it, but its row
+                    // highlight follows the pointer off the panel.
+                    if let Some(m) = view.shelf_menu.as_mut() {
+                        m.hover = None;
+                    }
+                    view.clip_menu_hover = None;
+                    if let Some(old) = view.clip_hover.take() {
+                        retire_clip_hover(&mut view, old);
+                    }
                     if view.hover_tab.take().is_some()
                         | view.hover_row.take().is_some()
                         | view.hover_ctl.take().is_some()
                         | view.hover_shelf.take().is_some()
                         | view.hover_lyric.take().is_some()
-                        | view.clip_hover.take().is_some()
                     {
                         dbg_reason(12);
                     }
@@ -2059,26 +2678,143 @@ pub fn run() -> std::process::ExitCode {
                 // Only the timer's typed edit listens; the relay that feeds it
                 // is armed just while an edit is open (`window::set_typing`).
                 Event::Key { vk } => {
-                    if timer.key(vk, Instant::now()) {
+                    let edit_kind =
+                        if view.active_tab == ui::CLIPBOARD_TAB && view.clip_edit.is_some() {
+                            view.clip_preview
+                                .and_then(|pi| view.clip_entries.get(pi))
+                                .map(ui::clipboard_preview::kind_of)
+                        } else {
+                            None
+                        };
+                    if let Some(kind) = edit_kind {
+                        // Inline editor for the detached preview. Colour rows
+                        // accept hex digits/#, text-like kinds accept any
+                        // printable character (Shift+Enter breaks a line).
+                        // Backspace, Enter (save) and Escape (cancel) work for
+                        // both; the typing relay swallows them so they cannot
+                        // leak to the app below.
+                        let is_color = kind == ui::clipboard_preview::Kind::Color;
+                        if vk == 0x1B {
+                            view.clip_edit = None;
+                            crate::platform::window::set_typing(view.clip_focus);
+                        } else if vk == 0x0D && shift_held() && !is_color {
+                            if let Some(buf) = view.clip_edit.as_mut() {
+                                if buf.chars().count() < ui::clipboard_preview::MAX_EDIT_CHARS {
+                                    buf.push('\n');
+                                }
+                            }
+                        } else if vk == 0x0D {
+                            let buf = view.clip_edit.clone().unwrap_or_default();
+                            let entry = view
+                                .clip_preview
+                                .and_then(|pi| view.clip_entries.get(pi))
+                                .cloned();
+                            if let Some(entry) = entry {
+                                if let Some(value) =
+                                    ui::clipboard_preview::commit_value(&entry, &buf)
+                                {
+                                    clip.update_text(entry.at, &value);
+                                    view.clip_entries = clip.snapshot();
+                                    view.clip_edit = None;
+                                    crate::platform::window::set_typing(view.clip_focus);
+                                    view.clip_menu_open = false;
+                                    view.clip_menu_hover = None;
+                                }
+                            }
+                        } else if vk == 0x08 {
+                            if let Some(buf) = view.clip_edit.as_mut() {
+                                if is_color {
+                                    if buf.chars().count() > 1 {
+                                        buf.pop();
+                                    }
+                                } else {
+                                    buf.pop();
+                                }
+                            }
+                        } else if let Some(c) = vk_char(vk, shift_held()) {
+                            if is_color {
+                                if c.is_ascii_hexdigit() || c == '#' {
+                                    if let Some(buf) = view.clip_edit.as_mut() {
+                                        if buf.chars().count() < 9
+                                            && !(c == '#' && buf.contains('#'))
+                                        {
+                                            buf.push(c);
+                                        }
+                                    }
+                                }
+                            } else if !c.is_control() {
+                                if let Some(buf) = view.clip_edit.as_mut() {
+                                    if buf.chars().count() < ui::clipboard_preview::MAX_EDIT_CHARS {
+                                        buf.push(c);
+                                    }
+                                }
+                            }
+                        }
+                        redraw = true;
+                    } else if timer.key(vk, Instant::now()) {
                         view.timer = timer.view;
                         dbg_reason(5);
                         redraw = true;
+                    } else if view.active_tab == ui::CLIPBOARD_TAB && view.clip_preview.is_some() {
+                        // The preview overlay is modal: Esc, Enter/Space or a
+                        // click dismisses it; arrows do not move the card
+                        // selection underneath. Esc closes an open copy menu
+                        // before dismissing the window itself.
+                        if view.clip_menu_open && vk == 0x1B {
+                            view.clip_menu_open = false;
+                            view.clip_menu_hover = None;
+                        } else if matches!(vk, 0x1B | 0x0D | 0x20) {
+                            view.clip_preview = None;
+                            view.clip_preview_anim = 0.0;
+                            view.clip_edit = None;
+                            view.clip_menu_open = false;
+                            view.clip_menu_hover = None;
+                            crate::platform::window::set_typing(view.clip_focus);
+                        }
+                        redraw = true;
                     } else if view.active_tab == ui::CLIPBOARD_TAB && (0x25..=0x28).contains(&vk) {
                         // Arrow-key card navigation: right starts at the first
-                        // card; further presses walk across rows/cards.
+                        // card; further presses walk along the single row.
                         let list = ui::clipboard::visible_default(&view.clip_entries, &view);
                         if !list.is_empty() {
                             let cur = view
                                 .clip_sel
                                 .and_then(|sel| list.iter().position(|&i| i == sel));
                             let next = match vk {
-                                0x27 => cur.map_or(0, |p| (p + 1).min(list.len() - 1)),
-                                0x25 => cur.map_or(0, |p| p.saturating_sub(1)),
-                                0x28 => cur.map_or(0, |p| (p + 3).min(list.len() - 1)),
-                                0x26 => cur.map_or(0, |p| p.saturating_sub(3)),
+                                0x27 | 0x28 => cur.map_or(0, |p| (p + 1).min(list.len() - 1)),
+                                0x25 | 0x26 => cur.map_or(0, |p| p.saturating_sub(1)),
                                 _ => 0,
                             };
                             view.clip_sel = Some(list[next]);
+                            view.clip_card_anim = 0.0;
+                            // Keep the selected card inside the visible strip.
+                            let top = ui::row_band_top();
+                            let band_w = ui::clipboard::history_band(
+                                view.island_width,
+                                view.island_height,
+                                top,
+                            )
+                            .w;
+                            let left =
+                                next as f32 * (ui::clipboard::CARD_W + ui::clipboard::CARD_GAP);
+                            let right = left + ui::clipboard::CARD_W;
+                            let max_s = ui::clipboard::hist_scroll_max(
+                                view.island_width,
+                                view.island_height,
+                                top,
+                                &view.clip_entries,
+                                &view,
+                            );
+                            let mut s = view.clip_hist_scroll;
+                            if left < s {
+                                s = left;
+                            } else if right > s + band_w {
+                                s = right - band_w;
+                            }
+                            // Glide to reveal the selected card instead of
+                            // teleporting the strip; touch/drag still writes
+                            // the displayed scroll directly.
+                            view.clip_hist_target = s.clamp(0.0, max_s);
                         }
                         redraw = true;
                     } else if view.clip_focus && view.active_tab == ui::CLIPBOARD_TAB {
@@ -2097,12 +2833,21 @@ pub fn run() -> std::process::ExitCode {
                     }
                 }
                 Event::Wheel { delta, x, y } => {
-                    if view.active_tab == ui::CLIPBOARD_TAB && !view.peek {
+                    // The detached colour window is modal: the wheel must not
+                    // scroll the filmstrip or chips behind it.
+                    let popout_modal = view.active_tab == ui::CLIPBOARD_TAB
+                        && view
+                            .clip_preview
+                            .and_then(|pi| view.clip_entries.get(pi))
+                            .is_some_and(|e| ui::clipboard::parse_color(&e.text).is_some());
+                    if popout_modal {
+                        // consumed
+                    } else if view.active_tab == ui::CLIPBOARD_TAB && !view.peek {
                         let lx = x / scale - state.body_offset_x();
                         let ly = y / scale - state.body_offset_y();
                         let top = ui::row_band_top();
-                        let steps = delta as f32
-                            / crate::platform::settings_window::WHEEL_DELTA as f32;
+                        let steps =
+                            delta as f32 / crate::platform::settings_window::WHEEL_DELTA as f32;
                         let band = ui::clipboard::chips_band(view.island_width, top);
                         if band.contains(lx, ly) {
                             let max_s = ui::clipboard::chip_scroll_max(
@@ -2110,27 +2855,35 @@ pub fn run() -> std::process::ExitCode {
                                 &view.clip_custom,
                                 band.w,
                             );
-                            view.clip_chip_scroll =
-                                (view.clip_chip_scroll - steps * 46.0).clamp(0.0, max_s);
+                            let step = steps * 46.0;
+                            ui::clipboard::wheel_strip(
+                                view.clip_chip_scroll,
+                                &mut view.clip_chip_target,
+                                &mut view.clip_chip_bounce,
+                                &mut view.clip_chip_bounce_vel,
+                                step,
+                                max_s,
+                            );
                         } else {
-                            let max_h = (ui::clipboard::content_height(
-                                view.island_width,
-                                top,
-                                &view.clip_entries,
-                                &view,
-                                crate::services::usage::now_secs(),
-                            ) - ui::clipboard::history_band(
+                            let max_s = ui::clipboard::hist_scroll_max(
                                 view.island_width,
                                 view.island_height,
                                 top,
-                            )
-                            .h)
-                                .max(0.0);
-                            view.clip_hist_scroll =
-                                (view.clip_hist_scroll - steps * 42.0).clamp(0.0, max_h);
+                                &view.clip_entries,
+                                &view,
+                            );
+                            let step = steps * 60.0;
+                            ui::clipboard::wheel_strip(
+                                view.clip_hist_scroll,
+                                &mut view.clip_hist_target,
+                                &mut view.clip_hist_bounce,
+                                &mut view.clip_hist_bounce_vel,
+                                step,
+                                max_s,
+                            );
                         }
                         redraw = true;
-                    }else if view.active_tab == ui::USAGE_TAB && !view.peek {
+                    } else if view.active_tab == ui::USAGE_TAB && !view.peek {
                         let top = ui::row_band_top();
                         let col = ui::usage::column_at(
                             view.island_width,
@@ -2173,10 +2926,12 @@ pub fn run() -> std::process::ExitCode {
             }
         }
         // Wi-Fi/Bluetooth sheets belong to an open panel: folding it discards
-        // them, so re-opening the notch starts on the control tiles again.
-        if !state.expanded() && (view.wifi_open || view.bt_open) {
+        // them, so re-opening the notch starts on the control tiles again. A
+        // shelf context menu is anchored to the open panel the same way.
+        if !state.expanded() && (view.wifi_open || view.bt_open || view.shelf_menu.is_some()) {
             view.wifi_open = false;
             view.bt_open = false;
+            view.close_shelf_menu();
             redraw = true;
         }
         STAGE.store(11, std::sync::atomic::Ordering::Relaxed);
@@ -2236,6 +2991,7 @@ pub fn run() -> std::process::ExitCode {
             media.snapshot()
         };
         if snapshot != view.media {
+            let lyrics_changed = snapshot.lyrics != view.media.lyrics;
             // The island does NOT open itself for playback. A Windows media
             // session can report "playing" forever (a browser tab left open,
             // a muted player, a stream the user forgot), and then the notch sat
@@ -2264,6 +3020,15 @@ pub fn run() -> std::process::ExitCode {
                 art_fade.set_target(1.0);
             }
             view.media = snapshot;
+            // A different lyric sheet is a hard cut: place the focus on the
+            // new current line so the list does not roll in from the old
+            // track's verse. Ordinary line changes ease below.
+            if lyrics_changed {
+                let target = view.media.current_lyric().unwrap_or(0) as f32;
+                view.lyric_focus = target;
+                view.lyric_age = 0.0;
+                view.lyric_last = view.media.current_lyric();
+            }
             dbg_reason(15);
             redraw = true;
         }
@@ -2436,6 +3201,18 @@ pub fn run() -> std::process::ExitCode {
                 // failures and cancellations get a banner.
                 let mut quiet = false;
                 let (mut title, mut body) = match done {
+                    Some(d) if d.action == "answer" => {
+                        vlm_busy = false;
+                        // A general question answered by the local model: the
+                        // text is the reply (no action to run) and, like a
+                        // status answer, it is worth saying aloud when TTS is on.
+                        speak_answer = true;
+                        let reply = d.query.as_deref().unwrap_or("").trim().to_string();
+                        if reply.is_empty() {
+                            quiet = true;
+                        }
+                        ("answer".into(), reply)
+                    }
                     Some(d) if d.action != "none" => {
                         vlm_busy = false;
                         // Status answers are the ones worth saying aloud;
@@ -2618,11 +3395,7 @@ pub fn run() -> std::process::ExitCode {
                     title = "cancelled".into();
                     body = "stopped — the rest was not done".into();
                 }
-                if speak_answer
-                    && view.tts_on
-                    && !view.tts_voice.is_empty()
-                    && !body.is_empty()
-                {
+                if speak_answer && view.tts_on && !view.tts_voice.is_empty() && !body.is_empty() {
                     crate::services::tts::speak(&body, &view.tts_voice);
                 }
                 // Answers and action receipts stay on the pill: it holds the
@@ -2692,11 +3465,18 @@ pub fn run() -> std::process::ExitCode {
                 l.t += dt.as_secs_f32();
                 listen_done = l.t >= ui::listen::OUT_SECS;
             } else if l.done {
-                // The answer's clock: typing runs off `hold`, and when it has
-                // been readable long enough the pill folds like any run end.
+                // The answer's clock: while TTS is speaking, the words follow
+                // the voice's own progress (held at zero so the fold waits for
+                // the audio); once silent, the reading hold counts and folds.
                 l.t += dt.as_secs_f32();
-                l.hold += dt.as_secs_f32();
-                listen_fold = l.hold >= ui::listen::HOLD_SECS;
+                if let Some(f) = crate::services::tts::progress() {
+                    l.speech = Some(f);
+                    l.hold = 0.0;
+                } else {
+                    l.speech = None;
+                    l.hold += dt.as_secs_f32();
+                }
+                listen_fold = l.hold >= ui::listen::HOLD_SECS && l.speech.is_none();
                 redraw = true;
             } else if state.listening() {
                 l.t += dt.as_secs_f32();
@@ -2844,6 +3624,12 @@ pub fn run() -> std::process::ExitCode {
         let clip_enabled = clip.enabled();
         view.weather = weather.snapshot();
         if clip_entries != view.clip_entries || clip_enabled != view.clip_enabled {
+            // Keep an open preview pointing at the same copy when a new clip
+            // lands at the top and shifts every index down by one.
+            if let Some(p) = view.clip_preview {
+                let at = view.clip_entries.get(p).map(|e| e.at);
+                view.clip_preview = at.and_then(|at| clip_entries.iter().position(|e| e.at == at));
+            }
             view.clip_entries = clip_entries;
             view.clip_enabled = clip_enabled;
             dbg_reason(22);
@@ -2942,8 +3728,8 @@ pub fn run() -> std::process::ExitCode {
         // Brightness: the value Arc last wrote (the panel's read-back is a
         // 1.5 s poll of the hardware, so it only owns the value once the panel
         // has caught up). Armed on every change, not on a poll's worth of
-        // change: the gauge eases, so a slider drag tracks the pointer instead
-        // of stepping at the poll's cadence.
+        // change: the gauge shows the value at once, so a slider drag tracks
+        // the pointer instead of stepping at the poll's cadence.
         let bright = crate::services::brightness::cached();
         if bright != view.bright_pct {
             view.bright_pct = bright;
@@ -2966,8 +3752,8 @@ pub fn run() -> std::process::ExitCode {
         // Brightness: the value Arc last wrote (the panel's read-back is a
         // 1.5 s poll of the hardware, so it only owns the value once the panel
         // has caught up). Armed on every change, not on a poll's worth of
-        // change: the gauge eases, so a slider drag tracks the pointer instead
-        // of stepping at the poll's cadence.
+        // change: the gauge shows the value at once, so a slider drag tracks
+        // the pointer instead of stepping at the poll's cadence.
         let bright = crate::services::brightness::cached();
         if bright != view.bright_pct {
             view.bright_pct = bright;
@@ -2990,8 +3776,8 @@ pub fn run() -> std::process::ExitCode {
         // Brightness: the value Arc last wrote (the panel's read-back is a
         // 1.5 s poll of the hardware, so it only owns the value once the panel
         // has caught up). Armed on every change, not on a poll's worth of
-        // change: the gauge eases, so a slider drag tracks the pointer instead
-        // of stepping at the poll's cadence.
+        // change: the gauge shows the value at once, so a slider drag tracks
+        // the pointer instead of stepping at the poll's cadence.
         let bright = crate::services::brightness::cached();
         if bright != view.bright_pct {
             view.bright_pct = bright;
@@ -3137,12 +3923,15 @@ pub fn run() -> std::process::ExitCode {
         let a = audio.snapshot();
         // ARC_SPECTRUM_ALWAYS opens loopback with no player attached — the only
         // way to test the capture path in isolation.
-        audio.set_spectrum(view.media.playing || std::env::var_os("ARC_SPECTRUM_ALWAYS").is_some());
+        let want_viz = !view.viz_off;
+        audio.set_spectrum(
+            want_viz && (view.media.playing || std::env::var_os("ARC_SPECTRUM_ALWAYS").is_some()),
+        );
         let levels = a.bands.unwrap_or_else(|| {
             let p = a.peak.unwrap_or(0.0);
             std::array::from_fn(|i| (p * (1.0 - 0.12 * i as f32)).max(0.0))
         });
-        let viz_busy = view.viz.step(dt.as_secs_f32(), levels, view.media.playing);
+        let viz_busy = want_viz && view.viz.step(dt.as_secs_f32(), levels, view.media.playing);
         // ARC_DBG_VIZ: sample peak/playing/busy so a stuck rest state is
         // distinguishable from a paused player (~4 lines/s on stderr).
         if std::env::var_os("ARC_DBG_VIZ").is_some() {
@@ -3177,6 +3966,9 @@ pub fn run() -> std::process::ExitCode {
             view.accent_progress,
             view.dock_fixed,
             view.tts_on,
+            !view.viz_off,
+            !view.ambient_off,
+            view.autostart,
         ]
         .into_iter()
         .enumerate()
@@ -3187,7 +3979,11 @@ pub fn run() -> std::process::ExitCode {
         }
         // Settings window: hover fade + the tab-reveal spring (0 on a section
         // switch → 1 settled). Both keep repainting only while the window is up.
-        hover_s.set_target(if settings_ui.hover.is_some() { 1.0 } else { 0.0 });
+        hover_s.set_target(if settings_ui.hover.is_some() {
+            1.0
+        } else {
+            0.0
+        });
         knob_busy |= hover_s.step(dt.as_secs_f32());
         settings_ui.hover_t = hover_s.value().clamp(0.0, 1.0);
         tab_s.set_target(1.0);
@@ -3205,20 +4001,19 @@ pub fn run() -> std::process::ExitCode {
         // New tiles fade and settle upward; the delayed springs keep the
         // island repainting until the last one has arrived.
         let pop_busy = view.step_shelf_pop(dt.as_secs_f32());
-        // The copy tick holds then fades on wall time; once it is gone the
-        // field clears so the island can park again.
-        if view.clip_copied.is_some() && view.clip_copied_fade().is_none() {
-            view.clip_copied = None;
-        }
-        let copy_busy = view.clip_copied_fade().is_some();
+        let shelf_hover_busy = view.step_shelf_hover(
+            if view.active_tab == ui::SHELF_TAB {
+                view.hover_shelf
+            } else {
+                None
+            },
+            dt.as_secs_f32(),
+        );
+        // The context menu pops in from the pointer on the open spring. Only
+        // step it while a menu exists: closing parks the spring at zero.
+        let shelf_menu_busy = view.shelf_menu.is_some() && view.shelf_menu_t.step(dt.as_secs_f32());
+        let dust_busy = view.step_shelf_dust(dt.as_secs_f32());
         let art_busy = view.art_prev.is_some() && art_fade.step(dt.as_secs_f32());
-        cover_s.set_target(if view.active_tab == ui::MEDIA_TAB && view.media.playing {
-            1.0
-        } else {
-            0.0
-        });
-        let cover_busy = cover_s.step(dt.as_secs_f32());
-        view.cover_t = cover_s.value().clamp(0.0, 1.0);
         media_bg_s.set_target(if view.active_tab == ui::MEDIA_TAB {
             1.0
         } else {
@@ -3336,6 +4131,59 @@ pub fn run() -> std::process::ExitCode {
         // on a spring, so a control eases under the cursor and a volume key
         // slides the bar instead of jumping it.
         let dtf = dt.as_secs_f32();
+        // Lyric karaoke: the active line changes at the snapshot's cadence, so
+        // the list has to close the gap on the frame clock instead of jumping
+        // between rows. The first placement snaps (no roll-in from line 0).
+        let lyric_target = view.media.current_lyric();
+        if view.lyric_last != lyric_target {
+            view.lyric_last = lyric_target;
+            view.lyric_age = 0.0;
+        }
+        let lyric_target_f = lyric_target.unwrap_or(0) as f32;
+        if !view.lyric_init {
+            view.lyric_focus = lyric_target_f;
+            view.lyric_init = true;
+        } else {
+            view.lyric_focus += (lyric_target_f - view.lyric_focus)
+                * (1.0 - (-dtf / ui::media::LYRIC_SCROLL_TAU).exp());
+            if (lyric_target_f - view.lyric_focus).abs() < 0.001 {
+                view.lyric_focus = lyric_target_f;
+            }
+        }
+        view.lyric_age = (view.lyric_age + dtf).min(ui::media::LYRIC_ENTER_WINDOW);
+        let lyric_busy = view.active_tab == ui::MEDIA_TAB
+            && ((view.lyric_focus - lyric_target_f).abs() > 0.0005
+                || view.lyric_age < ui::media::LYRIC_ENTER_WINDOW);
+        // The hover pill expands from a narrow core under the pointer and
+        // collapses back after it leaves. `lyric_hover` outlives the raw hover
+        // so the collapse has a row to draw.
+        let desired_lyric_hover = if view.active_tab == ui::MEDIA_TAB {
+            view.hover_lyric
+        } else {
+            None
+        };
+        if let Some(row) = desired_lyric_hover {
+            if view.lyric_hover != Some(row) {
+                view.lyric_hover = Some(row);
+                view.lyric_hover_t = 0.0;
+            }
+        }
+        let hover_target = if desired_lyric_hover.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        let lyric_hover_before = view.lyric_hover_t;
+        view.lyric_hover_t +=
+            (hover_target - view.lyric_hover_t) * (1.0 - (-dtf / ui::media::LYRIC_HOVER_TAU).exp());
+        if (hover_target - view.lyric_hover_t).abs() < 0.002 {
+            view.lyric_hover_t = hover_target;
+            if hover_target == 0.0 {
+                view.lyric_hover = None;
+            }
+        }
+        let lyric_hover_busy =
+            view.active_tab == ui::MEDIA_TAB && view.lyric_hover_t != lyric_hover_before;
         view.ctl_hover
             .set_target(if view.hover_ctl.is_some() { 1.0 } else { 0.0 });
         view.ctl_fill[0].set_target(view.volume_pct as f32 / 100.0);
@@ -3389,26 +4237,110 @@ pub fn run() -> std::process::ExitCode {
         }
         let focus_target = if view.clip_focus { 1.0 } else { 0.0 };
         let focus_before = view.clip_focus_t;
-        view.clip_focus_t +=
-            (focus_target - view.clip_focus_t) * (1.0 - (-dtf / 0.09).exp());
+        view.clip_focus_t += (focus_target - view.clip_focus_t) * (1.0 - (-dtf / 0.09).exp());
         if (focus_target - view.clip_focus_t).abs() < 0.002 {
             view.clip_focus_t = focus_target;
         }
         let focus_busy = view.clip_focus_t != focus_before;
-        let chip_anim_busy =
-            view.active_tab == ui::CLIPBOARD_TAB && view.clip_chip_anim < 0.999;
+        let chip_anim_busy = view.active_tab == ui::CLIPBOARD_TAB && view.clip_chip_anim < 0.999;
         if chip_anim_busy {
             view.clip_chip_anim = (view.clip_chip_anim + dtf / 0.28).min(1.0);
         }
+        let chip_slide_busy = view.active_tab == ui::CLIPBOARD_TAB && view.clip_chip_from.is_some();
+        if chip_slide_busy {
+            view.clip_chip_sel = (view.clip_chip_sel + dtf / 0.20).min(1.0);
+            if view.clip_chip_sel >= 0.999 {
+                view.clip_chip_sel = 1.0;
+                view.clip_chip_from = None;
+            }
+        }
+        let clip_tab = view.active_tab == ui::CLIPBOARD_TAB;
+        let card_target = if clip_tab && view.clip_sel.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        let card_before = view.clip_card_anim;
+        view.clip_card_anim += (card_target - view.clip_card_anim) * (1.0 - (-dtf / 0.09).exp());
+        if (card_target - view.clip_card_anim).abs() < 0.002 {
+            view.clip_card_anim = card_target;
+        }
+        let hover_target = if clip_tab && view.clip_hover.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        let hover_before = view.clip_hover_anim;
+        view.clip_hover_anim += (hover_target - view.clip_hover_anim) * (1.0 - (-dtf / 0.07).exp());
+        if (hover_target - view.clip_hover_anim).abs() < 0.002 {
+            view.clip_hover_anim = hover_target;
+        }
+        // Fade the card we last left alongside the new card's reveal, so both
+        // the hover-on and hover-off transitions stay visible on the frame
+        // clock instead of unmounting the hover chrome the moment it ends.
+        let hover_out_busy = if view.clip_hover_out.is_some() {
+            view.clip_hover_out_anim *= (-dtf / 0.07).exp();
+            if view.clip_hover_out_anim < 0.004 {
+                view.clip_hover_out = None;
+                view.clip_hover_out_anim = 0.0;
+            }
+            true
+        } else {
+            false
+        };
+        let star_target = if clip_tab && view.clip_star_only {
+            1.0
+        } else {
+            0.0
+        };
+        let star_before = view.clip_star_t;
+        view.clip_star_t += (star_target - view.clip_star_t) * (1.0 - (-dtf / 0.10).exp());
+        if (star_target - view.clip_star_t).abs() < 0.002 {
+            view.clip_star_t = star_target;
+        }
+        let preview_target = if clip_tab && view.clip_preview.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        let preview_before = view.clip_preview_anim;
+        view.clip_preview_anim +=
+            (preview_target - view.clip_preview_anim) * (1.0 - (-dtf / 0.11).exp());
+        if (preview_target - view.clip_preview_anim).abs() < 0.002 {
+            view.clip_preview_anim = preview_target;
+        }
+        let clip_anim_busy = view.clip_card_anim != card_before
+            || view.clip_hover_anim != hover_before
+            || hover_out_busy
+            || view.clip_star_t != star_before
+            || view.clip_preview_anim != preview_before;
+        // Both clipboard strips glide after their wheel target and settle on
+        // an edge spring; keep the island awake until every strip is at rest.
+        let scroll_top = ui::row_band_top();
+        let chip_max = ui::clipboard::chip_scroll_max(
+            &view.clip_entries,
+            &view.clip_custom,
+            ui::clipboard::chips_band(view.island_width, scroll_top).w,
+        );
+        let hist_max = ui::clipboard::hist_scroll_max(
+            view.island_width,
+            view.island_height,
+            scroll_top,
+            &view.clip_entries,
+            &view,
+        );
+        let clip_scroll_busy =
+            ui::clipboard::step_scroll(&mut view, dtf, chip_max, hist_max, clip_drag.is_some());
         let morph_dt = if hover_changed { 0.0 } else { dt.as_secs_f32() };
         let animating = state.step_dt(morph_dt)
             || swap_busy
             || viz_busy
             || pop_busy
-            || copy_busy
+            || shelf_hover_busy
+            || shelf_menu_busy
+            || dust_busy
             || hud.in_flight()
             || art_busy
-            || cover_busy
             || media_bg_busy
             || ui::media_ambient(&view)
             || scroll_busy
@@ -3418,6 +4350,11 @@ pub fn run() -> std::process::ExitCode {
             || caret_busy
             || focus_busy
             || chip_anim_busy
+            || chip_slide_busy
+            || clip_anim_busy
+            || clip_scroll_busy
+            || lyric_busy
+            || lyric_hover_busy
             || water_motion_busy
             || ctl_busy
             || (knob_busy && settings_win.as_ref().is_some_and(|w| w.visible()));
@@ -3453,6 +4390,9 @@ pub fn run() -> std::process::ExitCode {
                 }
                 None => SettingsWindow::open(),
             };
+            if settings_win.is_some() {
+                settings_ui.light = settings_window::system_theme_light();
+            }
             settings_dirty = true;
         }
         // The pet gallery lives on its own worker thread (manifest fetch,
@@ -3642,6 +4582,9 @@ pub fn run() -> std::process::ExitCode {
                             settings_ui.focus = false;
                         }
                     }
+                    SettingsEvent::Theme(light) => {
+                        settings_ui.light = light;
+                    }
                     SettingsEvent::Resized => {
                         let model = settings_model(
                             pet_on,
@@ -3653,8 +4596,7 @@ pub fn run() -> std::process::ExitCode {
                             settings_section,
                             &settings_ui,
                         );
-                        settings_scroll =
-                            clamp_settings_scroll(fw, fh, &model, settings_scroll);
+                        settings_scroll = clamp_settings_scroll(fw, fh, &model, settings_scroll);
                     }
                     SettingsEvent::Closed => {
                         settings_ui.focus = false;
@@ -3879,6 +4821,54 @@ pub fn run() -> std::process::ExitCode {
     }
 }
 
+/// Retire the card the pointer just left. A selected card keeps its action
+/// header at rest, so it must not enter the hover-out fade track; if an old
+/// fade for that same card was already running, drop it instead.
+fn retire_clip_hover(view: &mut ui::ViewState, old: usize) {
+    if view.clip_sel == Some(old) {
+        if view.clip_hover_out == Some(old) {
+            view.clip_hover_out = None;
+            view.clip_hover_out_anim = 0.0;
+        }
+    } else {
+        view.clip_hover_out = Some(old);
+        view.clip_hover_out_anim = view.clip_hover_anim.clamp(0.0, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod clip_hover_tests {
+    use super::*;
+
+    #[test]
+    fn leaving_a_selected_card_does_not_start_the_hover_out_fade() {
+        let mut view = ui::ViewState {
+            clip_sel: Some(2),
+            clip_hover: Some(2),
+            clip_hover_anim: 0.8,
+            ..Default::default()
+        };
+        retire_clip_hover(&mut view, 2);
+        assert!(view.clip_hover_out.is_none());
+        assert_eq!(view.clip_hover_out_anim, 0.0);
+
+        // An already-running fade for the card that became selected is dropped.
+        view.clip_hover_out = Some(2);
+        view.clip_hover_out_anim = 0.4;
+        retire_clip_hover(&mut view, 2);
+        assert!(view.clip_hover_out.is_none());
+        assert_eq!(view.clip_hover_out_anim, 0.0);
+
+        // An unselected card still fades out normally.
+        view.clip_sel = Some(2);
+        view.clip_hover = Some(1);
+        view.clip_hover_anim = 0.8;
+        retire_clip_hover(&mut view, 1);
+        assert_eq!(view.clip_hover_out, Some(1));
+        assert_eq!(view.clip_hover_out_anim, 0.8);
+    }
+}
+
 #[cfg(test)]
 mod countdown_tests {
     use super::*;
@@ -3897,5 +4887,73 @@ mod countdown_tests {
         c.key(0x1B, t0);
         assert_eq!(c.view.remaining, 0);
         assert!(!c.view.editing);
+    }
+}
+
+#[cfg(test)]
+mod volume_hud_tests {
+    use super::*;
+
+    fn state(volume: u8, muted: bool) -> audio::AudioState {
+        audio::AudioState {
+            volume: Some(volume),
+            muted: Some(muted),
+            ..audio::AudioState::default()
+        }
+    }
+
+    #[test]
+    fn zero_ignores_the_os_mute_bit_so_it_cannot_flash_amber() {
+        let t0 = Instant::now();
+        let mut layer = hud::HudLayer::default();
+        let mut last = None;
+        assert!(!volume_hud(&state(5, false), &mut last, t0, &mut layer));
+        assert!(volume_hud(
+            &state(0, false),
+            &mut last,
+            t0 + Duration::from_millis(250),
+            &mut layer
+        ));
+        assert_eq!(
+            layer.current(),
+            Some(hud::Hud::Volume {
+                percent: 0,
+                muted: false
+            })
+        );
+        // The endpoint flipping its mute bit at zero is not news: no re-arm.
+        assert!(!volume_hud(
+            &state(0, true),
+            &mut last,
+            t0 + Duration::from_millis(500),
+            &mut layer
+        ));
+        assert!(!volume_hud(
+            &state(0, false),
+            &mut last,
+            t0 + Duration::from_millis(750),
+            &mut layer
+        ));
+    }
+
+    #[test]
+    fn muting_above_zero_still_shows_the_amber_muted_readout() {
+        let t0 = Instant::now();
+        let mut layer = hud::HudLayer::default();
+        let mut last = None;
+        assert!(!volume_hud(&state(40, false), &mut last, t0, &mut layer));
+        assert!(volume_hud(
+            &state(40, true),
+            &mut last,
+            t0 + Duration::from_millis(250),
+            &mut layer
+        ));
+        assert_eq!(
+            layer.current(),
+            Some(hud::Hud::Volume {
+                percent: 40,
+                muted: true
+            })
+        );
     }
 }

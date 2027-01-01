@@ -321,7 +321,13 @@ fn capture(probe: bool) -> Option<Vec<f32>> {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let raw = unsafe { capture_inner(probe) };
+    if std::env::var_os("ARC_STT_TRACE").is_some() {
+        log::info!("stt trace: inner returned");
+    }
     unsafe { CoUninitialize() };
+    if std::env::var_os("ARC_STT_TRACE").is_some() {
+        log::info!("stt trace: uninitialized");
+    }
     match raw {
         Ok(samples) => Some(samples),
         Err(err) => {
@@ -344,8 +350,15 @@ unsafe fn capture_inner(probe: bool) -> windows::core::Result<Vec<f32>> {
 }
 
 unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core::Result<Vec<f32>> {
+    let trace = std::env::var_os("ARC_STT_TRACE").is_some();
+    if trace {
+        log::info!("stt trace: enter probe={probe}");
+    }
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+    if trace {
+        log::info!("stt trace: enumerator");
+    }
     *stage = "endpoint";
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)? };
     if std::env::var("ARC_STT_DEBUG").is_ok() {
@@ -359,8 +372,14 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
             );
         }
     }
+    if trace {
+        log::info!("stt trace: endpoint");
+    }
     *stage = "activate";
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
+    if trace {
+        log::info!("stt trace: activated");
+    }
     // `ARC_STT_DEBUG=1` turns the gates off and logs levels: the fastest way
     // to tell a dead mic, a muted mic and a quiet room apart.
     let debug = std::env::var_os("ARC_STT_DEBUG").is_some();
@@ -388,40 +407,70 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
     }
     *stage = "mixformat";
     let format = unsafe { client.GetMixFormat()? };
+    if trace {
+        log::info!("stt trace: mixformat");
+    }
     // Shared-mode RAW skips the endpoint's APO chain. Realtek's Nahimic APO
     // hands every app a stream of zeros on some laptops, which from inside the
     // process looks exactly like a dead mic (shared mode here peaks at 0.0004).
     // Raw is also what whisper wants: no AGC, no noise suppression mangling the
     // words. It does arrive with the driver's gain baked in, so the clip is
     // normalised below instead of being fed to the model at peak 4.2.
-    let raw = unsafe {
-        match (
-            client.cast::<IAudioClient2>(),
-            client.cast::<IAudioClient3>(),
-        ) {
-            (Ok(c2), Ok(c3)) => {
-                let props = AudioClientProperties {
-                    cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
-                    Options: AUDCLNT_STREAMOPTIONS_RAW,
-                    ..Default::default()
-                };
-                let _ = c2.SetClientProperties(&props);
-                c3.InitializeSharedAudioStream(0, 0, format, None).is_ok()
+    // Ask AudioSes for a RAW shared stream without IAudioClient3's
+    // InitializeSharedAudioStream: that entry point intermittently wedges
+    // inside AudioSes on this Intel+Nahimic endpoint, taking the audio engine
+    // lock with it so even the audio worker's volume polling blocks. The v2
+    // client properties are the supported contract for RAW shared mode: set
+    // them, then initialize through the v1 path with a normal 1 s buffer.
+    *stage = "initialize";
+    let mut raw = false;
+    unsafe {
+        if let Ok(c2) = client.cast::<IAudioClient2>() {
+            let props = AudioClientProperties {
+                cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
+                Options: AUDCLNT_STREAMOPTIONS_RAW,
+                ..Default::default()
+            };
+            let r = c2.SetClientProperties(&props);
+            if trace {
+                log::info!("stt trace: raw props {r:?}");
             }
-            _ => false,
+            if r.is_ok() {
+                raw = true;
+            }
         }
-    };
+        if let Err(err) =
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 10_000_000, 0, format, None)
+        {
+            if raw {
+                // Drop the RAW request and retry as an ordinary shared stream.
+                if let Ok(c2) = client.cast::<IAudioClient2>() {
+                    let _ = c2.SetClientProperties(&AudioClientProperties {
+                        cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
+                        ..Default::default()
+                    });
+                }
+                if trace {
+                    log::info!("stt trace: raw init failed {err:?}, retrying shared");
+                }
+                raw = false;
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 10_000_000, 0, format, None)?;
+            } else {
+                return Err(err);
+            }
+        }
+        if trace {
+            log::info!("stt trace: raw init ok raw={raw}");
+        }
+    }
     if debug {
         log::info!("stt: raw stream={raw}");
     }
-    if !raw {
-        // 1 s shared buffer: enough headroom that a busy frame does not drop
-        // audio, short enough that the pill answers the hotkey immediately.
-        *stage = "initialize";
-        unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 10_000_000, 0, format, None)? };
-    }
     *stage = "service";
     let capture: IAudioCaptureClient = unsafe { client.GetService()? };
+    if trace {
+        log::info!("stt trace: service");
+    }
     let rate = unsafe { (*format).nSamplesPerSec };
     let channels = unsafe { (*format).nChannels } as usize;
     let bits = unsafe { (*format).wBitsPerSample };
@@ -439,7 +488,13 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
 
     ensure_wake_probe();
     *stage = "start";
+    if trace {
+        log::info!("stt trace: starting");
+    }
     unsafe { client.Start()? };
+    if trace {
+        log::info!("stt trace: started");
+    }
     let mut mono: Vec<f32> = Vec::with_capacity(rate as usize * 8);
     let mut spoken = 0.0_f32; // seconds of speech so far
     let mut quiet = 0.0_f32; // trailing silence
@@ -468,12 +523,18 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
     let mut wake_at = 0.0_f32;
     let mut last_probe = -WAKE_PROBE_EVERY_SECS;
     let mut last_partial = -PARTIAL_EVERY_SECS;
+    let mut ticks = 0u32;
+    let mut probes = 0u32;
 
     while elapsed < MAX_SECS {
         if STOP.load(Ordering::Relaxed) {
             break;
         }
         Sleep(10);
+        ticks += 1;
+        if trace && ticks % 20 == 0 {
+            log::info!("stt trace: tick {ticks} elapsed={elapsed:.2} heard={heard} woke={woke}");
+        }
         loop {
             *stage = "packetsize";
             let pending = unsafe { capture.GetNextPacketSize()? };
@@ -570,6 +631,9 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
                     && elapsed - last_probe >= WAKE_PROBE_EVERY_SECS
                 {
                     last_probe = elapsed;
+                    if trace {
+                        log::info!("stt trace: send probe at {elapsed:.2}s");
+                    }
                     // `probe_clip` only reads a snapshot; the whisper round
                     // trip happens on the probe thread so the endpoint keeps
                     // being drained while it runs.
@@ -591,8 +655,14 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
             } else if !debug && elapsed >= LEAD_IN_SECS {
                 // Nothing but room tone: stay silent instead of feeding the
                 // model a clip it would hallucinate words onto.
+                if trace {
+                    log::info!("stt trace: leadin stop");
+                }
                 unsafe {
                     let _ = client.Stop();
+                }
+                if trace {
+                    log::info!("stt trace: leadin stopped");
                 }
                 return Ok(Vec::new());
             }
@@ -601,8 +671,14 @@ unsafe fn capture_stages(probe: bool, stage: &mut &'static str) -> windows::core
             break;
         }
     }
+    if trace {
+        log::info!("stt trace: end stop");
+    }
     unsafe {
         let _ = client.Stop();
+    }
+    if trace {
+        log::info!("stt trace: end stopped");
     }
     if debug {
         let peak = mono.iter().fold(0.0_f32, |m, s| m.max(s.abs()));

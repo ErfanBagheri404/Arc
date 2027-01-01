@@ -1,11 +1,11 @@
 //! Audio endpoint poller: master volume, mute, and the render peak meter.
 //!
 //! One worker thread owns the COM pointers (MTA apartment of its own, same
-//! pattern as the media service): the poll cadence is 250 ms, which is under
-//! the plan's 0.5 s budget and still effectively free. There is no callback
-//! path — `IAudioEndpointVolume` does have an event interface, but implementing
-//! `IMMNotificationClient` in rust/winrt for one slider would be a lot of COM
-//! vtable for a value we can read in a microsecond.
+//! pattern as the media service). It reads the endpoint every display frame
+//! and posts a wake to the UI loop whenever volume or mute changes, so a key
+//! press reaches the HUD on the next frame instead of waiting out the loop's
+//! idle park. There is no callback path — the endpoint getter is a microsecond
+//! read, cheaper than the COM callback vtable.
 //!
 //! Device switches (headphones plugged in) surface as failing `get` calls: the
 //! service then re-resolves the default endpoint on the next tick.
@@ -24,8 +24,12 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 
-/// Poll cadence. Volume-key repeats land inside one tick.
-const POLL: Duration = Duration::from_millis(250);
+/// Poll cadence. This is a HUD clock as much as a meter clock: at 250 ms a
+/// volume-key step sat unseen for up to a quarter second before the gauge even
+/// started easing, which read as a lag after every press. 16 ms is one display
+/// frame — fast enough to catch every key repeat, and the endpoint getters are
+/// cheap enough that the extra wake-ups are noise.
+const POLL: Duration = Duration::from_millis(16);
 
 /// The CLSID isn't vendored by the `windows` crate; this GUID is public and
 /// fixed for ever (mmdevapi.dll).
@@ -272,8 +276,18 @@ fn run(shared: Arc<Mutex<AudioState>>, cmd: Arc<CmdSlot>) {
             }
         }
 
-        if let Ok(mut s) = shared.lock() {
-            *s = state;
+        let changed = match shared.lock() {
+            Ok(mut s) => {
+                let changed = s.volume != state.volume || s.muted != state.muted;
+                *s = state;
+                changed
+            }
+            Err(_) => false,
+        };
+        // Only the HUD fields need an immediate repaint; the peak meter rides
+        // the UI's normal frame loop while something is playing.
+        if changed {
+            crate::platform::window::wake();
         }
     }
 }

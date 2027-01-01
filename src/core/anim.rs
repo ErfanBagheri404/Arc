@@ -29,6 +29,11 @@ impl SpringConfig {
     pub const CLOSE: Self = Self::new(0.45, 1.0);
     pub const GENERIC: Self = Self::new(0.34, 0.88);
 
+    /// Native iOS-style control spring: snappy response with a light bounce.
+    /// Mirrors UIKit/SwiftUI's `.snappy` feel for interactive controls such as
+    /// sliders (response 0.30 s, damping 0.80).
+    pub const IOS: Self = Self::new(0.30, 0.80);
+
     /// Overdamped swap used for content crossfades.
     pub const SWAP: Self = Self::new(0.34, 1.2);
 
@@ -42,8 +47,9 @@ impl SpringConfig {
     pub const POP: Self = Self::new(0.38, 0.33);
 
     /// A tile landing on the shelf: a fade and a short slide, no bounce, so it
-    /// reads as a list item arriving rather than a button popping.
-    pub const TILE: Self = Self::new(0.19, 1.0);
+    /// reads as a list item arriving rather than a button popping. The bottom
+    /// progress bar sweeps on this same spring, so both ease at one pace.
+    pub const TILE: Self = Self::new(0.32, 1.0);
 
     fn w0(self) -> f32 {
         std::f32::consts::TAU / self.response.max(f32::MIN_POSITIVE)

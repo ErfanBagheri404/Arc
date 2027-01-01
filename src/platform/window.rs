@@ -153,6 +153,42 @@ const WM_MOUSE_WAKE: u32 = WM_APP + 0x1A2C;
 /// the loop slightly early — `pointer_over` is the decider.
 const WAKE_MARGIN_PX: i32 = 48;
 
+/// Detached clipboard colour-window zone in *client physical px*, including
+/// the panel-to-window gap so pointer/hit tests bridge the seam. Inactive
+/// unless the app calls [`Overlay::set_preview`] while the pop-out is open.
+/// Single overlay per process, so process-wide atomics are enough (same
+/// pattern as [`HOOK_HWND`]).
+static PREVIEW_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PREVIEW_RECT: [std::sync::atomic::AtomicI32; 4] = [
+    std::sync::atomic::AtomicI32::new(0),
+    std::sync::atomic::AtomicI32::new(0),
+    std::sync::atomic::AtomicI32::new(0),
+    std::sync::atomic::AtomicI32::new(0),
+];
+
+fn preview_rect() -> (i32, i32, i32, i32) {
+    let o = std::sync::atomic::Ordering::Relaxed;
+    (
+        PREVIEW_RECT[0].load(o),
+        PREVIEW_RECT[1].load(o),
+        PREVIEW_RECT[2].load(o),
+        PREVIEW_RECT[3].load(o),
+    )
+}
+
+/// True when client point (`x`,`y`) is inside the detached colour window's
+/// zone (expanded by `margin`). The zone reaches up across the gap to the
+/// panel's bottom edge, so crossing the seam neither drops hover nor leaks
+/// clicks to the desktop; clicks in the gap itself are delivered and the app
+/// treats them as "outside the window", collapsing the panel.
+fn preview_hit(x: i32, y: i32, margin: i32) -> bool {
+    if !PREVIEW_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let (x0, y0, x1, y1) = preview_rect();
+    x >= x0 - margin && x < x1 + margin && y >= y0 - margin && y < y1 + margin
+}
+
 /// Hotkey id for Ctrl+Shift+A. `WM_HOTKEY` carries this in `wParam`.
 const HOTKEY_TOGGLE: i32 = 0xA1;
 /// Hotkey id for Ctrl+Shift+Z: hide the island, or force it visible everywhere.
@@ -386,7 +422,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     }
     let digit = (0x30..=0x39).contains(&vk) || (0x60..=0x69).contains(&vk);
     let letter = (0x41..=0x5A).contains(&vk);
-    let oem = vk == 0x20 || (0xBA..=0xC0).contains(&vk) || (0xDB..=0xDE).contains(&vk) || vk == 0xBC
+    let oem = vk == 0x20
+        || (0xBA..=0xC0).contains(&vk)
+        || (0xDB..=0xDE).contains(&vk)
+        || vk == 0xBC
         || vk == 0xBD
         || vk == 0xBE;
     if std::env::var("ARC_DBG_KEY").is_ok() {
@@ -452,6 +491,21 @@ fn hit_body(x: i32, y: i32, inset: i32, width: i32, height: i32, offset_y: i32) 
     x >= inset && x < inset + width && y >= offset_y && y < offset_y + height
 }
 
+/// Wake the parked app loop when a background service publishes a change
+/// the UI must show now (audio endpoint volume, for one). Uses the same
+/// payload-free relay message as raw input: its only job is to break
+/// `wait_for_input`, and the loop's next pass reads the new snapshot.
+pub fn wake() {
+    let raw = HOOK_HWND.load(std::sync::atomic::Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    // SAFETY: our own HWND while it is alive; if it was just destroyed the
+    // post fails harmlessly.
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSE_WAKE, WPARAM(0), LPARAM(0)) };
+}
+
 /// Relay a mouse move as a wake post when the cursor is near the live body.
 ///
 /// Raw input arrives even though the collapsed window is click-through, but a
@@ -478,7 +532,8 @@ fn wake_if_near_body(hwnd: HWND) {
         (click_body_width(hwnd) + 2 * WAKE_MARGIN_PX).max(1),
         (click_body_height(hwnd) + 2 * WAKE_MARGIN_PX).max(1),
         click_body_offset_y(hwnd) - WAKE_MARGIN_PX,
-    ) {
+    ) || preview_hit(x, y, WAKE_MARGIN_PX)
+    {
         // SAFETY: our own HWND; a failed post only costs this wake.
         let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSE_WAKE, WPARAM(0), LPARAM(0)) };
     }
@@ -817,7 +872,7 @@ unsafe extern "system" fn wnd_proc(
                 click_body_width(hwnd).max(1),
                 click_body_height(hwnd).max(1),
                 click_body_offset_y(hwnd),
-            );
+            ) || preview_hit(x, y, 0);
             if inside_body {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             } else {
@@ -1195,6 +1250,42 @@ impl Overlay {
         std::mem::take(&mut self.state.events)
     }
 
+    /// Publish the detached clipboard colour window's logical rect (body-local
+    /// coords), or `None` when it is closed. Converts to the client physical
+    /// zone used by `WM_NCHITTEST`, `pointer_over` and the wake relay, and
+    /// forces the window region to grow around it on the next `set_body`.
+    pub fn set_preview(&mut self, logical: Option<(f32, f32, f32, f32)>) {
+        use std::sync::atomic::Ordering;
+        let was_active = PREVIEW_ACTIVE.load(Ordering::Relaxed);
+        let prev = preview_rect();
+        match logical {
+            Some((x, y, w, h)) => {
+                let d = self.dpi();
+                let x0 = self.state.body_inset + d.snap(x) as i32;
+                let y0 = self.state.body_offset_y + d.snap(y) as i32
+                    - d.snap(crate::ui::clipboard_preview::GAP) as i32;
+                let x1 = x0 + d.snap(w) as i32;
+                let y1 = self.state.body_offset_y + d.snap(y) as i32 + d.snap(h) as i32;
+                let next = (x0, y0, x1, y1);
+                if !was_active || prev != next {
+                    PREVIEW_RECT[0].store(next.0, Ordering::Relaxed);
+                    PREVIEW_RECT[1].store(next.1, Ordering::Relaxed);
+                    PREVIEW_RECT[2].store(next.2, Ordering::Relaxed);
+                    PREVIEW_RECT[3].store(next.3, Ordering::Relaxed);
+                    PREVIEW_ACTIVE.store(true, Ordering::Relaxed);
+                    // Sentinel: forces `set_body` to re-cut the region.
+                    self.state.applied_rgn = (i32::MIN, 0, 0, 0);
+                }
+            }
+            None => {
+                if was_active {
+                    PREVIEW_ACTIVE.store(false, Ordering::Relaxed);
+                    self.state.applied_rgn = (i32::MIN, 0, 0, 0);
+                }
+            }
+        }
+    }
+
     /// Is the cursor inside the window rect right now? Polled, not message-
     /// driven: while collapsed the window answers `WM_NCHITTEST` with
     /// `HTTRANSPARENT` off the body, so it never receives `WM_MOUSEMOVE` and
@@ -1225,7 +1316,8 @@ impl Overlay {
         let (l, r) = (rect.left + inset, rect.right - inset);
         let bottom = rect.top + toy.max(0) + th.max(1);
         let inside =
-            p.x >= l - margin && p.x < r + margin && p.y >= rect.top && p.y < bottom + margin;
+            (p.x >= l - margin && p.x < r + margin && p.y >= rect.top && p.y < bottom + margin)
+                || preview_hit(p.x - rect.left, p.y - rect.top, margin);
         if std::env::var("ARC_DBG_LOOP").is_ok() {
             DBG_HOVER.store(
                 ((p.x as usize) & 0xffff) | (((p.y as usize) & 0xffff) << 16),
@@ -1341,12 +1433,22 @@ impl Overlay {
         let pad = self.dpi().snap(8.0) as i32;
         let (fw, fh) = self.frame_px();
         let rgn = if settled {
-            (
+            let mut rr = (
                 (l - pad).max(0),
                 (t - pad).max(0),
                 (r + pad).min(fw),
                 (b + pad).min(fh),
-            )
+            );
+            // The detached colour window sits outside the panel: grow the
+            // rest-state region to cover both (and the gap between), while
+            // `WM_NCHITTEST` still decides click-through per point.
+            if PREVIEW_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+                let (px0, _, px1, py1) = preview_rect();
+                rr.0 = rr.0.min(px0 - pad).max(0);
+                rr.2 = rr.2.max(px1 + pad).min(fw);
+                rr.3 = rr.3.max(py1 + pad).min(fh);
+            }
+            rr
         } else {
             (0, 0, fw, fh)
         };

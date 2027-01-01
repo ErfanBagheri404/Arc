@@ -28,6 +28,8 @@ const SLIDER_H: f32 = 18.0;
 const SLIDER_GAP: f32 = 4.0;
 /// Slider icon size.
 const SLIDER_ICON: f32 = 10.0;
+/// Half-width of the volume slider speaker icon's mute button hit target.
+const MUTE_HIT_HALF_W: f32 = 12.0;
 /// Wi-Fi picker: one network row, and the header band the rows start under.
 const SHEET_ROW_H: f32 = 26.0;
 const SHEET_HEAD_H: f32 = 24.0;
@@ -677,7 +679,8 @@ fn home_content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
         } else {
             state.ctl_fill[i].value().clamp(0.0, 1.0)
         };
-        let hover = matches!(state.hover_ctl, Some(ControlHit::Slider(h, _)) if h == i);
+        let hover = matches!(state.hover_ctl, Some(ControlHit::Slider(h, _)) if h == i)
+            || (i == 0 && state.hover_ctl == Some(ControlHit::Mute));
         out.push(Node::Bar {
             rect: put(fw, fh, tracks[i]),
             progress,
@@ -693,6 +696,8 @@ fn home_content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
             ),
             fill: if disabled {
                 Rgba::rgba(1.0, 1.0, 1.0, 0.0)
+            } else if i == 0 && state.muted {
+                super::PILL_AMBER
             } else {
                 Rgba::rgba(1.0, 1.0, 1.0, 1.0)
             },
@@ -717,7 +722,11 @@ fn home_content(fw: f32, fh: f32, top: f32, state: &ViewState) -> Vec<Node> {
                     SLIDER_ICON,
                 ),
             ),
-            name: icons[i],
+            name: if i == 0 && state.muted {
+                "volume-x"
+            } else {
+                icons[i]
+            },
             color,
         });
     }
@@ -747,6 +756,18 @@ pub fn slider_frac(fw: f32, top: f32, i: usize, x: f32) -> Option<f32> {
     let tracks = sliders(fw, slider_top);
     let r = tracks.get(i)?;
     Some(((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0))
+}
+
+/// Whether a panel-space point lands on the volume slider's centred speaker
+/// icon, which acts as the mute toggle. The target is a 24 px strip around
+/// the 10 px glyph, inside the slider's own vertical hit band.
+pub fn mute_at(fw: f32, top: f32, x: f32, y: f32) -> bool {
+    let ct = tiles_bottom(top) + BLOCK_GAP;
+    let slider_top = circles_bottom(ct) + BLOCK_GAP;
+    let r = sliders(fw, slider_top)[0];
+    let cx = r.x + r.w * 0.5;
+    let band_top = slider_top;
+    y >= band_top && y <= band_top + SLIDER_H + SLIDER_GAP && (x - cx).abs() <= MUTE_HIT_HALF_W
 }
 
 /// Which slider a panel-space point lands on, with the fraction of the track
@@ -858,6 +879,49 @@ mod tests {
         assert_eq!(which, 0);
         assert!(frac > 0.98);
         assert!(slider_at(FW, TOP, tracks[0].x, tracks[0].y - 30.0).is_none());
+    }
+
+    #[test]
+    fn speaker_icon_is_the_volume_mute_target_only() {
+        let slider_top = circles_bottom(tiles_bottom(TOP) + BLOCK_GAP) + BLOCK_GAP;
+        let tracks = sliders(FW, slider_top);
+        let (cx, cy) = (
+            tracks[0].x + tracks[0].w * 0.5,
+            tracks[0].y + tracks[0].h * 0.5,
+        );
+        assert!(mute_at(FW, TOP, cx, cy));
+        // The rest of the volume track stays a slider target.
+        assert!(!mute_at(FW, TOP, tracks[0].x + 8.0, cy));
+        // Brightness shares the geometry but has no mute button.
+        let (bx, by) = (
+            tracks[1].x + tracks[1].w * 0.5,
+            tracks[1].y + tracks[1].h * 0.5,
+        );
+        assert!(!mute_at(FW, TOP, bx, by));
+    }
+
+    #[test]
+    fn muted_volume_draws_the_slashed_speaker_and_amber_fill() {
+        let mut s = ViewState {
+            muted: true,
+            volume_pct: 40,
+            bright_pct: Some(70),
+            ..Default::default()
+        };
+        s.ctl_fill[0] = crate::core::anim::Spring::new(0.25, crate::core::anim::SpringConfig::IOS);
+        let nodes = content(FW, 700.0, TOP, &s);
+        assert!(nodes.iter().any(|n| matches!(
+            n,
+            Node::Glyph {
+                name: "volume-x",
+                ..
+            }
+        )));
+        let bar = nodes.iter().find_map(|n| match n {
+            Node::Bar { fill, .. } => Some(*fill),
+            _ => None,
+        });
+        assert_eq!(bar, Some(super::super::PILL_AMBER));
     }
 
     #[test]

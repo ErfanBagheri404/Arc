@@ -166,9 +166,9 @@ fn decode(raw: &str) -> Option<(Now, f32)> {
 pub(crate) fn http(url: &str) -> Option<String> {
     use windows::core::PCWSTR;
     use windows::Win32::Networking::WinInet::{
-        InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile,
-        InternetSetOptionW, INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_RELOAD,
-        INTERNET_FLAG_SECURE, INTERNET_OPEN_TYPE_PRECONFIG, INTERNET_OPTION_CONNECT_TIMEOUT,
+        InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile, InternetSetOptionW,
+        INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_RELOAD, INTERNET_FLAG_SECURE,
+        INTERNET_OPEN_TYPE_PRECONFIG, INTERNET_OPTION_CONNECT_TIMEOUT,
         INTERNET_OPTION_RECEIVE_TIMEOUT, INTERNET_OPTION_SEND_TIMEOUT,
     };
 

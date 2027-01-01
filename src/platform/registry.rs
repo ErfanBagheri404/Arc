@@ -4,11 +4,15 @@
 //! `Some(true)` — Windows lets apps in until the user says otherwise.
 //! Only reads and writes; no UI, no COM.
 
+use std::path::Path;
+
 use winreg::enums::HKEY_CURRENT_USER;
 use winreg::RegKey;
 
 const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam\NonPackaged";
 const VALUE: &str = "Value";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "Arc";
 
 fn store_value() -> Option<String> {
     let sub = RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY).ok()?;
@@ -37,4 +41,57 @@ pub fn set_camera_access(allow: bool) -> bool {
         Err(_) => return false,
     };
     sub.set_value(VALUE, &desired).is_ok()
+}
+
+/// The Run value command for an executable path. Quoted so paths with spaces
+/// (the usual `Program Files` install) survive Explorer's parsing.
+fn run_command(path: &Path) -> String {
+    format!("\"{}\"", path.display())
+}
+
+/// Whether Arc is registered to launch at sign-in under the current user.
+pub fn autostart_enabled() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(RUN_KEY)
+        .and_then(|k| k.get_value::<String, _>(RUN_VALUE))
+        .is_ok()
+}
+
+/// Add or remove Arc's per-user Run entry. Returns whether the registry now
+/// reflects `enabled` (false when the write failed or the exe path is unknown).
+pub fn set_autostart(enabled: bool) -> bool {
+    let res = if enabled {
+        std::env::current_exe().ok().and_then(|exe| {
+            let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+                .create_subkey(RUN_KEY)
+                .ok()?;
+            key.set_value(RUN_VALUE, &run_command(&exe)).ok()
+        })
+    } else {
+        match RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(RUN_KEY, winreg::enums::KEY_SET_VALUE)
+        {
+            Ok(key) => match key.delete_value(RUN_VALUE) {
+                Ok(()) => Some(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(()),
+                Err(_) => None,
+            },
+            // No Run key means nothing to remove.
+            Err(_) => Some(()),
+        }
+    };
+    res.is_some() && autostart_enabled() == enabled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_command_quotes_paths_with_spaces() {
+        assert_eq!(
+            run_command(Path::new(r"C:\Program Files\Arc\arc.exe")),
+            r#""C:\Program Files\Arc\arc.exe""#
+        );
+    }
 }

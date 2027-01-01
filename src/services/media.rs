@@ -709,7 +709,9 @@ mod tests {
             if pos >= data.len() {
                 return Some(0);
             }
-            let want = sizes[step % sizes.len()].min(out.len()).min(data.len() - pos);
+            let want = sizes[step % sizes.len()]
+                .min(out.len())
+                .min(data.len() - pos);
             step += 1;
             out[..want].copy_from_slice(&data[pos..pos + want]);
             pos += want;
@@ -731,7 +733,10 @@ mod tests {
             served += n;
             Some(n)
         });
-        assert!(oversize.is_none(), "more than MAX_ART_BYTES must be refused");
+        assert!(
+            oversize.is_none(),
+            "more than MAX_ART_BYTES must be refused"
+        );
     }
 
     /// Manual diagnostic for the artwork pipeline; run with a live player:
