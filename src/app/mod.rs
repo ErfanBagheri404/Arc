@@ -2982,14 +2982,20 @@ pub fn run() -> std::process::ExitCode {
                     },
                 ),
                 duration: Some(std::time::Duration::from_secs(210)),
-                lyrics: crate::services::media::parse_lrc(
-                    "[00:05.00] City lights are running slow\n\
-                     [00:20.00] Every window's burning low\n\
-                     [00:35.00] I keep the wheel and let it roll\n\
-                     [00:50.00] Late night drive, nowhere to go\n\
-                     [01:05.00] Static on the radio\n\
-                     [01:20.00] Counting exits as they go",
-                ),
+                // `ARC_DEMO_LYRICS=0` keeps the demo track but drops lyrics, so
+                // the no-lyrics media layout can be captured with the same cover.
+                lyrics: if std::env::var("ARC_DEMO_LYRICS").ok().as_deref() == Some("0") {
+                    Vec::new()
+                } else {
+                    crate::services::media::parse_lrc(
+                        "[00:05.00] City lights are running slow\n\
+                         [00:20.00] Every window's burning low\n\
+                         [00:35.00] I keep the wheel and let it roll\n\
+                         [00:50.00] Late night drive, nowhere to go\n\
+                         [01:05.00] Static on the radio\n\
+                         [01:20.00] Counting exits as they go",
+                    )
+                },
                 accent: Some(crate::core::geom::Rgba::rgb(0.36, 0.55, 0.92)),
                 art: demo_art,
                 mesh: demo_mesh,

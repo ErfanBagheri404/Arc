@@ -824,7 +824,12 @@ impl ViewState {
         }
         // The bar is the seek target: a click maps its x to a fraction of the
         // track, so the user can jump anywhere without dragging.
-        let bar = media::bar_rect(self.island_width, self.island_height, top);
+        let bar = media::bar_rect(
+            self.island_width,
+            self.island_height,
+            top,
+            !self.media.lyrics.is_empty(),
+        );
         // The bar is 4 px; inflate the hitbox so a click near it still seeks.
         let pad = 6.0;
         if x >= bar.x && x <= bar.x + bar.w && y >= bar.y - pad && y <= bar.max_y() + pad {
