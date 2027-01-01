@@ -43,6 +43,11 @@ pub struct MediaState {
     pub mesh: Option<u64>,
     /// Time-synced lyrics for the current track (empty when none/unknown).
     pub lyrics: Vec<LyricLine>,
+    /// True while the background lyrics lookup for this track is still in
+    /// flight. The Media layout keeps the lyric column's space reserved until
+    /// the lookup finishes, so a track that does have synced lyrics does not
+    /// flash the full-width no-lyrics layout before the lines arrive.
+    pub lyrics_pending: bool,
 }
 
 /// One line of synced lyrics, keyed by its start time.
@@ -161,6 +166,7 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
     let mut art_attempts: u32 = 0;
     let mut lyrics: Vec<LyricLine> = Vec::new();
     let mut lyrics_requested: Option<String> = None;
+    let mut lyrics_pending = false;
     let mut next_poll = Instant::now();
 
     // Lyrics are a status feature and LRCLIB can be slow or unreachable.
@@ -198,12 +204,14 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
         while let Ok((key, lines)) = result_rx.try_recv() {
             if track_key.as_deref() == Some(key.as_str()) {
                 lyrics = lines;
+                lyrics_pending = false;
                 lyrics_updated = true;
             }
         }
         if lyrics_updated {
             if let Ok(mut guard) = state.lock() {
                 guard.lyrics = lyrics.clone();
+                guard.lyrics_pending = lyrics_pending;
             }
         }
 
@@ -244,6 +252,7 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                     art_attempts = 0;
                     lyrics.clear();
                     lyrics_requested = None;
+                    lyrics_pending = false;
                 }
                 // Carry the cover onto the snapshot (`read()` never produces
                 // artwork itself). On a fresh track this is still the previous
@@ -253,7 +262,18 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                     snapshot.accent = Some(fetched.accent);
                     snapshot.mesh = Some(fetched.mesh.0);
                 }
+                // Kick off the one background lyrics lookup before publishing
+                // the snapshot, and mark it pending on that same snapshot so
+                // the first frame already reserves the lyric column. An empty
+                // result is remembered as "no lyrics" so a track never re-hits.
+                if !snapshot.title.is_empty() && lyrics_requested.as_deref() != Some(key.as_str()) {
+                    lyrics_requested = Some(key.clone());
+                    lyrics_pending = true;
+                    let _ =
+                        job_tx.send((key.clone(), snapshot.title.clone(), snapshot.artist.clone()));
+                }
                 snapshot.lyrics = lyrics.clone();
+                snapshot.lyrics_pending = lyrics_pending;
                 // Publish the read before artwork: the cover fetch can do a
                 // network read, and holding the new title back until it
                 // finishes leaves the pill on the previous track for seconds.
@@ -289,12 +309,6 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                         *guard = snapshot.clone();
                     }
                 }
-                // Lyrics: ONE background attempt per track; an empty result is
-                // remembered as "no lyrics" so an instrumental never re-hits.
-                if !snapshot.title.is_empty() && lyrics_requested.as_deref() != Some(key.as_str()) {
-                    lyrics_requested = Some(key.clone());
-                    let _ = job_tx.send((key, snapshot.title.clone(), snapshot.artist.clone()));
-                }
             } else if let Ok(mut guard) = state.lock() {
                 // No session: clear, so a closed Spotify stops showing its last
                 // track forever.
@@ -305,6 +319,7 @@ fn run(state: Arc<Mutex<MediaState>>, queue: Receiver<Command>, stop: Arc<Mutex<
                 art_attempts = 0;
                 lyrics.clear();
                 lyrics_requested = None;
+                lyrics_pending = false;
             }
         }
 

@@ -201,25 +201,32 @@ pub fn content(
     let total_secs = state.duration.map(|d| d.as_secs() as f32).unwrap_or(0.0);
     let remain = fmt_total(total_secs, state.duration);
 
-    out.push(Node::Text {
-        rect: put(fw, fh, elapsed_r),
-        text: pos,
-        style: clock_style.clone(),
-    });
+    if elapsed_r.w > 0.0 {
+        out.push(Node::Text {
+            rect: put(fw, fh, elapsed_r),
+            text: pos,
+            style: clock_style.clone(),
+        });
+    }
     // Hug the right padding: the SLOT is fixed (so the bar never shifts), and
     // the label is right-aligned INSIDE it. Sizing the box from `measure()` was
     // the bug: the UI measures with an approximation while DirectWrite advances
     // the real glyphs, so a label measured a hair too narrow got trimmed to
     // `−3:....`. The slot is always wider than the string, and a trailing
     // alignment keeps the digits flush to the padding whatever they measure.
-    out.push(Node::Text {
-        rect: put(fw, fh, remain_slot),
-        text: remain,
-        style: TextStyle {
-            align: Align::End,
-            ..clock_style
-        },
-    });
+    // Mid-opening the column can be narrower than both slots; the remaining
+    // clock is dropped until it fits so the two labels never draw over each
+    // other.
+    if remain_slot.w > 0.0 {
+        out.push(Node::Text {
+            rect: put(fw, fh, remain_slot),
+            text: remain,
+            style: TextStyle {
+                align: Align::End,
+                ..clock_style
+            },
+        });
+    }
 
     out.push(Node::Bar {
         rect: put(fw, fh, bar_r),
@@ -440,12 +447,20 @@ fn body_h() -> f32 {
         + TRANSPORT
 }
 
+/// True when the track owns (or is about to own) the right-hand lyric column:
+/// synced lines are present, or the background lookup has not finished yet.
+/// Keeping the column reserved while pending stops a track that does have
+/// lyrics from flashing the full-width layout before its lines arrive.
+fn reserves_lyric_column(state: &MediaState) -> bool {
+    !state.lyrics.is_empty() || state.lyrics_pending
+}
+
 /// The info block's text column: from just right of the art to either the end
-/// of the left two thirds (when lyrics own the right third) or the panel's
+/// of the left two thirds (when a lyric column is reserved) or the panel's
 /// right padding (when there are no lyrics to make room for). `y`/`h` unused.
 fn info_col(fw: f32, state: &MediaState) -> Rect {
     let x = crate::ui::PANEL_PAD + ART + ART_GAP;
-    let end = if !state.lyrics.is_empty() {
+    let end = if reserves_lyric_column(state) {
         let inner = (fw - crate::ui::PANEL_PAD * 2.0).max(0.0);
         let left_w = ((inner - COL_GAP).max(0.0) * INFO_SHARE).max(0.0);
         (crate::ui::PANEL_PAD + left_w).min(fw)
@@ -488,7 +503,8 @@ const CLOCK_SLOT_REF: &str = "−10:00:00";
 /// Progress geometry: elapsed clock (left) and remaining clock (right) on
 /// their own row, then a full-column-width bar beneath them. Shared by drawing
 /// (`content`) and the seek hit-test (`bar_rect`), so the clickable bar is the
-/// drawn bar. Geometry depends only on `fw`/`y0`, never on the track time.
+/// drawn bar. Geometry depends on the panel dimensions and whether a lyric
+/// column is reserved, never on the live clock strings or track time.
 fn progress_row(fw: f32, y0: f32, state: &MediaState) -> (Rect, Rect, Rect) {
     let clock_style = TextStyle::numeric(11.0);
     let clock_h = line_height(&clock_style);
@@ -500,8 +516,15 @@ fn progress_row(fw: f32, y0: f32, state: &MediaState) -> (Rect, Rect, Rect) {
         + line_height(&TextStyle::subtitle(Rgba::WHITE))
         + ROW_GAP
         + STACK_LEAD;
-    let elapsed = Rect::new(col.x, y, slot, clock_h);
-    let remain = Rect::new(col.x + col.w - slot, y, slot, clock_h);
+    // While the panel is still opening the column can be narrower than two
+    // reserved clock slots. Clamp the slots to the column and keep a gap
+    // between them so the labels never overlap; `content` skips a zero-width
+    // slot entirely.
+    let clock_gap = 4.0;
+    let elapsed_w = slot.min(col.w.max(0.0));
+    let elapsed = Rect::new(col.x, y, elapsed_w, clock_h);
+    let remain_w = slot.min((col.w - elapsed_w - clock_gap).max(0.0));
+    let remain = Rect::new(col.x + col.w - remain_w, y, remain_w, clock_h);
     let bar = Rect::new(col.x, y + clock_h + CLOCK_BAR_GAP, col.w.max(0.0), 4.0);
     (elapsed, bar, remain)
 }
@@ -776,28 +799,39 @@ mod tests {
                 })
                 .expect("cover missing")
         };
+        let expected_cover = crate::ui::media::art_at(PANEL_W_REF, top);
         assert_eq!(
             image(&plain_nodes),
-            image(&sung_nodes),
-            "cover must not move or resize when lyrics disappear"
+            expected_cover,
+            "no-lyrics cover must stay the full ART square at the fixed art position"
         );
-        assert_eq!(image(&plain_nodes).w, ART);
-        assert_eq!(image(&plain_nodes).x, crate::ui::PANEL_PAD);
+        assert_eq!(
+            image(&sung_nodes),
+            expected_cover,
+            "cover must not move or resize when lyrics appear"
+        );
+        assert_eq!(expected_cover.w, ART);
+        assert_eq!(expected_cover.h, ART);
+        assert_eq!(expected_cover.x, crate::ui::PANEL_PAD);
 
-        let text = |nodes: &[Node], want: &str| {
-            let mut best: Option<(Rect, usize)> = None;
+        let text = |nodes: &[Node], want: &str| -> (Rect, String, TextStyle) {
+            let mut best: Option<(Rect, String, TextStyle)> = None;
             for n in nodes {
-                if let Node::Text { rect, text, .. } = n {
+                if let Node::Text {
+                    rect, text, style, ..
+                } = n
+                {
                     if !text.is_empty()
                         && want.starts_with(text.as_str())
-                        && best.map_or(true, |(_, len)| text.len() > len)
+                        && best
+                            .as_ref()
+                            .map_or(true, |(_, prev, _)| text.len() > prev.len())
                     {
-                        best = Some((*rect, text.len()));
+                        best = Some((*rect, text.clone(), style.clone()));
                     }
                 }
             }
-            best.map(|(r, _)| r)
-                .unwrap_or_else(|| panic!("no text node {want:?}"))
+            best.unwrap_or_else(|| panic!("no text node {want:?}"))
         };
         let bar = |nodes: &[Node]| {
             nodes
@@ -823,15 +857,42 @@ mod tests {
             sung_col
         );
 
-        let title = text(&plain_nodes, &plain.title);
-        let artist = text(&plain_nodes, &plain.artist);
-        let elapsed = text(&plain_nodes, "1:10");
-        let remain = text(&plain_nodes, "−3:43");
+        let (title, title_text, title_style) = text(&plain_nodes, &plain.title);
+        let (artist, artist_text, artist_style) = text(&plain_nodes, &plain.artist);
+        let (elapsed, elapsed_text, _) = text(&plain_nodes, "1:10");
+        let (remain, remain_text, remain_style) = text(&plain_nodes, "−3:43");
         let plain_bar = bar(&plain_nodes);
         assert!((title.w - plain_col.w).abs() < 1e-3, "title not full width");
         assert!(
             (artist.w - plain_col.w).abs() < 1e-3,
             "artist not full width"
+        );
+        // The drawn strings themselves must be fitted to the widened column,
+        // not merely placed inside a wider box.
+        assert_eq!(
+            title_text,
+            crate::ui::fit_one_line(&plain.title, &title_style, plain_col.w)
+        );
+        assert_eq!(
+            artist_text,
+            crate::ui::fit_one_line(&plain.artist, &artist_style, plain_col.w)
+        );
+        let narrow_title = crate::ui::fit_one_line(&plain.title, &title_style, sung_col.w);
+        let narrow_artist = crate::ui::fit_one_line(&plain.artist, &artist_style, sung_col.w);
+        assert!(
+            title_text.len() > narrow_title.len(),
+            "title should reveal more text in the wide column: {title_text:?} vs {narrow_title:?}"
+        );
+        assert!(
+            artist_text.len() > narrow_artist.len(),
+            "artist should reveal more text in the wide column: {artist_text:?} vs {narrow_artist:?}"
+        );
+        assert_eq!(elapsed_text, "1:10");
+        assert_eq!(remain_text, "−3:43");
+        assert_eq!(
+            remain_style.align,
+            Align::End,
+            "remaining clock must be right-aligned inside its slot"
         );
         assert!((plain_bar.x - plain_col.x).abs() < 1e-3);
         assert!((plain_bar.x + plain_bar.w - (plain_col.x + plain_col.w)).abs() < 1e-3);
@@ -871,9 +932,24 @@ mod tests {
             plain_col
         );
 
+        // While the background lyrics lookup is still pending, the lyric
+        // column stays reserved: the layout must not flash full-width and jump
+        // back when synced lines arrive.
+        let mut pending = plain.clone();
+        pending.lyrics_pending = true;
+        let pending_col = info_col(PANEL_W_REF, &pending);
+        assert_eq!(
+            pending_col, sung_col,
+            "a pending lyrics lookup should reserve the lyric column"
+        );
+        let pending_nodes = content(PANEL_W_REF, PANEL_H_REF, top, &pending, false, None, 0.0);
+        assert!((text(&pending_nodes, &pending.title).0.w - pending_col.w).abs() < 1e-3);
+        assert_eq!(bar(&pending_nodes), bar(&sung_nodes));
+        assert!(lyrics(PANEL_W_REF, PANEL_H_REF, top, &pending, None, 0.0, 0.0, 0.0).is_empty());
+
         // With lyrics the narrower two-column geometry from before is intact.
         let sung_bar = bar(&sung_nodes);
-        assert!((text(&sung_nodes, &sung.title).w - sung_col.w).abs() < 1e-3);
+        assert!((text(&sung_nodes, &sung.title).0.w - sung_col.w).abs() < 1e-3);
         assert!((sung_bar.x + sung_bar.w - (sung_col.x + sung_col.w)).abs() < 1e-3);
         assert_eq!(
             crate::ui::media::bar_rect(PANEL_W_REF, PANEL_H_REF, top, &sung),
@@ -883,6 +959,37 @@ mod tests {
         assert!(
             (lyr.x - (sung_col.x + sung_col.w + COL_GAP)).abs() < 1e-3,
             "lyric column must start one gap past the narrowed info block: {lyr:?} vs {sung_col:?}"
+        );
+    }
+
+    /// Opening the panel animates through widths narrower than two reserved
+    /// clock slots; the slots must clamp instead of overlapping, and the full
+    /// slots must come back once there is room.
+    #[test]
+    fn progress_clocks_do_not_overlap_at_opening_widths() {
+        let st = playing();
+        let slot = measure(CLOCK_SLOT_REF, &TextStyle::numeric(11.0));
+        let mut saw_elapsed = false;
+        let mut saw_remain = false;
+        for px in 150..=700 {
+            let fw = px as f32;
+            let (elapsed, bar, remain) = progress_row(fw, 100.0, &st);
+            assert!(
+                elapsed.x + elapsed.w <= remain.x + 1e-3,
+                "clock slots overlap at fw={fw}: {elapsed:?} vs {remain:?}"
+            );
+            assert!(elapsed.w <= slot + 1e-3 && remain.w <= slot + 1e-3);
+            assert!(remain.w >= 0.0 && bar.w >= 0.0);
+            if (elapsed.w - slot).abs() < 1e-3 {
+                saw_elapsed = true;
+            }
+            if (remain.w - slot).abs() < 1e-3 {
+                saw_remain = true;
+            }
+        }
+        assert!(
+            saw_elapsed && saw_remain,
+            "full-size clock slots should appear once the column is wide enough"
         );
     }
 
